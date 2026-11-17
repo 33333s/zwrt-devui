@@ -522,12 +522,13 @@ static void sample_ota(struct sampler *s, devui_data_t *d)
 
 /* TOPFLOW (MU5252): the two external modules (4G1 / 4G2), aggregation and the fan
  * from the device layer's object "topflow" (tf-hw status).  Its "at" member is a
- * module's cached AT summary (JSON in a string), "paths" the aggregation client's
- * outer paths ("<netdev> <address> <gateway>" per line). */
+ * module's cached AT summary (JSON in a string); agg "paths" the aggregation client's
+ * paths ({ id, dev, addr, online, rtt_ms, loss_pct, ... }; online and the numbers come
+ * from the client's status file and are missing without it). */
 static void sample_topflow(struct sampler *s, devui_data_t *d)
 {
     const char *arr, *p, *it, *a, *f;
-    char at[768], paths[1024], mode[16];
+    char at[768], mode[16];
 
     if (strcmp(ubus_model_tag(), "MU5252")) return;
     if (!ubus_call("topflow", "status", NULL, s->buf, sizeof s->buf)) return;
@@ -536,7 +537,9 @@ static void sample_topflow(struct sampler *s, devui_data_t *d)
         devui_modem_t *m = &d->modem[d->modem_n];
         long csq = -1;
         memset(m, 0, sizeof *m);
-        snprintf(m->id, sizeof m->id, "4G%d", (int)(jlong(jfind(it, "id"), d->modem_n + 1) % 10));
+        /* the device's names: tf-hw's label (V3E2 = 4G1, V3E1 = 4G2, as the stock screen) */
+        if (!jstr(jfind(it, "label"), m->id, sizeof m->id) || !m->id[0])
+            snprintf(m->id, sizeof m->id, "4G%d", (int)(3 - jlong(jfind(it, "id"), d->modem_n + 1) % 10));
         jstr(jfind(it, "ipv4"), m->wwan, sizeof m->wwan);
         snprintf(m->sim_state, sizeof m->sim_state, "%s", !jbool(jfind(it, "present"), 0) ? "absent" :
                  jbool(jfind(it, "up"), 0) ? "ready" : "searching");
@@ -549,30 +552,41 @@ static void sample_topflow(struct sampler *s, devui_data_t *d)
         m->bars = csq < 0 || csq == 99 ? 0 : csq >= 20 ? 4 : csq >= 15 ? 3 : csq >= 10 ? 2 : csq >= 5 ? 1 : 0;
         d->modem_n++;
     }
+    /* 4G1 first, as the stock screen lists them (tf-hw reports by module id) */
+    if (d->modem_n == 2 && strcmp(d->modem[0].id, d->modem[1].id) > 0) {
+        devui_modem_t t = d->modem[0];
+        d->modem[0] = d->modem[1];
+        d->modem[1] = t;
+    }
     if ((a = jfind(s->buf, "agg")) != NULL) {
         d->agg_present = 1;
         d->agg_enabled = jbool(jfind(a, "enabled"), 0);
         d->agg_online = jbool(jfind(a, "running"), 0);
         snprintf(d->agg_state, sizeof d->agg_state, "%s", !jbool(jfind(a, "plugin"), 0) ? "unavailable" :
                  d->agg_online ? "online" : d->agg_enabled ? "connecting" : "disabled");
-        if (jstr(jfind(a, "paths"), paths, sizeof paths)) {
-            char *line = paths, *nl;
-            for (; line && *line && d->agg_path_n < DEVUI_AGG_PATH_MAX; line = nl) {
-                devui_agg_path_t *ap = &d->agg_path[d->agg_path_n];
-                char dev[16] = "";
-                nl = strchr(line, '\n');
-                if (nl) *nl++ = 0;
-                if (sscanf(line, "%15s", dev) != 1) continue;
-                snprintf(ap->label, sizeof ap->label, "%s", !strcmp(dev, "V3E1net0") ? "4G1" :
-                         !strcmp(dev, "V3E2net0") ? "4G2" : !strcmp(dev, "eth0") ? "ETH" :
+        arr = jfind(a, "paths");
+        d->agg_paths_online = 0;
+        for (p = arr; arr && d->agg_path_n < DEVUI_AGG_PATH_MAX && (it = jnext(&p, NULL, 0)) != NULL; ) {
+            devui_agg_path_t *ap = &d->agg_path[d->agg_path_n];
+            char dev[16] = "";
+            double v;
+            memset(ap, 0, sizeof *ap);
+            jstr(jfind(it, "dev"), dev, sizeof dev);
+            if (dev[0])
+                snprintf(ap->label, sizeof ap->label, "%s", !strcmp(dev, "V3E2net0") ? "4G1" :
+                         !strcmp(dev, "V3E1net0") ? "4G2" : !strcmp(dev, "eth0") ? "ETH" :
                          !strcmp(dev, "rmnet_data0") ? "5G" : dev);
-                ap->online = d->agg_online;
-                ap->latency_ms = ap->loss_pct = -1.0;
-                d->agg_path_n++;
-            }
+            else
+                snprintf(ap->label, sizeof ap->label, "#%ld", jlong(jfind(it, "id"), d->agg_path_n + 1) % 1000);
+            /* without the client's status file a path has no flag: it is up while the client runs */
+            ap->online = jfind(it, "online") ? jbool(jfind(it, "online"), 0) : d->agg_online;
+            ap->latency_ms = ap->loss_pct = -1.0;
+            if (ap->online && jnum(jfind(it, "rtt_ms"), &v)) ap->latency_ms = v;
+            if (ap->online && jnum(jfind(it, "loss_pct"), &v)) ap->loss_pct = v;
+            d->agg_paths_online += ap->online != 0;
+            d->agg_path_n++;
         }
         d->agg_paths = d->agg_path_n;
-        d->agg_paths_online = d->agg_online ? d->agg_path_n : 0;
     }
     if ((f = jfind(s->buf, "fan")) != NULL && jbool(jfind(f, "present"), 0)) {
         long pwm = jlong(jfind(f, "pwm"), 0);

@@ -43,24 +43,30 @@ int main(void)
     CHECK_STR(data_model_tag(), "MU5252");
     CHECK_STR(d.model_tag, "MU5252");
 
-    /* the external modules as modems 4G1 / 4G2 */
+    /* the external modules as modems, the device's names (V3E2 = 4G1, V3E1 = 4G2), 4G1 first */
     CHECK(d.modem_n == 2);
     CHECK_STR(d.modem[0].id, "4G1");
-    CHECK_STR(d.modem[0].oper, "CMHK");
-    CHECK_STR(d.modem[0].type, "LTE");
-    CHECK_STR(d.modem[0].wwan, "10.107.192.140");
-    CHECK_STR(d.modem[0].sim_state, "ready");
-    CHECK(d.modem[0].bars == 4);
+    CHECK_STR(d.modem[0].sim_state, "searching");
+    CHECK(d.modem[0].bars == 0);
     CHECK_STR(d.modem[1].id, "4G2");
-    CHECK_STR(d.modem[1].sim_state, "searching");
-    CHECK(d.modem[1].bars == 0);
+    CHECK_STR(d.modem[1].oper, "CMHK");
+    CHECK_STR(d.modem[1].type, "LTE");
+    CHECK_STR(d.modem[1].wwan, "10.107.192.140");
+    CHECK_STR(d.modem[1].sim_state, "ready");
+    CHECK(d.modem[1].bars == 4);
 
-    /* aggregation over both */
+    /* aggregation: lanes from the client's status file (one down), one path from the outer-path list only */
     CHECK(d.agg_present == 1 && d.agg_enabled == 1 && d.agg_online == 1);
     CHECK_STR(d.agg_state, "online");
-    CHECK(d.agg_paths == 2 && d.agg_paths_online == 2 && d.agg_path_n == 2);
-    CHECK_STR(d.agg_path[0].label, "4G1");
-    CHECK_STR(d.agg_path[1].label, "4G2");
+    CHECK(d.agg_paths == 3 && d.agg_paths_online == 2 && d.agg_path_n == 3);
+    CHECK_STR(d.agg_path[0].label, "4G2");
+    CHECK(d.agg_path[0].online == 1);
+    CHECK(d.agg_path[0].latency_ms > 34.9 && d.agg_path[0].latency_ms < 35.1);
+    CHECK(d.agg_path[0].loss_pct > 0.32 && d.agg_path[0].loss_pct < 0.34);
+    CHECK_STR(d.agg_path[1].label, "4G1");
+    CHECK(d.agg_path[1].online == 0 && d.agg_path[1].latency_ms < 0);
+    CHECK_STR(d.agg_path[2].label, "ETH");
+    CHECK(d.agg_path[2].online == 1 && d.agg_path[2].latency_ms < 0);
 
     /* the fan: manual at 255 = always on; the hottest zone */
     CHECK(d.cool_present == 1);
