@@ -23,6 +23,17 @@ if [ -n "$MOCK_STATE" ]; then
 	n=$(cat "$MOCK_STATE" 2>/dev/null || echo 0)
 fi
 case "$obj $method" in
+"topflow status")
+	# the TOPFLOW device layer (tf-hw status): two external modules, aggregation over both, the fan
+	[ -n "$MOCK_TOPFLOW" ] || exit 4
+	cat <<'EOF'
+{"model":"MU5252","modules":[{"id":1,"name":"V3E1","power":true,"present":true,"usb":"19d2:0581 DEMO Mobile Boardband","netdev":true,"interface":"zte_mwan3","up":true,"ipv4":"10.107.192.140","gateway":"10.107.192.137","uptime":300,"at":"{\"port\":\"ttyUSB4\",\"csq\":22,\"rssi_dbm\":-69,\"operator\":\"CMHK\",\"rat\":\"LTE\"}"},{"id":2,"name":"V3E2","power":true,"present":true,"usb":"19d2:1716 DEMO Mobile Boardband","netdev":true,"interface":"zte_mwan4","up":false,"ipv4":"","gateway":"","uptime":0}],"eth":{"role":"lan","carrier":false,"speed":0},"fan":{"mode":"manual","present":true,"pwm":255,"level":3,"max_level":3},"temps":[{"name":"sys-therm-1","mc":38500},{"name":"cpuss-0","mc":47100}],"backlight":{"brightness":180,"max":255},"agg":{"enabled":true,"plugin":true,"running":true,"paths":"V3E1net0 10.107.192.140 10.107.192.137\nV3E2net0 192.168.57.12 192.168.57.1"},"tunnel":{"enabled":true,"up":true}}
+EOF
+	;;
+"topflow agg"|"topflow fan")
+	[ -n "$MOCK_TOPFLOW" ] || exit 4
+	echo '{"ok":true}'
+	;;
 "u60pro.hw status")
 	if [ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.pbblocked" ]; then
 		cat <<'EOF'

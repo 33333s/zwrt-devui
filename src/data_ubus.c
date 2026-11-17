@@ -59,7 +59,8 @@ static const char *ubus_model_tag(void)
     static char tag[16];
     if (!tag[0]) {
         char line[32] = "";
-        FILE *f = fopen("/etc/u60pro-model", "r");
+        const char *mf = getenv("DEVUI_MODEL_FILE");   /* tests */
+        FILE *f = fopen(mf && mf[0] ? mf : "/etc/u60pro-model", "r");
         if (f) {
             if (fgets(line, sizeof line, f)) line[strcspn(line, "\r\n")] = 0;
             fclose(f);
@@ -535,7 +536,7 @@ static void sample_topflow(struct sampler *s, devui_data_t *d)
         devui_modem_t *m = &d->modem[d->modem_n];
         long csq = -1;
         memset(m, 0, sizeof *m);
-        snprintf(m->id, sizeof m->id, "4G%ld", jlong(jfind(it, "id"), d->modem_n + 1));
+        snprintf(m->id, sizeof m->id, "4G%d", (int)(jlong(jfind(it, "id"), d->modem_n + 1) % 10));
         jstr(jfind(it, "ipv4"), m->wwan, sizeof m->wwan);
         snprintf(m->sim_state, sizeof m->sim_state, "%s", !jbool(jfind(it, "present"), 0) ? "absent" :
                  jbool(jfind(it, "up"), 0) ? "ready" : "searching");
@@ -558,10 +559,10 @@ static void sample_topflow(struct sampler *s, devui_data_t *d)
             char *line = paths, *nl;
             for (; line && *line && d->agg_path_n < DEVUI_AGG_PATH_MAX; line = nl) {
                 devui_agg_path_t *ap = &d->agg_path[d->agg_path_n];
-                char dev[24] = "";
+                char dev[16] = "";
                 nl = strchr(line, '\n');
                 if (nl) *nl++ = 0;
-                if (sscanf(line, "%23s", dev) != 1) continue;
+                if (sscanf(line, "%15s", dev) != 1) continue;
                 snprintf(ap->label, sizeof ap->label, "%s", !strcmp(dev, "V3E1net0") ? "4G1" :
                          !strcmp(dev, "V3E2net0") ? "4G2" : !strcmp(dev, "eth0") ? "ETH" :
                          !strcmp(dev, "rmnet_data0") ? "5G" : dev);

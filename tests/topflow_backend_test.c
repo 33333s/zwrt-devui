@@ -1,0 +1,81 @@
+/*
+ * topflow_backend_test.c - src/data_ubus.c on a TOPFLOW (MU5252): the model from
+ * the model file, the external modules / aggregation / fan from the "topflow"
+ * object, and the aggregation and fan commands going to it.
+ *
+ * tests/run_host_tests.sh builds and runs it with DEVUI_UBUS, DEVUI_UCI,
+ * MOCK_LOG, MOCK_STATE, MOCK_TOPFLOW and DEVUI_MODEL_FILE (a file "MU5252") set.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include "data.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int fails, checks;
+#define CHECK(cond) do { checks++; if (!(cond)) { fails++; fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
+#define CHECK_STR(a, b) do { checks++; if (strcmp((a), (b))) { fails++; fprintf(stderr, "FAIL %s:%d: %s is \"%s\", want \"%s\"\n", __FILE__, __LINE__, #a, (a), (b)); } } while (0)
+
+static int logged(const char *needle)
+{
+    const char *path = getenv("MOCK_LOG");
+    char line[512];
+    FILE *fp = path ? fopen(path, "r") : NULL;
+    int found = 0;
+    if (!fp) return 0;
+    while (fgets(line, sizeof line, fp))
+        if (strstr(line, needle)) found = 1;
+    fclose(fp);
+    return found;
+}
+
+int main(void)
+{
+    static devui_data_t d;
+    char out[256];
+
+    setenv("DEVUI_UBUS_WARMUP_MS", "300", 1);
+    CHECK(data_backend_init() == 1);
+    CHECK(data_backend_poll(0) == 1);
+    CHECK(data_backend_commit_latest() == 1);
+    CHECK(data_refresh(&d) == 1);
+    CHECK_STR(data_model_tag(), "MU5252");
+    CHECK_STR(d.model_tag, "MU5252");
+
+    /* the external modules as modems 4G1 / 4G2 */
+    CHECK(d.modem_n == 2);
+    CHECK_STR(d.modem[0].id, "4G1");
+    CHECK_STR(d.modem[0].oper, "CMHK");
+    CHECK_STR(d.modem[0].type, "LTE");
+    CHECK_STR(d.modem[0].wwan, "10.107.192.140");
+    CHECK_STR(d.modem[0].sim_state, "ready");
+    CHECK(d.modem[0].bars == 4);
+    CHECK_STR(d.modem[1].id, "4G2");
+    CHECK_STR(d.modem[1].sim_state, "searching");
+    CHECK(d.modem[1].bars == 0);
+
+    /* aggregation over both */
+    CHECK(d.agg_present == 1 && d.agg_enabled == 1 && d.agg_online == 1);
+    CHECK_STR(d.agg_state, "online");
+    CHECK(d.agg_paths == 2 && d.agg_paths_online == 2 && d.agg_path_n == 2);
+    CHECK_STR(d.agg_path[0].label, "4G1");
+    CHECK_STR(d.agg_path[1].label, "4G2");
+
+    /* the fan: manual at 255 = always on; the hottest zone */
+    CHECK(d.cool_present == 1);
+    CHECK_STR(d.fan_mode, "always_on");
+    CHECK(d.fan_pct == 100);
+    CHECK(d.fan_temp == 47);
+
+    /* commands */
+    CHECK(datad_control("aggregation.set", "{\"enabled\":false}", out, sizeof out, 2000) == 1);
+    CHECK(logged("topflow agg {\"enabled\":false}"));
+    CHECK(datad_control("cooling.fan.set_mode", "{\"mode\":\"always_on\"}", out, sizeof out, 2000) == 1);
+    CHECK(logged("topflow fan {\"mode\":\"manual\",\"pwm\":255}"));
+    CHECK(datad_control("cooling.fan.set_mode", "{\"mode\":\"custom\"}", out, sizeof out, 2000) == 1);
+    CHECK(logged("topflow fan {\"mode\":\"auto\"}"));
+
+    printf("topflow backend: %d checks, %d failed\n", checks, fails);
+    return fails ? 1 : 0;
+}
