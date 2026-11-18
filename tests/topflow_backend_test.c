@@ -78,7 +78,15 @@ int main(void)
     CHECK_STR(d.liquid_mode, "automatic");
     CHECK(d.liquid_active == 1 && d.liquid_pct == 50);
 
+    /* the ambient light sensor: on, 120 lux */
+    {
+        int on = -2;
+        CHECK(data_ambient_light(&on) == 120 && on == 1);
+    }
+
     /* commands */
+    CHECK(datad_control("ambient_light.set", "{\"enabled\":true}", out, sizeof out, 2000) == 1);
+    CHECK(logged("topflow als {\"enabled\":true}"));
     CHECK(datad_control("cooling.liquid.set_mode", "{\"mode\":\"high\"}", out, sizeof out, 2000) == 1);
     CHECK(logged("topflow liquid {\"mode\":\"high\"}"));
     CHECK(datad_control("cooling.liquid.set_mode", "{\"mode\":\"automatic\"}", out, sizeof out, 2000) == 1);

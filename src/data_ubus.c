@@ -588,6 +588,11 @@ static void sample_topflow(struct sampler *s, devui_data_t *d)
         }
         d->agg_paths = d->agg_path_n;
     }
+    /* the ambient light sensor (auto brightness): on only while the screen asks for it, lux while on */
+    if ((f = jfind(s->buf, "als")) != NULL && jbool(jfind(f, "present"), 0)) {
+        d->als_enabled = jbool(jfind(f, "enabled"), 0);
+        d->als_lux = d->als_enabled ? jlong(jfind(f, "lux"), -1) : -1;
+    }
     /* the liquid cooling: the piezo pump's cooling device (level 0 off .. max) */
     if ((f = jfind(s->buf, "liquid")) != NULL && jbool(jfind(f, "present"), 0)) {
         long lv = jlong(jfind(f, "level"), 0), mx = jlong(jfind(f, "max"), 0);
@@ -1216,10 +1221,15 @@ void data_backend_close(void)
     g_started = 0;
 }
 
+/* TOPFLOW: the ambient light sensor from the device layer (topflow status "als"); -1 elsewhere */
 long data_ambient_light(int *enabled)
 {
-    if (enabled) *enabled = -1;
-    return -1;
+    long lux;
+    pthread_mutex_lock(&g_lock);
+    if (enabled) *enabled = g_live.als_enabled;
+    lux = g_live.als_lux;
+    pthread_mutex_unlock(&g_lock);
+    return lux;
 }
 
 const char *data_model_tag(void) { return ubus_model_tag(); }
@@ -1585,6 +1595,10 @@ int datad_control(const char *action, const char *params_json,
         jstr(jfind(params, "mode"), m, sizeof m);
         snprintf(args, sizeof args, "%s", !strcmp(m, "always_on") ? "{\"mode\":\"manual\",\"pwm\":255}" : "{\"mode\":\"auto\"}");
         ok = ubus_call("topflow", "fan", args, reply, sizeof reply) && own_ok(reply);
+    } else if (!strcmp(action, "ambient_light.set") && !strcmp(ubus_model_tag(), "MU5252")) {
+        /* TOPFLOW: the ambient light sensor on / off (tf-hw als) */
+        snprintf(args, sizeof args, "{\"enabled\":%s}", jbool(jfind(params, "enabled"), 0) ? "true" : "false");
+        ok = ubus_call("topflow", "als", args, reply, sizeof reply) && own_ok(reply);
     } else if (!strcmp(action, "cooling.liquid.set_mode") && !strcmp(ubus_model_tag(), "MU5252")) {
         /* TOPFLOW: the piezo pump (tf-hw liquid): automatic = the thermal zones, low / high = fixed */
         char m[16] = "";
