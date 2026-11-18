@@ -588,6 +588,16 @@ static void sample_topflow(struct sampler *s, devui_data_t *d)
         }
         d->agg_paths = d->agg_path_n;
     }
+    /* the liquid cooling: the piezo pump's cooling device (level 0 off .. max) */
+    if ((f = jfind(s->buf, "liquid")) != NULL && jbool(jfind(f, "present"), 0)) {
+        long lv = jlong(jfind(f, "level"), 0), mx = jlong(jfind(f, "max"), 0);
+        mode[0] = 0;
+        jstr(jfind(f, "mode"), mode, sizeof mode);
+        snprintf(d->liquid_mode, sizeof d->liquid_mode, "%s", !strcmp(mode, "low") || !strcmp(mode, "high") ? mode : "automatic");
+        d->liquid_active = lv > 0;
+        d->liquid_pct = mx > 0 ? (int)(lv * 100 / mx) : 0;
+        d->cool_present = 1;
+    }
     if ((f = jfind(s->buf, "fan")) != NULL && jbool(jfind(f, "present"), 0)) {
         long pwm = jlong(jfind(f, "pwm"), 0);
         const char *t, *tp;
@@ -1575,6 +1585,13 @@ int datad_control(const char *action, const char *params_json,
         jstr(jfind(params, "mode"), m, sizeof m);
         snprintf(args, sizeof args, "%s", !strcmp(m, "always_on") ? "{\"mode\":\"manual\",\"pwm\":255}" : "{\"mode\":\"auto\"}");
         ok = ubus_call("topflow", "fan", args, reply, sizeof reply) && own_ok(reply);
+    } else if (!strcmp(action, "cooling.liquid.set_mode") && !strcmp(ubus_model_tag(), "MU5252")) {
+        /* TOPFLOW: the piezo pump (tf-hw liquid): automatic = the thermal zones, low / high = fixed */
+        char m[16] = "";
+        jstr(jfind(params, "mode"), m, sizeof m);
+        if (strcmp(m, "automatic") && strcmp(m, "low") && strcmp(m, "high")) return 0;
+        snprintf(args, sizeof args, "{\"mode\":\"%s\"}", !strcmp(m, "automatic") ? "auto" : m);
+        ok = ubus_call("topflow", "liquid", args, reply, sizeof reply) && own_ok(reply);
     } else {
         fprintf(stderr, "data: action %s has no counterpart on this system\n", action);
         return 0;

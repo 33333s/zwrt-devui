@@ -74,7 +74,15 @@ int main(void)
     CHECK(d.fan_pct == 100);
     CHECK(d.fan_temp == 47);
 
+    /* the liquid cooling: automatic, the pump at level 1 of 2 */
+    CHECK_STR(d.liquid_mode, "automatic");
+    CHECK(d.liquid_active == 1 && d.liquid_pct == 50);
+
     /* commands */
+    CHECK(datad_control("cooling.liquid.set_mode", "{\"mode\":\"high\"}", out, sizeof out, 2000) == 1);
+    CHECK(logged("topflow liquid {\"mode\":\"high\"}"));
+    CHECK(datad_control("cooling.liquid.set_mode", "{\"mode\":\"automatic\"}", out, sizeof out, 2000) == 1);
+    CHECK(logged("topflow liquid {\"mode\":\"auto\"}"));
     CHECK(datad_control("aggregation.set", "{\"enabled\":false}", out, sizeof out, 2000) == 1);
     CHECK(logged("topflow agg {\"enabled\":false}"));
     CHECK(datad_control("cooling.fan.set_mode", "{\"mode\":\"always_on\"}", out, sizeof out, 2000) == 1);
