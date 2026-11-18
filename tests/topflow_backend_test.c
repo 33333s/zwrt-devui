@@ -43,17 +43,22 @@ int main(void)
     CHECK_STR(data_model_tag(), "MU5252");
     CHECK_STR(d.model_tag, "MU5252");
 
-    /* the external modules as modems, the device's names (V3E2 = 4G1, V3E1 = 4G2), 4G1 first */
-    CHECK(d.modem_n == 2);
-    CHECK_STR(d.modem[0].id, "4G1");
-    CHECK_STR(d.modem[0].sim_state, "searching");
-    CHECK(d.modem[0].bars == 0);
-    CHECK_STR(d.modem[1].id, "4G2");
-    CHECK_STR(d.modem[1].oper, "CMHK");
-    CHECK_STR(d.modem[1].type, "LTE");
-    CHECK_STR(d.modem[1].wwan, "10.107.192.140");
-    CHECK_STR(d.modem[1].sim_state, "ready");
-    CHECK(d.modem[1].bars == 4);
+    /* the built-in modem (u60pro.cell) as "5G" first, then the external modules by the device's names
+     * (V3E2 = 4G1, V3E1 = 4G2), 4G1 before 4G2 */
+    CHECK(d.modem_n == 3);
+    CHECK_STR(d.modem[0].id, "5G");
+    CHECK_STR(d.modem[0].oper, d.operator_name);
+    CHECK_STR(d.modem[0].sim_state, d.sim_state);
+    CHECK(d.modem[0].bars == d.bars);
+    CHECK_STR(d.modem[1].id, "4G1");
+    CHECK_STR(d.modem[1].sim_state, "searching");
+    CHECK(d.modem[1].bars == 0);
+    CHECK_STR(d.modem[2].id, "4G2");
+    CHECK_STR(d.modem[2].oper, "CMHK");
+    CHECK_STR(d.modem[2].type, "LTE");
+    CHECK_STR(d.modem[2].wwan, "10.107.192.140");
+    CHECK_STR(d.modem[2].sim_state, "ready");
+    CHECK(d.modem[2].bars == 4);
 
     /* aggregation: lanes from the client's status file (one down), one path from the outer-path list only */
     CHECK(d.agg_present == 1 && d.agg_enabled == 1 && d.agg_online == 1);

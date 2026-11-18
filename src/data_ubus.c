@@ -1100,10 +1100,32 @@ static void sample_screen(struct sampler *s)
     pthread_mutex_unlock(&g_lock);
 }
 
+/* TOPFLOW: the built-in modem (u60pro.cell, filled into the top-level fields by sample_cell) is the
+ * device's "5G", listed before the external modules 4G1 / 4G2 as on the stock screen */
+static void topflow_cell_modem(struct sampler *s, devui_data_t *d)
+{
+    devui_modem_t *m = &d->modem[0];
+    const char *a, *p, *it;
+
+    if (strcmp(ubus_model_tag(), "MU5252") || d->modem_n >= DEVUI_MODEM_MAX) return;
+    memmove(&d->modem[1], &d->modem[0], (size_t)d->modem_n * sizeof d->modem[0]);
+    memset(m, 0, sizeof *m);
+    snprintf(m->id, sizeof m->id, "5G");
+    snprintf(m->type, sizeof m->type, "%.15s", d->net_type);
+    snprintf(m->band, sizeof m->band, "%.23s", d->band);
+    snprintf(m->oper, sizeof m->oper, "%.31s", d->operator_name);
+    snprintf(m->sim_state, sizeof m->sim_state, "%.31s", d->sim_state);
+    m->bars = d->bars;
+    if (ubus_call("network.interface.wwan", "status", NULL, s->buf, sizeof s->buf) &&
+        (a = jfind(s->buf, "ipv4-address")) != NULL && (p = a, (it = jnext(&p, NULL, 0)) != NULL))
+        jstr(jfind(it, "address"), m->wwan, sizeof m->wwan);
+    d->modem_n++;
+}
+
 static void sample(struct sampler *s, devui_data_t *d)
 {
     char uplink[32], proto[16];
-    int stations;
+    int stations, cell;
 
     memset(d, 0, sizeof *d);
     d->als_enabled = -1;
@@ -1122,12 +1144,14 @@ static void sample(struct sampler *s, devui_data_t *d)
     sample_network(s, d, uplink, sizeof uplink, proto, sizeof proto);
     stations = sample_wifi(s, d);
     sample_clients(d, stations);
-    if (!sample_cell(s, d) && uplink[0]) {
+    cell = sample_cell(s, d);
+    if (!cell && uplink[0]) {
         /* no modem service: the uplink interface stands for the operator */
         snprintf(d->operator_name, sizeof d->operator_name, "%s", uplink);
         up_str(d->operator_name);
         d->bars = 4;
     }
+    if (cell) topflow_cell_modem(s, d);
     sample_dhcp(s, d);
     sample_screen(s);
     s->round++;
