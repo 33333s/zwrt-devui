@@ -1,7 +1,8 @@
 /*
  * topflow_backend_test.c - src/data_ubus.c on a TOPFLOW (MU5252): the model from
  * the model file, the external modules / aggregation / fan from the "topflow"
- * object, and the aggregation and fan commands going to it.
+ * object, and the aggregation and fan commands going to it; nothing asked while the
+ * screen is dark, the sensor's state at once, the U60-only services never asked.
  *
  * tests/run_host_tests.sh builds and runs it with DEVUI_UBUS, DEVUI_UCI,
  * MOCK_LOG, MOCK_STATE, MOCK_TOPFLOW and DEVUI_MODEL_FILE (a file "MU5252") set.
@@ -12,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int fails, checks;
 #define CHECK(cond) do { checks++; if (!(cond)) { fails++; fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
@@ -28,6 +30,19 @@ static int logged(const char *needle)
         if (strstr(line, needle)) found = 1;
     fclose(fp);
     return found;
+}
+
+static int count_logged(const char *needle)
+{
+    const char *path = getenv("MOCK_LOG");
+    char line[512];
+    FILE *fp = path ? fopen(path, "r") : NULL;
+    int n = 0;
+    if (!fp) return 0;
+    while (fgets(line, sizeof line, fp))
+        if (strstr(line, needle)) n++;
+    fclose(fp);
+    return n;
 }
 
 int main(void)
@@ -102,6 +117,47 @@ int main(void)
     CHECK(logged("topflow fan {\"mode\":\"manual\",\"pwm\":255}"));
     CHECK(datad_control("cooling.fan.set_mode", "{\"mode\":\"custom\"}", out, sizeof out, 2000) == 1);
     CHECK(logged("topflow fan {\"mode\":\"auto\"}"));
+
+    /* the U60 Pro's own services (USB function, updater, slots) are not in the TOPFLOW image: never asked */
+    CHECK(count_logged("u60pro.usb ") == 0);
+    CHECK(count_logged("u60pro.ota ") == 0);
+    CHECK(count_logged("u60pro.slot ") == 0);
+
+    /* the screen dark: the device layer and the modem are not asked; switching the sensor off is seen at once (no
+     * sample reads it back while dark); lit again: a sample at once */
+    {
+        int n0, n1, on = -2;
+        data_backend_set_awake(0);
+        usleep(1300000);   /* the round under way finishes */
+        n0 = count_logged("topflow status");
+        n1 = count_logged("u60pro.cell status");
+        CHECK(datad_control("ambient_light.set", "{\"enabled\":false}", out, sizeof out, 2000) == 1);
+        CHECK(data_ambient_light(&on) < 0 && on == 0);
+        usleep(2200000);
+        CHECK(count_logged("topflow status") == n0);
+        CHECK(count_logged("u60pro.cell status") == n1);
+        data_backend_set_awake(1);
+        usleep(400000);
+        CHECK(count_logged("topflow status") > n0);
+        CHECK(data_ambient_light(&on) == 120 && on == 1);   /* what the device layer says again */
+    }
+
+    /* refresh stopped (half a minute): with the sensor on the backlight still follows within a second; off again,
+     * the half minute applies */
+    {
+        int n0;
+        CHECK(datad_control("state.set_interval", "{\"milliseconds\":30000}", out, sizeof out, 2000) == 1);
+        CHECK(datad_control("ambient_light.set", "{\"enabled\":true}", out, sizeof out, 2000) == 1);
+        usleep(300000);
+        n0 = count_logged("topflow status");
+        usleep(2300000);
+        CHECK(count_logged("topflow status") >= n0 + 2);
+        CHECK(datad_control("ambient_light.set", "{\"enabled\":false}", out, sizeof out, 2000) == 1);
+        usleep(1600000);   /* the wait under way (at most a second) and its sample */
+        n0 = count_logged("topflow status");
+        usleep(2000000);
+        CHECK(count_logged("topflow status") == n0);
+    }
 
     printf("topflow backend: %d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;

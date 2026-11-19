@@ -102,6 +102,10 @@ static pthread_mutex_t g_wake_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_wake_cv = PTHREAD_COND_INITIALIZER;
 static int g_asleep;
 static volatile int g_wake_kick;
+/* TOPFLOW: the ambient light sensor is on (the screen's auto brightness while it is lit): the sampler does not wait
+ * longer than ALS_MAX_WAIT_MS then, whatever the refresh setting, since the backlight follows the sampled lux */
+#define ALS_MAX_WAIT_MS 1000
+static volatile int g_als_on;
 /* the firmware updater: asked every OTA_MS, every OTA_FAST_MS while it downloads, installs or restarts, and for a
  * while after an update action */
 #define OTA_MS 60000
@@ -485,6 +489,9 @@ static void sample_hw(struct sampler *s, devui_data_t *d)
  * of host it is used for, and whether a switch is under way. */
 static void sample_usb(struct sampler *s, devui_data_t *d)
 {
+    /* TOPFLOW: its image has no u60pro.usb object (the USB function is u60usb and /sbin/u60pro-usb only), so the
+     * call would only fail every third round */
+    if (!strcmp(ubus_model_tag(), "MU5252")) return;
     if (s->round % 3 == 0) {
         s->usb_have = 0;
         if (ubus_call("u60pro.usb", "status", NULL, s->buf, sizeof s->buf)) {
@@ -525,6 +532,7 @@ static int ota_busy(const char *st)
 static void sample_ota(struct sampler *s, devui_data_t *d)
 {
     uint32_t now = mono_ms(), age = now - s->ota_t;
+    if (!strcmp(ubus_model_tag(), "MU5252")) return;   /* TOPFLOW: a test image in RAM, no updater */
     int fast = ota_busy(s->ota_state) || (int32_t)(g_ota_fast_until - now) > 0;
     if (!s->ota_have || age >= (uint32_t)(fast ? OTA_FAST_MS : OTA_MS)) {
         s->ota_t = now;
@@ -663,7 +671,9 @@ static void sample_system(struct sampler *s, devui_data_t *d)
     snprintf(d->fw, sizeof d->fw, "%s", s->fw);
     /* the version is the firmware build of the running image (the device's slot service), the kernel where
      * there is none */
-    if (!s->have_build && s->round % 30 == 0 && ubus_call("u60pro.slot", "status", NULL, s->buf, sizeof s->buf)) {
+    /* (TOPFLOW has no slots and no slot service: the kernel stands for the version there) */
+    if (!s->have_build && s->round % 30 == 0 && strcmp(ubus_model_tag(), "MU5252") &&
+        ubus_call("u60pro.slot", "status", NULL, s->buf, sizeof s->buf)) {
         /* the name of the release where the image has one, its build id otherwise */
         jstr(jfind(s->buf, "version"), s->build, sizeof s->build);
         if (!s->build[0]) jstr(jfind(s->buf, "build"), s->build, sizeof s->build);
@@ -1285,7 +1295,7 @@ static void *sampler_main(void *arg)
         uint32_t t0 = mono_ms();
         int wait;
         sample_publish();
-        wait = g_interval_ms - (int)(mono_ms() - t0);
+        wait = (g_als_on && g_interval_ms > ALS_MAX_WAIT_MS ? ALS_MAX_WAIT_MS : g_interval_ms) - (int)(mono_ms() - t0);
         if (wait < 100) wait = 100;
         while (wait > 0 && !g_stop && !g_wake_kick) {
             usleep(50000);
@@ -1759,8 +1769,19 @@ int datad_control(const char *action, const char *params_json,
         ok = ubus_call("topflow", "fan", args, reply, sizeof reply) && own_ok(reply);
     } else if (!strcmp(action, "ambient_light.set") && !strcmp(ubus_model_tag(), "MU5252")) {
         /* TOPFLOW: the ambient light sensor on / off (tf-hw als) */
-        snprintf(args, sizeof args, "{\"enabled\":%s}", jbool(jfind(params, "enabled"), 0) ? "true" : "false");
+        int on = jbool(jfind(params, "enabled"), 0);
+        snprintf(args, sizeof args, "{\"enabled\":%s}", on ? "true" : "false");
         ok = ubus_call("topflow", "als", args, reply, sizeof reply) && own_ok(reply);
+        if (ok) {
+            /* the new state at once: the screen goes dark right after switching the sensor off, and a dark screen
+             * takes no sample that would read it back - the screen would see "on" and ask again every few seconds */
+            pthread_mutex_lock(&g_lock);
+            g_live.als_enabled = on;
+            if (!on) g_live.als_lux = -1;
+            pthread_mutex_unlock(&g_lock);
+            g_als_on = on;
+            if (on) g_wake_kick = 1;   /* the first lux now, not after the rest of a long interval */
+        }
     } else if (!strcmp(action, "cooling.liquid.set_mode") && !strcmp(ubus_model_tag(), "MU5252")) {
         /* TOPFLOW: the piezo pump (tf-hw liquid): automatic = the thermal zones, low / high = fixed */
         char m[16] = "";
