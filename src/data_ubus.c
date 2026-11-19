@@ -106,6 +106,9 @@ static volatile int g_wake_kick;
  * longer than ALS_MAX_WAIT_MS then, whatever the refresh setting, since the backlight follows the sampled lux */
 #define ALS_MAX_WAIT_MS 1000
 static volatile int g_als_on;
+/* bumped (under g_lock) whenever the screen switches the sensor: a sample round that began before the switch has read
+ * the sensor's old state and does not put it back */
+static unsigned g_als_gen;
 /* the firmware updater: asked every OTA_MS, every OTA_FAST_MS while it downloads, installs or restarts, and for a
  * while after an update action */
 #define OTA_MS 60000
@@ -1280,8 +1283,18 @@ static struct sampler g_sampler;
 static void sample_publish(void)
 {
     static devui_data_t d;
+    unsigned gen;
+    pthread_mutex_lock(&g_lock);
+    gen = g_als_gen;
+    pthread_mutex_unlock(&g_lock);
     sample(&g_sampler, &d);
     pthread_mutex_lock(&g_lock);
+    if (gen != g_als_gen) {   /* the sensor was switched during the round: what the switch said stands */
+        d.als_enabled = g_live.als_enabled;
+        d.als_lux = g_live.als_lux;
+    } else if (!strcmp(ubus_model_tag(), "MU5252")) {
+        g_als_on = d.als_enabled == 1;   /* the sensor as the device has it (a switch whose answer was lost) */
+    }
     g_live = d;
     g_live_valid = 1;
     g_version++;
@@ -1778,8 +1791,9 @@ int datad_control(const char *action, const char *params_json,
             pthread_mutex_lock(&g_lock);
             g_live.als_enabled = on;
             if (!on) g_live.als_lux = -1;
-            pthread_mutex_unlock(&g_lock);
+            g_als_gen++;
             g_als_on = on;
+            pthread_mutex_unlock(&g_lock);
             if (on) g_wake_kick = 1;   /* the first lux now, not after the rest of a long interval */
         }
     } else if (!strcmp(action, "cooling.liquid.set_mode") && !strcmp(ubus_model_tag(), "MU5252")) {

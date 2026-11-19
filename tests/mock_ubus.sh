@@ -24,14 +24,19 @@ if [ -n "$MOCK_STATE" ]; then
 fi
 case "$obj $method" in
 "topflow status")
-	# the TOPFLOW device layer (tf-hw status): two external modules, aggregation over both, the fan
+	# the TOPFLOW device layer (tf-hw status): two external modules, aggregation over both, the fan; the light
+	# sensor as the last "topflow als" left it ($MOCK_STATE.alsoff: switched off, no lux)
 	[ -n "$MOCK_TOPFLOW" ] || exit 4
-	cat <<'EOF'
+	if [ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.alsoff" ]; then als='"als":{"present":true,"enabled":false}'; else als='"als":{"present":true,"enabled":true,"lux":120}'; fi
+	sed "s/\"als\":{\"present\":true,\"enabled\":true,\"lux\":120}/$als/" <<'EOF'
 {"model":"MU5252","modules":[{"id":1,"name":"V3E1","label":"4G2","power":true,"present":true,"usb":"19d2:0581 DEMO Mobile Boardband","netdev":true,"interface":"zte_mwan3","up":true,"ipv4":"10.107.192.140","gateway":"10.107.192.137","uptime":300,"at":"{\"port\":\"ttyUSB4\",\"csq\":22,\"rssi_dbm\":-69,\"operator\":\"CMHK\",\"rat\":\"LTE\"}"},{"id":2,"name":"V3E2","label":"4G1","power":true,"present":true,"usb":"19d2:1716 DEMO Mobile Boardband","netdev":true,"interface":"zte_mwan4","up":false,"ipv4":"","gateway":"","uptime":0}],"eth":{"role":"lan","carrier":false,"speed":0},"fan":{"mode":"manual","present":true,"pwm":255,"level":3,"max_level":3},"liquid":{"present":true,"mode":"auto","level":1,"max":2},"als":{"present":true,"enabled":true,"lux":120},"temps":[{"name":"sys-therm-1","mc":38500},{"name":"cpuss-0","mc":47100}],"backlight":{"brightness":180,"max":255},"agg":{"enabled":true,"plugin":true,"running":true,"paths":[{"id":3,"addr":"10.107.192.140","dev":"V3E1net0","online":true,"rtt_ms":35,"loss_pct":0.33,"rx_bps":0,"tx_bps":0},{"id":5,"addr":"192.168.57.12","dev":"V3E2net0","online":false,"rtt_ms":37,"loss_pct":0.79,"rx_bps":171,"tx_bps":171},{"id":7,"addr":"192.0.2.9","dev":"eth0"}]},"tunnel":{"enabled":true,"up":true}}
 EOF
 	;;
 "topflow agg"|"topflow fan"|"topflow liquid"|"topflow als")
 	[ -n "$MOCK_TOPFLOW" ] || exit 4
+	if [ "$method" = als ] && [ -n "$MOCK_STATE" ]; then
+		case "$args" in *false*) : > "$MOCK_STATE.alsoff" ;; *) rm -f "$MOCK_STATE.alsoff" ;; esac
+	fi
 	echo '{"ok":true}'
 	;;
 "u60pro.hw status")

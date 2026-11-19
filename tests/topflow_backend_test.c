@@ -45,6 +45,32 @@ static int count_logged(const char *needle)
     return n;
 }
 
+/* waits (up to max_ms) until the log has not grown for quiet_ms: the sample round under way is over */
+static void settle(const char *needle, int quiet_ms, int max_ms)
+{
+    int n = count_logged(needle), still = 0, t = 0;
+    while (still < quiet_ms && t < max_ms) {
+        int m;
+        usleep(50000);
+        t += 50;
+        m = count_logged(needle);
+        if (m == n) still += 50;
+        else { n = m; still = 0; }
+    }
+}
+
+/* waits (up to max_ms) for the sensor state the samples report */
+static int als_wait(long lux, int enabled, int max_ms)
+{
+    int t = 0, on = -2;
+    while (t < max_ms) {
+        if (data_ambient_light(&on) == lux && on == enabled) return 1;
+        usleep(50000);
+        t += 50;
+    }
+    return 0;
+}
+
 int main(void)
 {
     static devui_data_t d;
@@ -128,7 +154,7 @@ int main(void)
     {
         int n0, n1, on = -2;
         data_backend_set_awake(0);
-        usleep(1300000);   /* the round under way finishes */
+        settle("system info", 1500, 8000);   /* the round under way finishes */
         n0 = count_logged("topflow status");
         n1 = count_logged("u60pro.cell status");
         CHECK(datad_control("ambient_light.set", "{\"enabled\":false}", out, sizeof out, 2000) == 1);
@@ -137,9 +163,11 @@ int main(void)
         CHECK(count_logged("topflow status") == n0);
         CHECK(count_logged("u60pro.cell status") == n1);
         data_backend_set_awake(1);
-        usleep(400000);
-        CHECK(count_logged("topflow status") > n0);
-        CHECK(data_ambient_light(&on) == 120 && on == 1);   /* what the device layer says again */
+        settle("system info", 1500, 8000);
+        CHECK(count_logged("topflow status") > n0);   /* lit again: a sample at once */
+        CHECK(data_ambient_light(&on) < 0 && on == 0);   /* the device layer says off as well */
+        CHECK(datad_control("ambient_light.set", "{\"enabled\":true}", out, sizeof out, 2000) == 1);
+        CHECK(als_wait(120, 1, 5000));   /* on again: the first lux comes at once (a sample kicked off) */
     }
 
     /* refresh stopped (half a minute): with the sensor on the backlight still follows within a second; off again,
@@ -148,14 +176,14 @@ int main(void)
         int n0;
         CHECK(datad_control("state.set_interval", "{\"milliseconds\":30000}", out, sizeof out, 2000) == 1);
         CHECK(datad_control("ambient_light.set", "{\"enabled\":true}", out, sizeof out, 2000) == 1);
-        usleep(300000);
+        usleep(1500000);
         n0 = count_logged("topflow status");
-        usleep(2300000);
-        CHECK(count_logged("topflow status") >= n0 + 2);
+        usleep(4500000);
+        CHECK(count_logged("topflow status") >= n0 + 3);   /* a round about every second (none in 30 s otherwise) */
         CHECK(datad_control("ambient_light.set", "{\"enabled\":false}", out, sizeof out, 2000) == 1);
-        usleep(1600000);   /* the wait under way (at most a second) and its sample */
+        settle("system info", 1500, 8000);   /* the wait under way (at most a second) and its round */
         n0 = count_logged("topflow status");
-        usleep(2000000);
+        usleep(2500000);
         CHECK(count_logged("topflow status") == n0);
     }
 
