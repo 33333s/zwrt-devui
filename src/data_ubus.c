@@ -95,6 +95,19 @@ static volatile uint32_t g_wifi_fast_until;
 static pthread_t g_thread;
 /* u60pro.screen as last read: brightness in per cent and the screen-off time in seconds, -1 while unknown */
 static int g_scr_brightness = -1, g_scr_timeout = -1;
+/* the screen (data_backend_set_awake): while it is dark the sampler waits - nothing needs the data then, the screen
+ * lights up for the power key, the wake file or an outside view and never because of the data - and when it lights
+ * up again it takes a sample at once */
+static pthread_mutex_t g_wake_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_wake_cv = PTHREAD_COND_INITIALIZER;
+static int g_asleep;
+static volatile int g_wake_kick;
+/* the firmware updater: asked every OTA_MS, every OTA_FAST_MS while it downloads, installs or restarts, and for a
+ * while after an update action */
+#define OTA_MS 60000
+#define OTA_FAST_MS 5000
+#define OTA_FAILS_CLEAR 3   /* answers missed in a row before what it said last is dropped */
+static volatile uint32_t g_ota_fast_until;
 
 static uint32_t mono_ms(void)
 {
@@ -398,8 +411,10 @@ struct sampler {
     /* fetched once or rarely */
     char model[64], fw[80], kernel[80], build[80];
     int have_board, have_build;
-    /* the updater as last asked */
+    /* the updater as last asked, when, and how many times in a row it did not answer */
     char ota_state[16], ota_new[48], ota_pending[32];
+    uint32_t ota_t;
+    int ota_have, ota_fails;
     /* the USB service as last asked */
     int usb_have, usb_busy, usb_uplink, usb_uplink_up;
     char usb_mode[8], usb_host[12], usb_dir[4], usb_uplink_ip[48];
@@ -500,19 +515,32 @@ static void sample_usb(struct sampler *s, devui_data_t *d)
     }
 }
 
-/* The firmware updater (every fifth round): its state, the update on offer and the one that waits for a restart. */
+/* The firmware updater (see OTA_MS): its state, the update on offer and the one that waits for a restart.  An answer
+ * that does not come (the call times out while the device is busy) keeps what it said last. */
+static int ota_busy(const char *st)
+{
+    return !strcmp(st, "downloading") || !strcmp(st, "installing") || !strcmp(st, "rebooting");
+}
+
 static void sample_ota(struct sampler *s, devui_data_t *d)
 {
-    if (s->round % 5 == 0) {
-        s->ota_state[0] = s->ota_new[0] = s->ota_pending[0] = 0;
+    uint32_t now = mono_ms(), age = now - s->ota_t;
+    int fast = ota_busy(s->ota_state) || (int32_t)(g_ota_fast_until - now) > 0;
+    if (!s->ota_have || age >= (uint32_t)(fast ? OTA_FAST_MS : OTA_MS)) {
+        s->ota_t = now;
+        s->ota_have = 1;
         if (ubus_call("u60pro.ota", "status", NULL, s->buf, sizeof s->buf)) {
             const char *av = jfind(s->buf, "available");
+            s->ota_state[0] = s->ota_new[0] = s->ota_pending[0] = 0;
+            s->ota_fails = 0;
             jstr(jfind(s->buf, "state"), s->ota_state, sizeof s->ota_state);
             jstr(jfind(s->buf, "pending_reboot"), s->ota_pending, sizeof s->ota_pending);
             if (av) {
                 jstr(jfind(av, "version"), s->ota_new, sizeof s->ota_new);
                 if (!s->ota_new[0]) jstr(jfind(av, "build"), s->ota_new, sizeof s->ota_new);
             }
+        } else if (++s->ota_fails >= OTA_FAILS_CLEAR) {
+            s->ota_state[0] = s->ota_new[0] = s->ota_pending[0] = 0;   /* no updater (any more) */
         }
     }
     snprintf(d->ota_state, sizeof d->ota_state, "%s", s->ota_state);
@@ -736,9 +764,55 @@ static void sample_network(struct sampler *s, devui_data_t *d, char *uplink, siz
 
 /* The device's own wireless service: {enabled, up, ssid, key, encryption, radios: [{name, disabled, up, band, ssid,
  * encryption, stations}, ...]}.  1 when it answered (buf then holds the reply). */
-static int own_wifi_status(char *buf, size_t cap)
+static pthread_mutex_t g_ownw_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_ownw[16384];   /* its last answer, shared by the sampler and the screen's Wi-Fi queries */
+static uint32_t g_ownw_t;
+static int g_ownw_ok;
+
+/* asked as it is now (the actions: what they switch must be current, and what they read is not kept) */
+static int own_wifi_ask(char *buf, size_t cap)
 {
     return ubus_call(OWNWIFI, "status", NULL, buf, cap) && jfind(buf, "radios") != NULL;
+}
+
+static int own_wifi_status(char *buf, size_t cap)
+{
+    int ok = own_wifi_ask(buf, cap);
+    size_t n = ok ? strlen(buf) : 0;
+    pthread_mutex_lock(&g_ownw_mu);
+    g_ownw_ok = ok && n < sizeof g_ownw;
+    if (g_ownw_ok) {
+        memcpy(g_ownw, buf, n + 1);
+        g_ownw_t = mono_ms();
+    }
+    pthread_mutex_unlock(&g_ownw_mu);
+    return ok;
+}
+
+/* its last answer when that is at most max_ms old, a new one otherwise: the screen asks wifi.state every few seconds
+ * and the sampler asks every g_wifi_ms, one call does for both */
+static int own_wifi_status_recent(char *buf, size_t cap, uint32_t max_ms)
+{
+    int hit;
+    pthread_mutex_lock(&g_ownw_mu);
+    hit = g_ownw_ok && mono_ms() - g_ownw_t <= max_ms && strlen(g_ownw) < cap;
+    if (hit) memcpy(buf, g_ownw, strlen(g_ownw) + 1);
+    pthread_mutex_unlock(&g_ownw_mu);
+    return hit || own_wifi_status(buf, cap);
+}
+
+/* how old an answer the screen's queries take: what the sampler keeps (g_wifi_ms), a second after a switch */
+static uint32_t own_wifi_max_age(void)
+{
+    return (int32_t)(g_wifi_fast_until - mono_ms()) > 0 ? 1000u : (uint32_t)g_wifi_ms + 1500u;
+}
+
+/* a switch: what it said before no longer holds */
+static void own_wifi_forget(void)
+{
+    pthread_mutex_lock(&g_ownw_mu);
+    g_ownw_ok = 0;
+    pthread_mutex_unlock(&g_ownw_mu);
 }
 
 /* its band names ("2g", "5g", "5gl", "5gh", "6g") as the three bands the pages know: 0, 1, 2, or -1 */
@@ -753,7 +827,7 @@ static int sample_own_wifi(struct sampler *s, devui_data_t *d)
     const char *arr, *ap, *it;
     int stations = 0, first = 1;
 
-    if (!own_wifi_status(s->buf, sizeof s->buf)) return -1;
+    if (!own_wifi_status_recent(s->buf, sizeof s->buf, 1000)) return -1;
     d->wifi_enabled = jbool(jfind(s->buf, "up"), jbool(jfind(s->buf, "enabled"), 0));
     jstr(jfind(s->buf, "ssid"), d->wifi_ssid, sizeof d->wifi_ssid);
     jstr(jfind(s->buf, "key"), d->wifi_key, sizeof d->wifi_key);
@@ -909,6 +983,38 @@ static void cell_neighbors(const char *parent, const char *rat, devui_data_t *d)
     }
 }
 
+/* The secondary carriers in lte.carriers / nr.carriers ({primary, band, earfcn or arfcn, pci, bw, rsrp, rsrq, sinr}; only band and
+ * the channel always there) appended to dst as the pages' CA groups "idx,pci,-,band,arfcn,bw,-,rsrp,rsrq,sinr,-", the field
+ * order of the stock lteca / nrca, band as a number, "-" where unknown (the pages split on commas and drop empty fields).
+ * The serving cell (primary true, or without that key the serving cell's channel) is shown from its own fields and left
+ * out here, as is a carrier without a bandwidth (the pages count and add up only carriers with one). */
+static void cell_scells(const char *parent, long serving, char *dst, size_t n, int idx)
+{
+    const char *arr = parent ? jfind(parent, "carriers") : NULL, *p, *it, *v, *bn;
+    size_t o = strlen(dst);
+    for (p = arr; arr && *arr == '[' && (it = jnext(&p, NULL, 0)) != NULL; ) {
+        char band[12], pci[12] = "-", rp[12] = "-", rq[12] = "-", sn[16] = "-", g[96];
+        long ch, mhz;
+        int len;
+        if ((v = jfind(it, "earfcn")) == NULL) v = jfind(it, "arfcn");
+        ch = jlong(v, -1);
+        if ((v = jfind(it, "primary")) ? jbool(v, 0) : ch == serving) continue;
+        jstr(jfind(it, "band"), band, sizeof band);
+        bn = band + strcspn(band, "0123456789");
+        mhz = jlong(jfind(it, "bw"), 0);              /* "60MHz" */
+        if (ch < 0 || mhz <= 0 || !*bn) continue;
+        if ((v = jfind(it, "pci"))) snprintf(pci, sizeof pci, "%ld", jlong(v, 0));
+        if ((v = jfind(it, "rsrp"))) snprintf(rp, sizeof rp, "%ld", jlong(v, 0));
+        if ((v = jfind(it, "rsrq"))) snprintf(rq, sizeof rq, "%ld", jlong(v, 0));
+        if ((v = jfind(it, "sinr"))) { sinr_text(v, sn, sizeof sn); if (!sn[0]) snprintf(sn, sizeof sn, "-"); }
+        len = snprintf(g, sizeof g, "%s%d,%s,-,%.4s,%ld,%ld,-,%s,%s,%s,-", o ? ";" : "", idx, pci, bn, ch, mhz, rp, rq, sn);
+        if (len <= 0 || (size_t)len >= sizeof g || o + (size_t)len >= n) break;   /* whole groups only */
+        memcpy(dst + o, g, (size_t)len + 1);
+        o += (size_t)len;
+        idx++;
+    }
+}
+
 static int sample_cell(struct sampler *s, devui_data_t *d)
 {
     const char *nr, *lte;
@@ -944,13 +1050,12 @@ static int sample_cell(struct sampler *s, devui_data_t *d)
     d->qci = (int)jlong(jfind(s->buf, "qci"), 0);
     if (jnum(jfind(s->buf, "ambr_dl"), &v)) d->ambr_dl = v;
     if (jnum(jfind(s->buf, "ambr_ul"), &v)) d->ambr_ul = v;
-    {   /* the modem service's qos {ambr_dl, ambr_ul} in kbit/s (the pages show Mbps), qci and qci_type ("qci" | "5qi") */
+    {   /* the modem service's qos {ambr_dl, ambr_ul} in kbit/s (the pages show Mbps) and qci (labelled QCI, also for a 5G flow) */
         const char *q = jfind(s->buf, "qos");
         if (q && *q == '{') {
             if (jnum(jfind(q, "ambr_dl"), &v)) d->ambr_dl = v / 1000;
             if (jnum(jfind(q, "ambr_ul"), &v)) d->ambr_ul = v / 1000;
             if (jlong(jfind(q, "qci"), 0) > 0) d->qci = (int)jlong(jfind(q, "qci"), 0);
-            jstr(jfind(q, "qci_type"), d->qci_type, sizeof d->qci_type);
         }
     }
     d->sms_unread = (int)jlong(jfind(s->buf, "sms_unread"), 0);
@@ -1034,6 +1139,7 @@ static int sample_cell(struct sampler *s, devui_data_t *d)
         jstr(jfind(nr, "bw"), d->nr_bw, sizeof d->nr_bw);
         d->nr_bw[strspn(d->nr_bw, "0123456789")] = 0;   /* "100MHz": the pages take the number of MHz */
         d->rssi = d->nr_rssi;
+        if (!d->nrca[0]) cell_scells(nr, d->nr_channel, d->nrca, sizeof d->nrca, 1);   /* the pages' NR SCells */
         cell_neighbors(nr, "NR", d);
     }
     lte = jfind(s->buf, "lte");
@@ -1053,6 +1159,7 @@ static int sample_cell(struct sampler *s, devui_data_t *d)
                 snprintf(d->lteca, sizeof d->lteca, "0,%ld,0,%s,%ld,%d,0,%d,%d,%s,%d",
                          jlong(jfind(lte, "pci"), 0), band, jlong(jfind(lte, "arfcn"), 0), atoi(bw),
                          d->lte_rsrp, d->lte_rsrq, d->lte_snr[0] ? d->lte_snr : "-", d->lte_rssi);
+            if (d->lteca[0]) cell_scells(lte, jlong(jfind(lte, "arfcn"), -1), d->lteca, sizeof d->lteca, 1);   /* its SCells */
         }
     }
     return 1;
@@ -1180,12 +1287,32 @@ static void *sampler_main(void *arg)
         sample_publish();
         wait = g_interval_ms - (int)(mono_ms() - t0);
         if (wait < 100) wait = 100;
-        while (wait > 0 && !g_stop) {
+        while (wait > 0 && !g_stop && !g_wake_kick) {
             usleep(50000);
             wait -= 50;
         }
+        /* the screen is dark: nothing until it lights up again */
+        int slept = 0;
+        pthread_mutex_lock(&g_wake_mu);
+        while (g_asleep && !g_stop) {
+            pthread_cond_wait(&g_wake_cv, &g_wake_mu);
+            slept = 1;
+        }
+        g_wake_kick = 0;
+        pthread_mutex_unlock(&g_wake_mu);
+        /* no data rate or CPU load averaged over the dark spell: the next two samples give them anew */
+        if (slept) g_sampler.rate_valid = g_sampler.cpu_valid = 0;
     }
     return NULL;
+}
+
+void data_backend_set_awake(int awake)
+{
+    pthread_mutex_lock(&g_wake_mu);
+    if (awake && g_asleep) g_wake_kick = 1;   /* lit again: a sample now, not at the end of the interval */
+    g_asleep = !awake;
+    pthread_cond_signal(&g_wake_cv);
+    pthread_mutex_unlock(&g_wake_mu);
 }
 
 /* ------------------------------------------------------------------ data.h */
@@ -1240,7 +1367,10 @@ unsigned data_backend_generation(void) { return 1; }
 void data_backend_close(void)
 {
     if (!g_started) return;
+    pthread_mutex_lock(&g_wake_mu);
     g_stop = 1;
+    pthread_cond_signal(&g_wake_cv);
+    pthread_mutex_unlock(&g_wake_mu);
     pthread_join(g_thread, NULL);
     g_started = 0;
 }
@@ -1427,7 +1557,7 @@ static int act_wifi_state(char *out, size_t cap)
     char *st = malloc(REPLY_MAX), reply[512];
     int any = 0, o, ok = 0;
     if (!st) return 0;
-    if (own_wifi_status(st, REPLY_MAX)) {
+    if (own_wifi_status_recent(st, REPLY_MAX, own_wifi_max_age())) {
         ok = act_own_wifi_state(st, out, cap);
     } else if (ubus_call("network.wireless", "status", NULL, st, REPLY_MAX)) {
         o = snprintf(reply, sizeof reply, "{\"ok\":true,\"result\":{\"busy\":false,\"radios\":[");
@@ -1451,7 +1581,7 @@ static int act_wifi_status(char *out, size_t cap)
     char *st = malloc(REPLY_MAX), reply[1024];
     int o, ok = 0;
     if (!st) return 0;
-    if (own_wifi_status(st, REPLY_MAX)) {
+    if (own_wifi_status_recent(st, REPLY_MAX, own_wifi_max_age())) {
         ok = act_own_wifi_status(st, out, cap);
     } else if (ubus_call("network.wireless", "status", NULL, st, REPLY_MAX)) {
         const char *p = st, *radio;
@@ -1498,11 +1628,15 @@ int datad_control(const char *action, const char *params_json,
     if (!strcmp(action, "wifi.state")) return act_wifi_state(out, cap);
     if (!strcmp(action, "wifi.status")) return act_wifi_status(out, cap);
 
-    if (!strncmp(action, "wifi.", 5) || !strcmp(action, "nfc.set")) g_wifi_fast_until = mono_ms() + 20000;
+    if (!strncmp(action, "wifi.", 5) || !strcmp(action, "nfc.set")) {
+        g_wifi_fast_until = mono_ms() + 20000;
+        own_wifi_forget();
+    }
+    if (!strncmp(action, "ota.", 4)) g_ota_fast_until = mono_ms() + 600000;   /* the updater at work: watched closely */
     if (!strcmp(action, "wifi.set_module")) {
         char *st = malloc(REPLY_MAX);
         int on = jbool(jfind(params, "enabled"), 1);
-        if (st && own_wifi_status(st, REPLY_MAX)) {
+        if (st && own_wifi_ask(st, REPLY_MAX)) {
             snprintf(args, sizeof args, "{\"enabled\":%s}", on ? "true" : "false");
             ok = ubus_call(OWNWIFI, "set", args, reply, sizeof reply) && own_ok(reply);
         } else ok = ubus_call("network.wireless", on ? "up" : "down", NULL, reply, sizeof reply);
@@ -1510,7 +1644,7 @@ int datad_control(const char *action, const char *params_json,
     } else if (!strcmp(action, "wifi.radio.set")) {
         char band[8], name[32], esc[40], *st = malloc(REPLY_MAX);
         jstr(jfind(params, "band"), band, sizeof band);
-        if (st && own_wifi_status(st, REPLY_MAX)) {
+        if (st && own_wifi_ask(st, REPLY_MAX)) {
             ok = own_wifi_radio_set(st, band, jbool(jfind(params, "enabled"), 1));
         } else if (st && ubus_call("network.wireless", "status", NULL, st, REPLY_MAX) && radio_of_band(st, band, name, sizeof name, NULL)) {
             jesc(name, esc, sizeof esc);
@@ -1522,7 +1656,7 @@ int datad_control(const char *action, const char *params_json,
         /* the NFC switch of the own service, alone (the access points stay up, only the tag is written); nothing
          * where the service has no such switch */
         char *st = malloc(REPLY_MAX);
-        if (st && own_wifi_status(st, REPLY_MAX) && jfind(st, "nfc")) {
+        if (st && own_wifi_ask(st, REPLY_MAX) && jfind(st, "nfc")) {
             snprintf(args, sizeof args, "{\"nfc\":%s}", jbool(jfind(params, "enabled"), 1) ? "true" : "false");
             ok = ubus_call(OWNWIFI, "set", args, reply, sizeof reply) && own_ok(reply);
         }
@@ -1589,7 +1723,11 @@ int datad_control(const char *action, const char *params_json,
         ok &= uci_commit("u60pro");
     } else if (!strcmp(action, "state.set_interval")) {
         long ms = jlong(jfind(params, "milliseconds"), 0);
-        if (ms >= 200 && ms <= 60000) { g_interval_ms = (int)ms; ok = 1; }
+        if (ms >= 200 && ms <= 60000) {
+            g_interval_ms = (int)ms;
+            g_wake_kick = 1;   /* the new interval from now, not after the rest of the old one */
+            ok = 1;
+        }
     } else if (!strncmp(action, "network.", 8) || !strncmp(action, "sms.", 4) ||
                !strncmp(action, "neighbor.", 9) || !strncmp(action, "qos.", 4) || !strncmp(action, "band.", 5) ||
                !strncmp(action, "sim.", 4) || !strncmp(action, "usage.", 6) || !strncmp(action, "cell.", 5)) {

@@ -30,6 +30,28 @@ static int logged(const char *needle)
     return found;
 }
 
+static int count_logged(const char *needle)
+{
+    const char *path = getenv("MOCK_LOG");
+    char line[512];
+    FILE *fp = path ? fopen(path, "r") : NULL;
+    int n = 0;
+    if (!fp) return 0;
+    while (fgets(line, sizeof line, fp))
+        if (strstr(line, needle)) n++;
+    fclose(fp);
+    return n;
+}
+
+static void touch_state(const char *suffix, int on)
+{
+    char flag[512];
+    FILE *fp;
+    snprintf(flag, sizeof flag, "%s.%s", getenv("MOCK_STATE"), suffix);
+    if (!on) { unlink(flag); return; }
+    if ((fp = fopen(flag, "w"))) fclose(fp);
+}
+
 int main(void)
 {
     static devui_data_t d;
@@ -64,6 +86,11 @@ int main(void)
     CHECK_STR(d.ota_state, "available");
     CHECK_STR(d.ota_new, "mu5250-openwrt-2026-11-13");
     CHECK_STR(d.ota_pending, "");
+    {   /* asked once a minute, not every fifth round (each answer costs the device a few hundred processes) */
+        int n0 = count_logged("u60pro.ota status");
+        usleep(5500000);
+        CHECK(count_logged("u60pro.ota status") == n0);
+    }
     CHECK_STR(d.net_select, "Only_5G");           /* "nr" of the modem service */   /* the firmware build of the running image */
 
     /* the USB port: the network function (u60pro.usb) and reverse charging (u60pro.hw) */
@@ -183,6 +210,21 @@ int main(void)
     CHECK(datad_control("usb.dir.set", "{\"dir\":\"sideways\"}", NULL, 0, 800) == 0);
     CHECK(datad_control("ota.update", NULL, NULL, 0, 800) == 1);
     CHECK(logged("u60pro.ota update"));
+    {   /* an update asked for: the updater is watched every few seconds; an answer that does not come keeps the
+         * state it gave last */
+        int n0 = count_logged("u60pro.ota status");
+        usleep(1500000);
+        CHECK(count_logged("u60pro.ota status") > n0);
+        touch_state("nota", 1);
+        n0 = count_logged("u60pro.ota status");
+        usleep(5600000);
+        CHECK(count_logged("u60pro.ota status") > n0);
+        (void)data_backend_poll(0);
+        CHECK(data_refresh_live(&d) == 1);
+        CHECK_STR(d.ota_state, "available");
+        CHECK_STR(d.ota_new, "mu5250-openwrt-2026-11-13");
+        touch_state("nota", 0);
+    }
     CHECK(datad_control("ota.apply", NULL, NULL, 0, 800) == 0);   /* nothing waits for a restart */
     CHECK(datad_control("powerbank.set", "{\"enabled\":true}", NULL, 0, 800) == 1);
     CHECK(logged("u60pro.hw powerbank {\"enabled\":true}"));
@@ -247,14 +289,14 @@ int main(void)
     CHECK_STR(d.wan_status, "connected");
 
     /* the modem service's own answers (tests/fixtures/u60pro.cell.*.json, from its offline test): NSA with carrier aggregation,
-     * SA with a 36-bit NR cell identity, and 3G */
+     * SA with a 36-bit NR cell identity, 3G, and this modem's EN-DC with an NR SCell in nr.carriers */
     {
-        static const char *const fix[] = { "nsa", "sa", "3g" };
+        static const char *const fix[] = { "nsa", "sa", "3g", "endc" };
         char flag[512], path[512];
         FILE *fp;
         snprintf(flag, sizeof flag, "%s.nocell", getenv("MOCK_STATE"));
         unlink(flag);
-        for (int k = 0; k < 3; k++) {
+        for (int k = 0; k < 4; k++) {
             snprintf(flag, sizeof flag, "%s.cellfix", getenv("MOCK_STATE"));
             snprintf(path, sizeof path, "%s/fixtures/u60pro.cell.%s.json", getenv("TEST_DIR") ? getenv("TEST_DIR") : "tests", fix[k]);
             if ((fp = fopen(flag, "w"))) { fputs(path, fp); fclose(fp); }
@@ -268,11 +310,23 @@ int main(void)
                 CHECK_STR(d.nr_bw, "100");
                 CHECK(d.nr_pci == 428 && d.lte_rsrp == -88);
                 CHECK(d.ambr_dl == 300.0 && d.ambr_ul == 50.0);     /* qos, kbit/s */
-                CHECK(d.qci == 9 && !strcmp(d.qci_type, "qci"));    /* LTE bearer */
+                CHECK(d.qci == 9);                                  /* qos.qci of an LTE bearer */
+                /* lte.carriers: the serving cell from its own fields, then the SCell (band as a number, "-" where unknown) */
+                CHECK_STR(d.lteca, "0,211,0,B3,1300,20,0,-88,-9,12.5,-60;1,17,-,1,100,15,-,-,-,-,-");
+                CHECK_STR(d.nrca, "");                              /* one NR carrier: no nr.carriers */
             } else if (k == 1) {
                 CHECK_STR(d.net_type, "5G SA");
                 CHECK(d.nr_cell_id == 30064771073L);              /* a string in the status */
-                CHECK(d.qci == 8 && !strcmp(d.qci_type, "5qi"));    /* 5G flow */
+                CHECK(d.qci == 8);                                  /* qos.qci of a 5G flow, still labelled QCI */
+            } else if (k == 3) {
+                CHECK_STR(d.net_type, "5G NSA");
+                CHECK_STR(d.band, "n28");
+                CHECK(d.nr_pci == 2 && d.nr_channel == 157690 && !strcmp(d.nr_bw, "10"));
+                /* nr.carriers without the serving cell, in the stock nrca order idx,pci,-,band,arfcn,bw,-,rsrp,rsrq,sinr,- */
+                CHECK_STR(d.nrca, "1,586,-,78,628704,60,-,-,-,-,-");   /* the device's output: no signal for the SCell */
+                CHECK_STR(d.lteca, "0,42,0,B3,1850,10,0,-88,-9,12.5,-60");
+                CHECK(d.neighbor_n == 1 && !strcmp(d.neighbor[0].rat, "NR") && d.neighbor[0].band == 28 &&
+                      d.neighbor[0].arfcn == 157690 && d.neighbor[0].rsrp == -104);
             } else {
                 CHECK_STR(d.net_type, "3G");
                 CHECK_STR(d.band, "W1");
@@ -387,6 +441,30 @@ int main(void)
     CHECK(strstr(reply, "\"main_5g\":{\"ssid\":\"U60Pro-5G\",\"key\":\"dual-key\"},\"main_6g\":{\"ssid\":\"U60Pro\",\"key\":\"dual-key\"}") != NULL);
     CHECK(datad_control("wifi.radio.set", "{\"band\":\"6g\",\"enabled\":false}", NULL, 0, 800) == 1);
     CHECK(logged("u60pro.wifi radio {\"name\":\"radio1\",\"disabled\":true}"));
+
+    /* the screen dark: nothing is sampled; the screen's Wi-Fi queries share one answer of the own service; lit
+     * again: a sample at once */
+    {
+        int n0;
+        data_backend_set_awake(0);
+        usleep(1300000);   /* the round under way finishes */
+        n0 = count_logged("system info");
+        usleep(2200000);
+        CHECK(count_logged("system info") == n0);
+        n0 = count_logged("u60pro.wifi status");
+        CHECK(datad_control("wifi.state", NULL, reply, sizeof reply, 800) == 1);
+        CHECK(datad_control("wifi.status", NULL, reply, sizeof reply, 800) == 1);
+        CHECK(datad_control("wifi.state", NULL, reply, sizeof reply, 800) == 1);
+        CHECK(count_logged("u60pro.wifi status") == n0 + 1);
+        CHECK(datad_control("wifi.radio.set", "{\"band\":\"6g\",\"enabled\":true}", NULL, 0, 800) == 1);
+        n0 = count_logged("u60pro.wifi status");
+        CHECK(datad_control("wifi.state", NULL, reply, sizeof reply, 800) == 1);   /* after a switch: asked again */
+        CHECK(count_logged("u60pro.wifi status") == n0 + 1);
+        n0 = count_logged("system info");
+        data_backend_set_awake(1);
+        usleep(400000);
+        CHECK(count_logged("system info") > n0);
+    }
 
     data_backend_close();
     printf("%d checks, %d failed\n", checks, fails);
