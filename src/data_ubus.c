@@ -432,6 +432,9 @@ struct sampler {
     long long rate_rx, rate_tx;
     uint32_t rate_t;
     int rate_valid;
+    /* TOPFLOW: per-modem rates by netdev (modem_rate) */
+    struct { char dev[20]; long long rx, tx; uint32_t t; } mrate[DEVUI_MODEM_MAX];
+    int mrate_valid;
     /* Wi-Fi as last asked (see sample_wifi) */
     int wifi_have, wifi_enabled, wifi_stations, wifi_nfc, wifi_nfc_present;
     uint32_t wifi_t;
@@ -559,6 +562,53 @@ static void sample_ota(struct sampler *s, devui_data_t *d)
     snprintf(d->ota_pending, sizeof d->ota_pending, "%s", s->ota_pending);
 }
 
+/* TOPFLOW: a modem's data rate from its netdev's byte counters, kept per netdev between samples
+ * (DEVUI_NET_DIR: another /sys/class/net, for the tests).  The first sample of a netdev, a counter that went
+ * back and the first one after a dark spell (mrate_valid 0) give no rate. */
+static int read_ll(const char *path, long long *v)
+{
+    FILE *fp = fopen(path, "r");
+    int ok = fp && fscanf(fp, "%lld", v) == 1;
+    if (fp) fclose(fp);
+    return ok;
+}
+
+static void modem_rate(struct sampler *s, const char *dev, devui_modem_t *m)
+{
+    const char *base = getenv("DEVUI_NET_DIR");
+    char path[160];
+    long long rx, tx;
+    uint32_t now = mono_ms();
+    int k, slot = -1;
+
+    if (!dev || !dev[0]) return;
+    if (!base || !base[0]) base = "/sys/class/net";
+    snprintf(path, sizeof path, "%s/%s/statistics/rx_bytes", base, dev);
+    if (!read_ll(path, &rx)) return;
+    snprintf(path, sizeof path, "%s/%s/statistics/tx_bytes", base, dev);
+    if (!read_ll(path, &tx)) return;
+    if (!s->mrate_valid) {
+        memset(s->mrate, 0, sizeof s->mrate);
+        s->mrate_valid = 1;
+    }
+    for (k = 0; k < DEVUI_MODEM_MAX && slot < 0; k++)
+        if (!strcmp(s->mrate[k].dev, dev)) slot = k;
+    if (slot >= 0 && now != s->mrate[slot].t && rx >= s->mrate[slot].rx && tx >= s->mrate[slot].tx) {
+        uint32_t dt = now - s->mrate[slot].t;
+        m->rx_speed = (long)((rx - s->mrate[slot].rx) * 1000 / dt);
+        m->tx_speed = (long)((tx - s->mrate[slot].tx) * 1000 / dt);
+    }
+    if (slot < 0) {   /* a new netdev: a free entry, else the next one in turn */
+        for (k = 0; k < DEVUI_MODEM_MAX && slot < 0; k++)
+            if (!s->mrate[k].dev[0]) slot = k;
+        if (slot < 0) slot = (int)(s->round % DEVUI_MODEM_MAX);
+        snprintf(s->mrate[slot].dev, sizeof s->mrate[slot].dev, "%s", dev);
+    }
+    s->mrate[slot].rx = rx;
+    s->mrate[slot].tx = tx;
+    s->mrate[slot].t = now;
+}
+
 /* TOPFLOW (MU5252): the two external modules (4G1 / 4G2), aggregation and the fan
  * from the device layer's object "topflow" (tf-hw status).  Its "at" member is a
  * module's cached AT summary (JSON in a string); agg "paths" the aggregation client's
@@ -575,20 +625,56 @@ static void sample_topflow(struct sampler *s, devui_data_t *d)
     for (p = arr; arr && d->modem_n < DEVUI_MODEM_MAX && (it = jnext(&p, NULL, 0)) != NULL; ) {
         devui_modem_t *m = &d->modem[d->modem_n];
         long csq = -1;
+        char ip[48], dev[20], name[12], sim[32], bands[24];
+        double v;
+        int up = jbool(jfind(it, "up"), 0), present = jbool(jfind(it, "present"), 0);
         memset(m, 0, sizeof *m);
+        sim[0] = 0;
         /* the device's names: tf-hw's label (V3E2 = 4G1, V3E1 = 4G2, as the stock screen) */
         if (!jstr(jfind(it, "label"), m->id, sizeof m->id) || !m->id[0])
             snprintf(m->id, sizeof m->id, "4G%d", (int)(3 - jlong(jfind(it, "id"), d->modem_n + 1) % 10));
-        jstr(jfind(it, "ipv4"), m->wwan, sizeof m->wwan);
-        snprintf(m->sim_state, sizeof m->sim_state, "%s", !jbool(jfind(it, "present"), 0) ? "absent" :
-                 jbool(jfind(it, "up"), 0) ? "ready" : "searching");
+        /* the screen takes a modem for online by the word "connected" (datad's wwan status), not by an address */
+        ip[0] = 0;
+        jstr(jfind(it, "ipv4"), ip, sizeof ip);
+        snprintf(m->wwan, sizeof m->wwan, "%s", up && ip[0] ? "connected" : "disconnected");
         if (jstr(jfind(it, "at"), at, sizeof at)) {
             jstr(jfind(at, "operator"), m->oper, sizeof m->oper);
             jstr(jfind(at, "rat"), m->type, sizeof m->type);
+            jstr(jfind(at, "sim"), sim, sizeof sim);
             csq = jlong(jfind(at, "csq"), -1);
+            /* tf-hw's AT summary: +CESQ's RSRP / RSRQ, +ZBAND's bands ("3,8": shown "B3+B8") */
+            if (jnum(jfind(at, "rsrp_dbm"), &v) && v < 0) m->lte_rsrp = (int)v;
+            if (jnum(jfind(at, "rsrq_db"), &v) && v < 0 && v > -100) {
+                char q[32];
+                snprintf(q, sizeof q, "%g", v);
+                snprintf(m->rsrq, sizeof m->rsrq, "%.11s", q);
+            }
+            if (jstr(jfind(at, "bands"), bands, sizeof bands) && bands[0]) {
+                int o = 0;
+                char *sp = NULL;
+                for (char *t = strtok_r(bands, ", ", &sp); t && o < (int)sizeof m->band; t = strtok_r(NULL, ", ", &sp))
+                    o += snprintf(m->band + o, sizeof m->band - o, "%sB%s", o ? "+" : "", t);
+            }
         }
+        /* the SIM: tf-hw's +CPIN answer ("READY", "SIM PIN", "NOT INSERTED"), else what the link says */
+        if (!present || strstr(sim, "NOT INSERTED") || strstr(sim, "not inserted"))
+            snprintf(m->sim_state, sizeof m->sim_state, "absent");
+        else if (sim[0]) {
+            for (size_t k = 0; sim[k]; k++) sim[k] = (char)(sim[k] >= 'A' && sim[k] <= 'Z' ? sim[k] + 32 : sim[k]);
+            snprintf(m->sim_state, sizeof m->sim_state, "%s", sim);
+        } else
+            snprintf(m->sim_state, sizeof m->sim_state, "%s", up ? "ready" : "searching");
         if (!m->type[0]) snprintf(m->type, sizeof m->type, "LTE");
-        m->bars = csq < 0 || csq == 99 ? 0 : csq >= 20 ? 4 : csq >= 15 ? 3 : csq >= 10 ? 2 : csq >= 5 ? 1 : 0;
+        if (csq >= 0 && csq != 99)
+            m->bars = csq >= 20 ? 4 : csq >= 15 ? 3 : csq >= 10 ? 2 : csq >= 5 ? 1 : 0;
+        else if (m->lte_rsrp)
+            m->bars = m->lte_rsrp >= -90 ? 4 : m->lte_rsrp >= -100 ? 3 : m->lte_rsrp >= -110 ? 2 : m->lte_rsrp >= -120 ? 1 : 0;
+        /* its data rate: the module's netdev (tf-hw's "dev", else V3E<n>net0 by its name) */
+        dev[0] = name[0] = 0;
+        if ((!jstr(jfind(it, "dev"), dev, sizeof dev) || !dev[0]) && jbool(jfind(it, "netdev"), 0) &&
+            jstr(jfind(it, "name"), name, sizeof name) && name[0])
+            snprintf(dev, sizeof dev, "%.11snet0", name);
+        modem_rate(s, dev, m);
         d->modem_n++;
     }
     /* 4G1 first, as the stock screen lists them (tf-hw reports by module id) */
@@ -1236,9 +1322,21 @@ static void topflow_cell_modem(struct sampler *s, devui_data_t *d)
     snprintf(m->oper, sizeof m->oper, "%.31s", d->operator_name);
     snprintf(m->sim_state, sizeof m->sim_state, "%.31s", d->sim_state);
     m->bars = d->bars;
-    if (ubus_call("network.interface.wwan", "status", NULL, s->buf, sizeof s->buf) &&
-        (a = jfind(s->buf, "ipv4-address")) != NULL && (p = a, (it = jnext(&p, NULL, 0)) != NULL))
-        jstr(jfind(it, "address"), m->wwan, sizeof m->wwan);
+    m->lte_rsrp = d->lte_rsrp;
+    m->nr_rsrp = d->nr_rsrp;
+    snprintf(m->lte_snr, sizeof m->lte_snr, "%s", d->lte_snr);
+    snprintf(m->nr_snr, sizeof m->nr_snr, "%s", d->nr_snr);
+    /* the stock's 5G temperature is the X75's own (the modem is on the SoC) */
+    if (d->cpu_temp > 0) { m->temp = (int)d->cpu_temp; m->has_temp = 1; }
+    snprintf(m->wwan, sizeof m->wwan, "disconnected");
+    if (ubus_call("network.interface.wwan", "status", NULL, s->buf, sizeof s->buf)) {
+        char addr[48] = "", l3[20] = "";
+        if ((a = jfind(s->buf, "ipv4-address")) != NULL && (p = a, (it = jnext(&p, NULL, 0)) != NULL))
+            jstr(jfind(it, "address"), addr, sizeof addr);
+        if (jbool(jfind(s->buf, "up"), 0) && addr[0]) snprintf(m->wwan, sizeof m->wwan, "connected");
+        if (!jstr(jfind(s->buf, "l3_device"), l3, sizeof l3) || !l3[0]) jstr(jfind(s->buf, "device"), l3, sizeof l3);
+        modem_rate(s, l3, m);
+    }
     d->modem_n++;
 }
 
@@ -1324,7 +1422,7 @@ static void *sampler_main(void *arg)
         g_wake_kick = 0;
         pthread_mutex_unlock(&g_wake_mu);
         /* no data rate or CPU load averaged over the dark spell: the next two samples give them anew */
-        if (slept) g_sampler.rate_valid = g_sampler.cpu_valid = 0;
+        if (slept) g_sampler.rate_valid = g_sampler.cpu_valid = g_sampler.mrate_valid = 0;
     }
     return NULL;
 }

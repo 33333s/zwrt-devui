@@ -63,7 +63,14 @@ ${CC:-cc} -std=c11 -O1 -Wall -Wextra -Wno-unused-parameter -Werror -D_GNU_SOURCE
     "$ROOT/src/data_ubus.c" "$ROOT/tests/topflow_backend_test.c" -o "$WORK/topflow_backend_test"
 echo MU5252 > "$WORK/model"
 : > "$WORK/ubus-tf.log"
+# the modems' netdevs (byte counters for the per-modem rates; the test raises them)
+for n in V3E1net0 rmnet_data0; do
+    mkdir -p "$WORK/net/$n/statistics"
+    echo 900000000 > "$WORK/net/$n/statistics/rx_bytes"
+    echo 100000000 > "$WORK/net/$n/statistics/tx_bytes"
+done
 (cd "$WORK" && DEVUI_UBUS="$ROOT/tests/mock_ubus.sh" DEVUI_UCI="$ROOT/tests/mock_uci.sh" \
     DEVUI_DHCP_LEASES="$WORK/dhcp.leases" MOCK_LOG="$WORK/ubus-tf.log" MOCK_STATE="$WORK/ubus-tf.state" TEST_DIR="$ROOT/tests" \
     MOCK_UCI="$WORK/uci-tf.set" MOCK_TOPFLOW=1 DEVUI_MODEL_FILE="$WORK/model" DEVUI_UBUS_WIFI_MS=300 DEVUI_POWEROFF=true \
+    DEVUI_NET_DIR="$WORK/net" \
     ./topflow_backend_test)

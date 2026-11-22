@@ -91,15 +91,50 @@ int main(void)
     CHECK_STR(d.modem[0].oper, d.operator_name);
     CHECK_STR(d.modem[0].sim_state, d.sim_state);
     CHECK(d.modem[0].bars == d.bars);
+    /* the screen's online test is the word "connected" (datad's wwan status): an address alone read 未连接 on all
+     * three (2026-11-23) */
+    CHECK_STR(d.modem[0].wwan, "connected");
+    CHECK(d.modem[0].lte_rsrp == d.lte_rsrp && d.modem[0].nr_rsrp == d.nr_rsrp);
+    CHECK_STR(d.modem[0].nr_snr, d.nr_snr);
+    CHECK(d.cpu_temp <= 0 || (d.modem[0].has_temp == 1 && d.modem[0].temp == (int)d.cpu_temp));
     CHECK_STR(d.modem[1].id, "4G1");
     CHECK_STR(d.modem[1].sim_state, "searching");
+    CHECK_STR(d.modem[1].wwan, "disconnected");
     CHECK(d.modem[1].bars == 0);
     CHECK_STR(d.modem[2].id, "4G2");
     CHECK_STR(d.modem[2].oper, "CMHK");
     CHECK_STR(d.modem[2].type, "LTE");
-    CHECK_STR(d.modem[2].wwan, "10.107.192.140");
+    CHECK_STR(d.modem[2].wwan, "connected");
     CHECK_STR(d.modem[2].sim_state, "ready");
-    CHECK(d.modem[2].bars == 4);
+    /* tf-hw's AT summary: RSRP / RSRQ (no SINR from these modules), the bands, bars from the RSRP */
+    CHECK(d.modem[2].lte_rsrp == -97);
+    CHECK_STR(d.modem[2].rsrq, "-11.5");
+    CHECK_STR(d.modem[2].band, "B3+B8");
+    CHECK(d.modem[2].bars == 3);
+    /* per-modem rates from the netdevs' byte counters (DEVUI_NET_DIR): 4G2 = V3E1net0 (by its name), 5G = the
+     * interface's l3_device; the screen's WAN rate is their sum */
+    {
+        const char *nd = getenv("DEVUI_NET_DIR");
+        static const char *const devs[2] = { "V3E1net0", "rmnet_data0" };
+        int t = 0;
+        for (int k = 0; nd && k < 2; k++) {
+            char path[256];
+            FILE *fp;
+            snprintf(path, sizeof path, "%s/%s/statistics/rx_bytes", nd, devs[k]);
+            if ((fp = fopen(path, "w"))) { fprintf(fp, "%d\n", 900000000 + (k + 1) * 4000000); fclose(fp); }
+            snprintf(path, sizeof path, "%s/%s/statistics/tx_bytes", nd, devs[k]);
+            if ((fp = fopen(path, "w"))) { fprintf(fp, "%d\n", 100000000 + (k + 1) * 500000); fclose(fp); }
+        }
+        while (t < 8000 && !(d.modem[2].rx_speed > 0 && d.modem[0].rx_speed > 0)) {
+            usleep(100000);
+            t += 100;
+            data_refresh_live(&d);
+        }
+        CHECK(nd != NULL);
+        CHECK(d.modem[2].rx_speed > 0 && d.modem[2].tx_speed > 0);
+        CHECK(d.modem[0].rx_speed > 0 && d.modem[0].tx_speed > 0);
+        CHECK(d.modem[1].rx_speed == 0);
+    }
 
     /* aggregation: lanes from the client's status file (one down), one path from the outer-path list only */
     CHECK(d.agg_present == 1 && d.agg_enabled == 1 && d.agg_online == 1);

@@ -36,6 +36,7 @@ typedef struct {
     char type[16], band[24], oper[32], sim_state[32], wwan[24];
     int  bars, lte_rsrp, nr_rsrp;
     char lte_snr[12], nr_snr[12];
+    char rsrq[12];                /* dB, shown where no SINR comes (TopFlow's external modules report RSRQ only) */
     long rx_speed, tx_speed;
     int  temp, has_temp;          /* thermal.modems[] matched by id */
 } devui_modem_t;

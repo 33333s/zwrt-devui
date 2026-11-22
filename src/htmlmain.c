@@ -5930,11 +5930,15 @@ static int build_kv(struct kv *t, const char *path)
                 const devui_modem_t *m = &d.modem[k];
                 int nr = m->nr_rsrp != 0;
                 char rsrp[12], sinr[12], band[24], rx[20], tx[20], oper[40], temp[12];
-                const char *st, *stc;
+                const char *st, *stc, *qlab = "SINR";
                 snprintf(rsrp, sizeof rsrp, "%d", nr ? m->nr_rsrp : m->lte_rsrp);
                 if (!(nr ? m->nr_rsrp : m->lte_rsrp)) snprintf(rsrp, sizeof rsrp, "-");
                 snprintf(sinr, sizeof sinr, "%s", signal_value_present(nr ? m->nr_snr : m->lte_snr)
                                                   ? (nr ? m->nr_snr : m->lte_snr) : "-");
+                if (!strcmp(sinr, "-") && m->rsrq[0]) {   /* a modem that reports no SINR (TopFlow's 4G modules) */
+                    qlab = "RSRQ";
+                    snprintf(sinr, sizeof sinr, "%s", m->rsrq);
+                }
                 if (nr && !strcmp(m->id, "5G") && d.nr_band[0])
                     snprintf(band, sizeof band, "%s", d.nr_band);
                 else if (!strncmp(m->band, "LTE BAND ", 9))
@@ -5954,10 +5958,10 @@ static int build_kv(struct kv *t, const char *path)
                     "<div class='mrow'><div class='mh'><span class='chip %s'>%s</span>"
                     "<span class='mo'>%s</span><span class='mst %s'>%s</span></div>"
                     "<div class='mm'><span class='ml'>%s</span><b class='%s'>%s</b>"
-                    "<span class='ml ml2'>SINR</span><b>%s</b><span class='mb'>%s · %s</span></div>"
+                    "<span class='ml ml2'>%s</span><b>%s</b><span class='mb'>%s · %s</span></div>"
                     "<div class='mr'><span class='acc'>↓</span>%s <span class='acc2'>↑</span>%s</div></div>",
                     nr ? "g5" : "g4", m->id, oper, stc, st,
-                    nr ? "NR" : "RSRP", signal_rsrp_class(rsrp), rsrp, sinr, band, temp, rx, tx);
+                    nr ? "NR" : "RSRP", signal_rsrp_class(rsrp), rsrp, qlab, sinr, band, temp, rx, tx);
             }
             if (o < (int)sizeof s_modemcards)
                 snprintf(s_modemcards + o, sizeof s_modemcards - o, "</div>");
