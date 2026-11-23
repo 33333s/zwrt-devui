@@ -734,14 +734,20 @@ static void sample_topflow(struct sampler *s, devui_data_t *d)
         d->cool_present = 1;
         mode[0] = 0;
         jstr(jfind(f, "mode"), mode, sizeof mode);
-        /* auto = the thermal zones' curve (the device tree's) = "automatic" here */
-        snprintf(d->fan_mode, sizeof d->fan_mode, "%s", strcmp(mode, "manual") ? "automatic" :
-                 pwm >= 255 ? "always_on" : "custom");
+        /* auto = the thermal zone's steps (the device tree's) = "automatic"; curve = the user's curve = "custom";
+         * manual at full speed = "always_on" (another fixed speed: none of the screen's three) */
+        snprintf(d->fan_mode, sizeof d->fan_mode, "%s", !strcmp(mode, "curve") ? "custom" :
+                 strcmp(mode, "manual") ? "automatic" : pwm >= 255 ? "always_on" : "manual");
         d->fan_pct = (int)(pwm * 100 / 255);
-        arr = jfind(s->buf, "temps");
-        for (tp = arr; arr && (t = jnext(&tp, NULL, 0)) != NULL; ) {
-            long mc = jlong(jfind(t, "mc"), 0);
-            if (mc / 1000 > d->fan_temp) d->fan_temp = (int)(mc / 1000);
+        /* beside the fan: the sensor that drives it (fan.temp_mc, sys-therm-4), else the hottest zone */
+        if (jlong(jfind(f, "temp_mc"), 0) > 0)
+            d->fan_temp = (int)((jlong(jfind(f, "temp_mc"), 0) + 500) / 1000);
+        else {
+            arr = jfind(s->buf, "temps");
+            for (tp = arr; arr && (t = jnext(&tp, NULL, 0)) != NULL; ) {
+                long mc = jlong(jfind(t, "mc"), 0);
+                if (mc / 1000 > d->fan_temp) d->fan_temp = (int)(mc / 1000);
+            }
         }
     }
 }
@@ -1873,10 +1879,12 @@ int datad_control(const char *action, const char *params_json,
         snprintf(args, sizeof args, "{\"enabled\":%s}", jbool(jfind(params, "enabled"), 0) ? "true" : "false");
         ok = ubus_call("topflow", "agg", args, reply, sizeof reply) && own_ok(reply);
     } else if (!strcmp(action, "cooling.fan.set_mode") && !strcmp(ubus_model_tag(), "MU5252")) {
-        /* TOPFLOW: always_on = full speed; automatic and custom = the thermal zones' curve */
+        /* TOPFLOW: always_on = full speed; custom = the user's curve (tf-hw fan curve: the saved points, else
+         * zwrt-datad's default); automatic = the thermal zone's steps */
         char m[16] = "";
         jstr(jfind(params, "mode"), m, sizeof m);
-        snprintf(args, sizeof args, "%s", !strcmp(m, "always_on") ? "{\"mode\":\"manual\",\"pwm\":255}" : "{\"mode\":\"auto\"}");
+        snprintf(args, sizeof args, "%s", !strcmp(m, "always_on") ? "{\"mode\":\"manual\",\"pwm\":255}" :
+                 !strcmp(m, "custom") ? "{\"mode\":\"curve\"}" : "{\"mode\":\"auto\"}");
         ok = ubus_call("topflow", "fan", args, reply, sizeof reply) && own_ok(reply);
     } else if (!strcmp(action, "ambient_light.set") && !strcmp(ubus_model_tag(), "MU5252")) {
         /* TOPFLOW: the ambient light sensor on / off (tf-hw als) */

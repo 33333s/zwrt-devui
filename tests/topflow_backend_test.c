@@ -149,11 +149,11 @@ int main(void)
     CHECK_STR(d.agg_path[2].label, "ETH");
     CHECK(d.agg_path[2].online == 1 && d.agg_path[2].latency_ms < 0);
 
-    /* the fan: manual at 255 = always on; the hottest zone */
+    /* the fan: manual at 255 = always on; beside it the sensor that drives it (fan.temp_mc), not the hottest zone */
     CHECK(d.cool_present == 1);
     CHECK_STR(d.fan_mode, "always_on");
     CHECK(d.fan_pct == 100);
-    CHECK(d.fan_temp == 47);
+    CHECK(d.fan_temp == 44);
 
     /* the liquid cooling: automatic, the pump at level 1 of 2 */
     CHECK_STR(d.liquid_mode, "automatic");
@@ -176,7 +176,10 @@ int main(void)
     CHECK(logged("topflow agg {\"enabled\":false}"));
     CHECK(datad_control("cooling.fan.set_mode", "{\"mode\":\"always_on\"}", out, sizeof out, 2000) == 1);
     CHECK(logged("topflow fan {\"mode\":\"manual\",\"pwm\":255}"));
+    /* the screen's "curve" is the user's curve (2026-11-23; it was plain auto before), "stock" the thermal zone */
     CHECK(datad_control("cooling.fan.set_mode", "{\"mode\":\"custom\"}", out, sizeof out, 2000) == 1);
+    CHECK(logged("topflow fan {\"mode\":\"curve\"}"));
+    CHECK(datad_control("cooling.fan.set_mode", "{\"mode\":\"automatic\"}", out, sizeof out, 2000) == 1);
     CHECK(logged("topflow fan {\"mode\":\"auto\"}"));
 
     /* the U60 Pro's own services (USB function, updater, slots) are not in the TOPFLOW image: never asked */
