@@ -669,6 +669,11 @@ static void sample_topflow(struct sampler *s, devui_data_t *d)
             m->bars = csq >= 20 ? 4 : csq >= 15 ? 3 : csq >= 10 ? 2 : csq >= 5 ? 1 : 0;
         else if (m->lte_rsrp)
             m->bars = m->lte_rsrp >= -90 ? 4 : m->lte_rsrp >= -100 ? 3 : m->lte_rsrp >= -110 ? 2 : m->lte_rsrp >= -120 ? 1 : 0;
+        /* its board temperature (tf-adb over the module's own ADB, as the stock reads it): temp_c when fresh */
+        if (jfind(it, "temp_c") && jnum(jfind(it, "temp_c"), &v) && v > -40 && v < 150) {
+            m->temp = (int)v;
+            m->has_temp = 1;
+        }
         /* its data rate: the module's netdev (tf-hw's "dev", else V3E<n>net0 by its name) */
         dev[0] = name[0] = 0;
         if ((!jstr(jfind(it, "dev"), dev, sizeof dev) || !dev[0]) && jbool(jfind(it, "netdev"), 0) &&

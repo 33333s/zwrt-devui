@@ -111,6 +111,9 @@ int main(void)
     CHECK_STR(d.modem[2].rsrq, "-11.5");
     CHECK_STR(d.modem[2].band, "B3+B8");
     CHECK(d.modem[2].bars == 3);
+    /* the module's own temperature (tf-adb), none for a module without a reading */
+    CHECK(d.modem[2].has_temp == 1 && d.modem[2].temp == 61);
+    CHECK(d.modem[1].has_temp == 0);
     /* per-modem rates from the netdevs' byte counters (DEVUI_NET_DIR): 4G2 = V3E1net0 (by its name), 5G = the
      * interface's l3_device; the screen's WAN rate is their sum */
     {
