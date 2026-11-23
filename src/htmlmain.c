@@ -8101,7 +8101,23 @@ int main(void)
             static uint32_t dump_chk;
             if (now - dump_chk >= 500) {
                 dump_chk = now;
-                if (access("/tmp/fb.dump", F_OK) != 0) maybe_dump_fb(&disp);
+                if (access("/tmp/fb.dump", F_OK) != 0 && access("/tmp/u60-dumpfb", F_OK) == 0) {
+                    if (!backlight_is_on() && !g_charge_boot) {
+                        /* dark (the frame is black): what lighting up shows - the lock screen, or the page it wakes
+                         * to - drawn behind the backlight at 0 (no live wallpaper), dumped, and the black frame put
+                         * back; lighting up draws it anew (screen_on).  The web page's mirror of the screen. */
+                        int quiet = g_render_quiet;
+                        g_render_quiet = 1;
+                        render(&disp, CUR_PATH);
+                        g_render_quiet = quiet;
+                        maybe_dump_fb(&disp);
+                        tx_wait();
+                        memset(disp.fb, 0, (size_t)disp.pitch_px * disp.height * sizeof(uint16_t));
+                        html_view_bg_drop(disp.fb);
+                        drm_disp_dirty(&disp, 0, 0, disp.width - 1, disp.height - 1);
+                    } else
+                        maybe_dump_fb(&disp);
+                }
             }
         }
         if (live_changed) state_pending = 1;
