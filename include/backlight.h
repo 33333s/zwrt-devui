@@ -23,6 +23,7 @@ void backlight_fade_on(void);
 void backlight_predim(void);  /* force live brightness to 1 (before a wake render) */
 
 void backlight_set(int level); /* set brightness directly (remembers on-level) */
+void backlight_set_saved(int level); /* remember on-level without turning backlight on */
 int  backlight_get(void);      /* current brightness */
 int  backlight_max(void);      /* max_brightness */
 

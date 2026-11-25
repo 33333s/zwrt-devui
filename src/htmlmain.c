@@ -373,11 +373,14 @@ static char g_dhcp_pool[80];
  * linger after a device leaves, so the device list filters against this (live
  * station dump) to match the vendor's "only connected" behavior. */
 static char g_assoc_macs[640];
+static int  g_assoc_known;
 
-/* Is this MAC currently associated to a radio? (case-insensitive substring) */
+/* Is this MAC currently connected (Wi-Fi STA or active wired/USB bridge port)? */
 static int mac_assoc(const char *mac)
 {
-    if (!g_assoc_macs[0] || !mac || !mac[0]) return 1;   /* unknown -> don't hide */
+    if (!mac || !mac[0]) return 0;
+    if (!g_assoc_known) return 1;     /* first sample not yet collected */
+    if (!g_assoc_macs[0]) return 0;   /* known empty: 0 connected devices */
     char lc[24]; int j = 0;
     for (const char *p = mac; *p && j < 23; p++) {
         char c = *p; if (c >= 'A' && c <= 'Z') c += 32; lc[j++] = c;
@@ -623,16 +626,38 @@ static void fmt_speed_c(char *o, size_t n, long bps) {
     else                    snprintf(o, n, "%ldB", bps);
 }
 /* Single speed value with unit, honoring the bit/byte-rate setting (matches the
- * status-bar units): bits=1 -> Mbps/Kbps/bps, bits=0 -> MB/s/KB/s/B/s. */
+ * status-bar units): bits=1 -> bps/Kbps/Mbps/Gbps (SI 1000),
+ * bits=0 -> B/s/KB/s/MB/s/GB/s (binary 1024, matching fmt_bytes). */
 static void fmt_speed_u(char *o, size_t n, long bps, int bits)
 {
-    double v = bps * (bits ? 8.0 : 1.0);
-    const char *unit; double div;
-    if (bits) { if (v >= 1e6) { unit = "Mbps"; div = 1e6; } else if (v >= 1e3) { unit = "Kbps"; div = 1e3; } else { unit = "bps"; div = 1; } }
-    else      { if (v >= 1e6) { unit = "MB/s"; div = 1e6; } else if (v >= 1e3) { unit = "KB/s"; div = 1e3; } else { unit = "B/s"; div = 1; } }
-    double val = v / div;
-    if (val >= 10) snprintf(o, n, "%.0f %s", val, unit);
-    else           snprintf(o, n, "%.1f %s", val, unit);
+    if (bps < 0) bps = 0;
+    if (bits) {
+        double v = bps * 8.0;
+        if (v < 999.5) snprintf(o, n, "%.0f bps", v);
+        else if (v < 999.5e3) {
+            double k = v / 1e3;
+            snprintf(o, n, k >= 10.0 ? "%.0f Kbps" : "%.1f Kbps", k);
+        } else if (v < 999.5e6) {
+            double m = v / 1e6;
+            snprintf(o, n, m >= 10.0 ? "%.0f Mbps" : "%.1f Mbps", m);
+        } else {
+            double g = v / 1e9;
+            snprintf(o, n, g >= 10.0 ? "%.1f Gbps" : "%.2f Gbps", g);
+        }
+    } else {
+        double v = (double)bps;
+        if (v < 1023.5) snprintf(o, n, "%.0f B/s", v);
+        else if (v < 1023.5 * 1024.0) {
+            double k = v / 1024.0;
+            snprintf(o, n, k >= 10.0 ? "%.0f KB/s" : "%.1f KB/s", k);
+        } else if (v < 1023.5 * 1048576.0) {
+            double m = v / 1048576.0;
+            snprintf(o, n, m >= 10.0 ? "%.0f MB/s" : "%.1f MB/s", m);
+        } else {
+            double g = v / 1073741824.0;
+            snprintf(o, n, g >= 10.0 ? "%.1f GB/s" : "%.2f GB/s", g);
+        }
+    }
 }
 
 /* ---- {{key}} template substitution ---- */
@@ -1133,7 +1158,7 @@ static const char *wifi_key_for(const char *ssid)
 #define AUX_CFG_MS    30000
 #define AUX_UCI_MS    60000
 typedef struct {
-    int w0_up, w2_up, psm, usbnet, typec_src, typec_attached;
+    int w0_up, w2_up, psm, usbnet, typec_src, typec_attached, macs_known;
     char pool[80];
     char macs[sizeof g_assoc_macs];
     int state_ok, cfg_ok;           /* replies fetched in this sample */
@@ -1171,7 +1196,7 @@ static void aux_collect(aux_sample_t *a, uint32_t now)
 {
     static uint32_t uci_at, cfg_at;
     static char pool[80];   /* "a.b.c.st - a.b.c.end" */
-    char v[64], cmd[512];
+    char v[64], cmd[1024];   /* room for a status query per access point */
     int o = 0;
 
     memset(a, 0, sizeof *a);
@@ -1189,15 +1214,35 @@ static void aux_collect(aux_sample_t *a, uint32_t now)
     o += snprintf(cmd + o, sizeof cmd - o,
                   "echo @PS; iw dev wlan0 get power_save 2>/dev/null || iw dev wlan2 get power_save 2>/dev/null;"
                   "echo @ST;");
-    int want_st = 1;
 #ifdef DEVUI_PLAIN_OPENWRT
-    {   /* the driver of this device logs an error for every station dump of an access point without stations:
-         * asked only while the wireless service counts some */
+    /* Query hostapd directly via ctrl sockets: instant, zero kernel dmesg spam, works in MLO & non-MLO */
+    if (access("/var/run/u60wifi/ctrl", X_OK) == 0) {
+        if (access("/var/run/u60wifi/mlo.active", F_OK) == 0 &&
+            access("/usr/libexec/u60pro-wifi/hostapd_cli-mlo", X_OK) == 0) {
+            o += snprintf(cmd + o, sizeof cmd - o,
+                          "/usr/libexec/u60pro-wifi/hostapd_cli-mlo -p /var/run/u60wifi/ctrl -i wlan0 -l 0 list_sta 2>/dev/null;"
+                          "/usr/libexec/u60pro-wifi/hostapd_cli-mlo -p /var/run/u60wifi/ctrl -i wlan0 -l 1 list_sta 2>/dev/null;");
+        } else {
+            for (int i = 0; i < 4; i++) {
+                char sp[64];
+                snprintf(sp, sizeof sp, "/var/run/u60wifi/ctrl/wlan%d", i);
+                if (access(sp, F_OK) == 0)
+                    o += snprintf(cmd + o, sizeof cmd - o,
+                                  "LD_LIBRARY_PATH=/opt/qca/lib /opt/qca/sbin/hostapd_cli -p /var/run/u60wifi/ctrl -i wlan%d list_sta 2>/dev/null;", i);
+            }
+        }
+    } else {
         static devui_data_t live;
-        want_st = data_refresh_live(&live) && live.clients_wifi > 0;
+        int want_st = data_refresh_live(&live) && live.clients_wifi > 0;
+        for (int i = 0; want_st && i < 4; i++) {
+            char path[48];
+            snprintf(path, sizeof path, "/sys/class/net/wlan%d", i);
+            if (access(path, F_OK) == 0)
+                o += snprintf(cmd + o, sizeof cmd - o, "iw dev wlan%d station dump 2>/dev/null;", i);
+        }
     }
-#endif
-    for (int i = 0; want_st && i < 4; i++) {
+#else
+    for (int i = 0; i < 4; i++) {
         char path[48];
         snprintf(path, sizeof path, "/sys/class/net/wlan%d", i);
         if (access(path, F_OK) == 0)
@@ -1205,6 +1250,7 @@ static void aux_collect(aux_sample_t *a, uint32_t now)
     }
     if (!dev_is_tf())   /* the TopFlow has no reverse charging */
         o += snprintf(cmd + o, sizeof cmd - o, "echo @TC; ubus call zwrt_bsp.typec list 2>/dev/null;");
+#endif
     int want_uci = !uci_at || now - uci_at >= AUX_UCI_MS;
     if (want_uci)
         snprintf(cmd + o, sizeof cmd - o,
@@ -1218,7 +1264,11 @@ static void aux_collect(aux_sample_t *a, uint32_t now)
         while (fgets(line, sizeof line, fp)) {
             if (line[0] == '@') { sec = line[1]; continue; }
             if (sec == 'P' && strstr(line, "Power save:")) a->psm = strstr(line, ": on") != NULL;
-            else if (sec == 'S' && !strncmp(line, "Station ", 8)) macs_add(a->macs, sizeof a->macs, line + 8);
+            else if (sec == 'S') {
+                if (!strncmp(line, "Station ", 8)) macs_add(a->macs, sizeof a->macs, line + 8);
+                else if (strlen(line) >= 17 && line[2] == ':' && line[5] == ':' && line[8] == ':' && line[11] == ':' && line[14] == ':')
+                    macs_add(a->macs, sizeof a->macs, line);
+            }
             else if (sec == 'T' && a->typec_src < 0 && strstr(line, "power_role")) {
                 if (strstr(line, "source")) a->typec_src = 1;
                 else if (strstr(line, "sink")) a->typec_src = 0;
@@ -1248,18 +1298,60 @@ static void aux_collect(aux_sample_t *a, uint32_t now)
     }
     snprintf(a->pool, sizeof a->pool, "%s", pool);
 
-    /* ARP-complete entries cover LAN/USB clients (leases alone linger 24h) */
-    FILE *arp = fopen("/proc/net/arp", "r");
-    if (arp) {
-        char line[256], ipa[64], hw[32], flags[16], mac[32];
-        int first = 1;
-        while (fgets(line, sizeof line, arp)) {
-            if (first) { first = 0; continue; }
-            if (sscanf(line, "%63s %31s %15s %31s", ipa, hw, flags, mac) == 4 && strcmp(flags, "0x0"))
-                macs_add(a->macs, sizeof a->macs, mac);
+    /* Wired / USB clients: read br-lan FDB directly and include ONLY non-local MACs on
+     * active (carrier=1) non-wireless bridge ports. Disconnected Wi-Fi clients linger in
+     * /proc/net/arp as 0x2 (STALE) for minutes, so we never pull Wi-Fi ports from ARP/FDB. */
+    int used_fdb = 0;
+    FILE *fdb = fopen("/sys/class/net/br-lan/brforward", "rb");
+    if (fdb) {
+        unsigned char wired_port[256];
+        memset(wired_port, 0, sizeof wired_port);
+        DIR *bd = opendir("/sys/class/net/br-lan/brif");
+        if (bd) {
+            struct dirent *de;
+            while ((de = readdir(bd)) != NULL) {
+                if (de->d_name[0] == '.') continue;
+                char p[160], pb[32];
+                snprintf(p, sizeof p, "/sys/class/net/%s/wireless", de->d_name);
+                if (access(p, F_OK) == 0) continue;   /* wireless port: tracked by hostapd/iw only */
+                snprintf(p, sizeof p, "/sys/class/net/%s/carrier", de->d_name);
+                if (!read_line_file(p, pb, sizeof pb) || pb[0] != '1') continue;
+                snprintf(p, sizeof p, "/sys/class/net/br-lan/brif/%s/port_no", de->d_name);
+                if (read_line_file(p, pb, sizeof pb)) {
+                    unsigned long pn = strtoul(pb, NULL, 0);
+                    if (pn > 0 && pn < 256) wired_port[pn] = 1;
+                }
+            }
+            closedir(bd);
         }
-        fclose(arp);
+        unsigned char ent[16];
+        while (fread(ent, 1, sizeof ent, fdb) == sizeof ent) {
+            int pno = ent[6] | ((int)ent[12] << 8);
+            int is_local = ent[7];
+            if (!is_local && pno > 0 && pno < 256 && wired_port[pno]) {
+                char mac[20];
+                snprintf(mac, sizeof mac, "%02x:%02x:%02x:%02x:%02x:%02x",
+                         ent[0], ent[1], ent[2], ent[3], ent[4], ent[5]);
+                macs_add(a->macs, sizeof a->macs, mac);
+            }
+        }
+        fclose(fdb);
+        used_fdb = 1;
     }
+    if (!used_fdb) {
+        FILE *arp = fopen("/proc/net/arp", "r");
+        if (arp) {
+            char line[256], ipa[64], hw[32], flags[16], mac[32];
+            int first = 1;
+            while (fgets(line, sizeof line, arp)) {
+                if (first) { first = 0; continue; }
+                if (sscanf(line, "%63s %31s %15s %31s", ipa, hw, flags, mac) == 4 && strcmp(flags, "0x0"))
+                    macs_add(a->macs, sizeof a->macs, mac);
+            }
+            fclose(arp);
+        }
+    }
+    a->macs_known = 1;
 }
 
 static void *aux_worker(void *arg)
@@ -1328,6 +1420,7 @@ static void aux_apply(void)
     g_wpsm = a.psm;
     if (a.pool[0]) snprintf(g_dhcp_pool, sizeof g_dhcp_pool, "%s", a.pool);
     snprintf(g_assoc_macs, sizeof g_assoc_macs, "%s", a.macs);
+    if (a.macs_known) g_assoc_known = 1;
     g_usb_net = a.usbnet;
     if (a.typec_src >= 0) g_typec_source = a.typec_src;
     g_typec_attached = a.typec_attached;
@@ -2841,7 +2934,7 @@ static void draw_native_statusbar(void)
                 for (char *v = dn; v; v = v == dn ? up : NULL)
                     if ((u = strchr(v, ' '))) {
                         if (strchr(u, '/')) { memmove(u, u + 1, strlen(u)); *strchr(u, '/') = 0; }
-                        else { u[0] = u[1] == 'M' || u[1] == 'K' ? u[1] : 0; u[1] = 0; }
+                        else { u[0] = (u[1] == 'G' || u[1] == 'M' || u[1] == 'K' || u[1] == 'b') ? u[1] : 0; u[1] = 0; }
                     }
             }
             snprintf(t, sizeof t, "↓ %s  ↑ %s", dn, up);
@@ -5737,8 +5830,8 @@ static int build_kv(struct kv *t, const char *path)
         }
         if (shown == 0)
             snprintf(s_clist, sizeof s_clist, "<div class='cli muted'>暂无已连接设备</div>");
-        /* keep the header count consistent with the filtered list */
-        if (g_assoc_macs[0]) snprintf(s_clients, sizeof s_clients, "%d", shown);
+        /* keep the header count consistent with the filtered list (including 0 when all disconnect) */
+        if (g_assoc_known) snprintf(s_clients, sizeof s_clients, "%d", shown);
     }
 
     /* ---- sms list (read-only page): collapsed cards, newest first. Each card is
@@ -8215,20 +8308,55 @@ int main(void)
              * shell without touching the power key: /tmp/u60-wake lights the screen as a short press does and
              * draws the page again; with "unlock" in it a screen locked without a PIN is unlocked as well. */
             static uint32_t wake_chk;
-            if (now - wake_chk >= 500) {
+            if (now - wake_chk >= 150) {
                 FILE *wf;
                 wake_chk = now;
                 if ((wf = fopen("/tmp/u60-wake", "r")) != NULL) {
-                    char word[16] = "";
-                    if (!fgets(word, sizeof word, wf)) word[0] = 0;
+                    char buf[128] = "";
+                    size_t n = fread(buf, 1, sizeof buf - 1, wf);
+                    buf[n] = 0;
                     fclose(wf);
                     unlink("/tmp/u60-wake");
-                    last_act = now;
-                    if (!strncmp(word, "unlock", 6) && g_lock_state == 1 && !lock_enabled()) { g_lock_state = 0; g_lock_hold = 0; }
-                    if (!backlight_is_on()) {
-                        if (ext_ok && devui_ext_active(&ext) && !g_lock_state) screen_on_ext(&disp, &ext);
-                        else screen_on(&disp, g_charge_boot ? NULL : CUR_PATH);
-                    } else need_render = 1;
+                    int want_on = 0, want_off = 0, want_unlock = 0, want_bright = -1, any_tok = 0;
+                    char *sp = NULL;
+                    for (char *tok = strtok_r(buf, " \t\r\n", &sp); tok; tok = strtok_r(NULL, " \t\r\n", &sp)) {
+                        any_tok = 1;
+                        if (!strcmp(tok, "off")) { want_off = 1; want_on = 0; }
+                        else if (!strcmp(tok, "on")) { want_on = 1; want_off = 0; }
+                        else if (!strcmp(tok, "unlock")) { want_on = 1; want_off = 0; want_unlock = 1; }
+                        else if (!strncmp(tok, "bright:", 7)) {
+                            int pct = atoi(tok + 7);
+                            if (pct >= 1 && pct <= 100) want_bright = pct;
+                        }
+                    }
+                    if (!any_tok) want_on = 1;
+                    if (want_bright >= 1) {
+                        int sb = 0, st = 0;
+                        if (g_sys_bright < 0 && data_screen_settings(&sb, &st) && sb >= 1) g_sys_bright = sb;
+                        int bmax = backlight_max(); if (bmax <= 0) bmax = 255;
+                        int lvl = (bmax * want_bright + 50) / 100;
+                        if (lvl < 1) lvl = 1;
+                        if (lvl > bmax) lvl = bmax;
+                        if (backlight_is_on() && !want_off) { backlight_set(lvl); need_render = 1; }
+                        else backlight_set_saved(lvl);
+                    }
+                    if (want_off) {
+                        scroll_inertia = 0; scroll_track_valid = 0; scroll_v = 0.0f;
+                        if (backlight_is_on()) {
+                            screen_off(&disp);
+                            if (!g_charge_boot) {
+                                if (ext_ok) devui_ext_deactivate(&ext);
+                                enter_lock(0);
+                            }
+                        }
+                    } else if (want_on) {
+                        last_act = now;
+                        if (want_unlock && g_lock_state == 1 && !lock_enabled()) { g_lock_state = 0; g_lock_hold = 0; }
+                        if (!backlight_is_on()) {
+                            if (ext_ok && devui_ext_active(&ext) && !g_lock_state) screen_on_ext(&disp, &ext);
+                            else screen_on(&disp, g_charge_boot ? NULL : CUR_PATH);
+                        } else need_render = 1;
+                    }
                 }
             }
         }
