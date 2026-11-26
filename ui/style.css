@@ -110,6 +110,9 @@ td.kv-l { width: 96px; color: #93a4b8; white-space: nowrap; }
 .sigtab .val { width: 178px; white-space: normal; overflow: hidden;
                word-wrap: break-word; overflow-wrap: break-word; word-break: break-all; }
 .sigtab .val.sm { font-size: 12px; line-height: 1.25; }
+.sysrow { overflow: hidden; padding: 4px 0; line-height: 18px; }
+.sysrow .sk { float: left; font-size: 13px; color: #93a4b8; white-space: nowrap; }
+.sysrow .sv { float: right; font-size: 11px; color: #f2f6fa; text-align: right; white-space: nowrap; }
 a.rev { text-decoration: none; font-size: 12px; padding: 1px 9px; border-radius: 10px;
         background: rgba(255,255,255,0.10); color: #f2f6fa; }
 a.rev.r { float: right; }
@@ -141,6 +144,8 @@ a.rev.r { float: right; }
 .home-fact { display: inline-block; box-sizing: border-box; width: 145px; margin: 0 2px; padding: 8px 4px; vertical-align: top;
              white-space: nowrap; overflow: hidden;
              border-radius: 14px; background: url(glass); border: 1px solid transparent; }
+.home-fact:first-child { width: 174px; }
+.home-fact:last-child { width: 116px; }
 .home-fact .fk { display: block; font-size: 11px; color: #93a4b8; }
 .home-fact .fv { display: block; margin-top: 2px; font-size: 13px; font-weight: 700; }
 

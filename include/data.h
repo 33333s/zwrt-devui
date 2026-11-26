@@ -56,6 +56,7 @@ typedef struct {
 
     /* network */
     char net_type[16];
+    char rat_badge[16];
     int  bars;
     char operator_name[48];
     char band[16];

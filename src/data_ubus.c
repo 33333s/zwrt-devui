@@ -1135,6 +1135,7 @@ static int sample_cell(struct sampler *s, devui_data_t *d)
     jstr(jfind(s->buf, "rat"), rat, sizeof rat);
     jstr(jfind(s->buf, "mode"), mode, sizeof mode);
     snprintf(d->net_type, sizeof d->net_type, "%.7s%s%.7s", rat, rat[0] && mode[0] ? " " : "", mode);
+    jstr(jfind(s->buf, "rat_badge"), d->rat_badge, sizeof d->rat_badge);
     jstr(jfind(s->buf, "operator"), d->operator_name, sizeof d->operator_name);
     jstr(jfind(s->buf, "band"), d->band, sizeof d->band);
     d->bars = (int)jlong(jfind(s->buf, "bars"), 0);
@@ -1671,14 +1672,29 @@ static int own_wifi_radio_set(const char *st, const char *band, int enabled)
 {
     const char *arr = jfind(st, "radios"), *ap = arr, *it;
     int want = own_band_index(band), done = 0, ok = 1;
+    int has_on[3] = { 0, 0, 0 };
     while (want >= 0 && arr && (it = jnext(&ap, NULL, 0)) != NULL) {
         char b[8], name[32], esc[40], args[96], reply[256];
+        int bi;
         jstr(jfind(it, "band"), b, sizeof b);
-        if (own_band_index(b) != want || !jstr(jfind(it, "name"), name, sizeof name) || !name[0]) continue;
+        bi = own_band_index(b);
+        if (bi >= 0 && bi < 3 && !jbool(jfind(it, "disabled"), 0)) has_on[bi] = 1;
+        if (bi != want || !jstr(jfind(it, "name"), name, sizeof name) || !name[0]) continue;
         jesc(name, esc, sizeof esc);
         snprintf(args, sizeof args, "{\"name\":\"%s\",\"disabled\":%s}", esc, enabled ? "false" : "true");
         if (!ubus_call(OWNWIFI, "radio", args, reply, sizeof reply) || !own_ok(reply)) ok = 0;
         done++;
+    }
+    if (!done && enabled && want >= 0) {
+        const char *mode = NULL;
+        if (want == 1) mode = has_on[0] ? "2g+5g" : "5g";
+        else if (want == 2) mode = has_on[0] ? "2g+6g" : "6g";
+        else if (want == 0) mode = has_on[2] ? "2g+6g" : (has_on[1] ? "2g+5g" : "2g");
+        if (mode) {
+            char args[96], reply[256];
+            snprintf(args, sizeof args, "{\"mode\":\"%s\",\"enabled\":true}", mode);
+            return ubus_call(OWNWIFI, "set", args, reply, sizeof reply) && own_ok(reply);
+        }
     }
     return done && ok;
 }

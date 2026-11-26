@@ -5653,17 +5653,20 @@ static int build_kv(struct kv *t, const char *path)
                  hsr_card_cls, s_oper, d.net_type, s_qci, s_ambr, hsr_mode_note, s_carriers);
     }
 
-    /* generation badge: 5GA / 5G+ / 5G / 4G / LTE / 3G */
+    /* generation badge: 5GA / 5G+ / 5G / 4G+ / 4G / LTE-A / LTE / 3G */
     int gen_nr_cc = nr_show_cc;
     int gen_nr_bw = nr_show_bw;
-    int op = 0;   /* 1 mobile, 2 unicom, 3 telecom, 4 broadnet, 5 other-mainland */
+    int gen_lte_cc = lte_show_cc;
+    int op = 0;   /* 1 mobile, 2 unicom, 3 telecom, 4 broadnet, 5 other-mainland, 6 CMHK */
     if (d.mcc == 460) {
         int m = d.mnc;
-        if (m == 0 || m == 2 || m == 4 || m == 7 || m == 8) op = 1;
+        if (m == 0 || m == 2 || m == 4 || m == 7 || m == 8 || m == 13 || m == 20) op = 1;
         else if (m == 1 || m == 6 || m == 9) op = 2;
-        else if (m == 3 || m == 5 || m == 11) op = 3;
+        else if (m == 3 || m == 5 || m == 11 || m == 12) op = 3;
         else if (m == 15) op = 4;
         else op = 5;
+    } else if (d.mcc == 454) {
+        if (d.mnc == 12 || d.mnc == 13) op = 6;
     }
     if (d.mcc == 460) {
         const char *cn = op == 1 ? "中国移动" : op == 2 ? "中国联通" :
@@ -5671,21 +5674,35 @@ static int build_kv(struct kv *t, const char *path)
         if (cn) snprintf(s_oper, sizeof s_oper, "%s", cn);
     }
     const char *gen = "--";
-    if (is_sa) {
-        if ((op == 1 || op == 4) && gen_nr_cc >= 3) gen = "5GA";
-        else if ((op == 2 || op == 3) && gen_nr_bw >= 200) gen = "5GA";
-        else if (gen_nr_bw > 100) gen = "5G+";
-        else gen = "5G";
-    } else if (is_nsa || is_endc) gen = "5G";
-    else if (is_lte) gen = (d.mcc == 460) ? "4G" : "LTE";
-    else if (d.net_type[0]) gen = "3G";
+    if (d.rat_badge[0]) {
+        gen = d.rat_badge;
+    } else if (is_sa) {
+        if (op == 1 || op == 4 || op == 6) {
+            if (gen_nr_cc >= 3) gen = "5GA";
+            else if (gen_nr_cc >= 2) gen = "5G+";
+            else gen = "5G";
+        } else if (op == 2 || op == 3) {
+            if (gen_nr_bw >= 200) gen = "5GA";
+            else if (gen_nr_bw > 100) gen = "5G+";
+            else gen = "5G";
+        } else {
+            gen = (gen_nr_cc >= 2) ? "5G+" : "5G";
+        }
+    } else if (is_nsa || is_endc) {
+        gen = "5G";
+    } else if (is_lte) {
+        if (d.mcc == 460) gen = (gen_lte_cc >= 2) ? "4G+" : "4G";
+        else              gen = (gen_lte_cc >= 2) ? "LTE-A" : "LTE";
+    } else if (d.net_type[0]) {
+        gen = "3G";
+    }
     snprintf(s_gen, sizeof s_gen, "%s", gen);
     const char *genc = "g3";
     if      (!strcmp(gen, "5GA")) genc = "g5ga";
     else if (!strcmp(gen, "5G+")) genc = "g5p";
     else if (!strcmp(gen, "5G"))  genc = "g5";
-    else if (!strcmp(gen, "4G"))  genc = "g4";
-    else if (!strcmp(gen, "LTE")) genc = "glte";
+    else if (!strcmp(gen, "4G") || !strcmp(gen, "4G+"))    genc = "g4";
+    else if (!strcmp(gen, "LTE") || !strcmp(gen, "LTE-A")) genc = "glte";
     snprintf(g_stat_time, sizeof g_stat_time, "%s", s_time);
     g_stat_sig = signal_level(d.nr_rsrp ? d.nr_rsrp : d.lte_rsrp);
     snprintf(g_stat_gen, sizeof g_stat_gen, "%s", gen);
