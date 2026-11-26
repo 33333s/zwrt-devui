@@ -412,7 +412,10 @@ int main(void)
     CHECK(logged("u60pro.wifi radio {\"name\":\"radio0\",\"disabled\":true}"));
     CHECK(datad_control("wifi.radio.set", "{\"band\":\"2g\",\"enabled\":true}", NULL, 0, 800) == 1);
     CHECK(logged("u60pro.wifi radio {\"name\":\"radio1\",\"disabled\":false}"));
-    CHECK(datad_control("wifi.radio.set", "{\"band\":\"5g\",\"enabled\":true}", NULL, 0, 800) == 0);   /* no radio on that band */
+    /* no radio on that band: switched on through the radio combination (2.4 GHz is off in this status, so 5 GHz alone) */
+    CHECK(datad_control("wifi.radio.set", "{\"band\":\"5g\",\"enabled\":true}", NULL, 0, 800) == 1);
+    CHECK(logged("u60pro.wifi set {\"mode\":\"5g\",\"enabled\":true}"));
+    CHECK(datad_control("wifi.radio.set", "{\"band\":\"5g\",\"enabled\":false}", NULL, 0, 800) == 0);   /* nothing to switch off */
     /* the NFC switch: reported by the service, and set on its own */
     CHECK(d.nfc_present == 1 && d.nfc_switch == 1);
     CHECK(datad_control("nfc.set", "{\"enabled\":false}", NULL, 0, 800) == 1);
