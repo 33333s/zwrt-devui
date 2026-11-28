@@ -77,6 +77,14 @@ void backlight_set(int level)
     else           { s_is_on = 0; }
 }
 
+void backlight_set_saved(int level)
+{
+    int max = read_int(BL_MAX, 255);
+    if (level < 1) level = 1;
+    if (level > max) level = max;
+    s_on_level = level;
+}
+
 /* Report the remembered user level (not the live, possibly-mid-fade value) so
  * the brightness slider never jumps around during the off/on fade animation. */
 int backlight_get(void) { return s_on_level; }

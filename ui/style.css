@@ -110,6 +110,9 @@ td.kv-l { width: 96px; color: #93a4b8; white-space: nowrap; }
 .sigtab .val { width: 178px; white-space: normal; overflow: hidden;
                word-wrap: break-word; overflow-wrap: break-word; word-break: break-all; }
 .sigtab .val.sm { font-size: 12px; line-height: 1.25; }
+.sysrow { overflow: hidden; padding: 4px 0; line-height: 18px; }
+.sysrow .sk { float: left; font-size: 13px; color: #93a4b8; white-space: nowrap; }
+.sysrow .sv { float: right; font-size: 11px; color: #f2f6fa; text-align: right; white-space: nowrap; }
 a.rev { text-decoration: none; font-size: 12px; padding: 1px 9px; border-radius: 10px;
         background: rgba(255,255,255,0.10); color: #f2f6fa; }
 a.rev.r { float: right; }
@@ -141,8 +144,15 @@ a.rev.r { float: right; }
 .home-fact { display: inline-block; box-sizing: border-box; width: 145px; margin: 0 2px; padding: 8px 4px; vertical-align: top;
              white-space: nowrap; overflow: hidden;
              border-radius: 14px; background: url(glass); border: 1px solid transparent; }
+.home-fact:first-child { width: 174px; }
+.home-fact:last-child { width: 116px; }
 .home-fact .fk { display: block; font-size: 11px; color: #93a4b8; }
 .home-fact .fv { display: block; margin-top: 2px; font-size: 13px; font-weight: 700; }
+.home-qos { margin: 6px 10px 0; padding: 5px 8px; border-radius: 12px; background: url(glass); border: 1px solid transparent;
+            text-align: center; font-size: 11px; color: #93a4b8; white-space: nowrap; overflow: hidden; }
+.home-qos b { color: #f2f6fa; font-weight: 700; }
+.home-qos .qsep { margin: 0 6px; color: #56677a; }
+.home-foot .simchip { padding: 1px 8px; border-radius: 10px; background: rgba(255,255,255,0.12); color: #f2f6fa; text-decoration: none; font-size: 12px; font-weight: 700; }
 
 /* ---- signal page: two gauges, native arcs into the boxes ---- */
 .gauges { font-size: 0; text-align: center; padding: 6px 4px 2px; }
@@ -236,6 +246,7 @@ a.rev.r { float: right; }
        border-radius: 14px; overflow: hidden; background: rgba(255,255,255,0.08); }
 .segc { display: table-cell; text-align: center; font-size: 15px; padding: 11px 0;
         text-decoration: none; white-space: nowrap; color: #c7d2de; }
+.seg2 .segc { width: 50%; font-size: 14px; padding: 10px 0; }
 .seg3 .segc { width: 33.33%; font-size: 14px; padding: 10px 0; }
 .seg4 .segc { width: 25%; }            /* explicit widths = equal cells */
 .seg5 .segc { width: 20%; font-size: 13px; padding: 10px 0; }
