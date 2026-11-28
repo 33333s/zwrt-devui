@@ -450,9 +450,10 @@ static int boot_is_charge_mode(void)
 {
     char mode[64];
 #ifdef DEVUI_PLAIN_OPENWRT
-    /* This system has no power-off charging: it only runs when the device is switched on (the vendor's mode
-     * controller and its state file are not here, and its boot flag is not on the command line). */
-    return 0;
+    {
+        const char *cf = getenv("DEVUI_CHARGE_FILE");
+        return access(cf && cf[0] ? cf : "/var/run/u60pro-charge-mode", F_OK) == 0;
+    }
 #endif
     if (read_mode_main_state(mode, sizeof mode)) {
         if (!strncmp(mode, "mode_power_off_", 15)) return 1;
@@ -1959,12 +1960,17 @@ static int function_page_open(const char *name)
     return 1;
 }
 
+static char g_toast[48];
+static uint32_t g_toast_until;
+
 static void subpage_close(void)
 {
     g_sheet = 0;
     g_subpage[0] = 0;
     g_subpage_path[0] = 0;
     g_scroll = 0;
+    g_toast[0] = 0;
+    g_toast_until = 0;
 }
 
 static const char *active_page_path(void)
@@ -2783,6 +2789,24 @@ static long     g_sms_del_armed = -1;
 static uint32_t g_sms_del_until;
 static long     g_sms_gone[4];
 static uint32_t g_sms_gone_until[4];
+static long     g_sms_read[8];
+static uint32_t g_sms_read_until[8];
+static void sms_mark_local_read(long id, uint32_t now)
+{
+    for (int i = 0; i < 8; i++)
+        if (g_sms_read[i] == id) { g_sms_read_until[i] = now + 15000; return; }
+    int slot = 0;
+    for (int i = 0; i < 8; i++)
+        if (!g_sms_read[i] || now >= g_sms_read_until[i]) { slot = i; break; }
+    g_sms_read[slot] = id;
+    g_sms_read_until[slot] = now + 15000;
+}
+static int sms_local_read(long id, uint32_t now)
+{
+    for (int i = 0; i < 8; i++)
+        if (g_sms_read[i] == id && now < g_sms_read_until[i]) return 1;
+    return 0;
+}
 static void sms_gone_add(long id, uint32_t now)
 {
     int k = 0;
@@ -2805,6 +2829,8 @@ static uint32_t g_cmp_sending_until;
 static char     g_sim_entry[12], g_sim_puk[12], g_sim_seen[12];
 static int      g_sim_stage;
 static uint32_t g_sim_busy_until;
+static int      g_sim_dual, g_sim_slot, g_simslot_pending;
+static uint32_t g_simslot_until;
 static void sim_entry_clear(void)
 {
     memset(g_sim_entry, 0, sizeof g_sim_entry);
@@ -3206,6 +3232,10 @@ static void charge_boot_refresh(struct charge_boot_state *s)
     if (!s->charger && read_long_path("/sys/class/power_supply/usb/present", &v))
         s->charger = v != 0;
     if (!s->charger && (s->charging || s->full)) s->charger = 1;
+    if (s->chg_uv <= 0 && read_long_path("/sys/class/power_supply/usb/voltage_now", &v) && v > 0)
+        s->chg_uv = v;
+    if (s->chg_ua <= 0 && read_long_path("/sys/class/power_supply/usb/current_now", &v))
+        s->chg_ua = v < 0 ? -v : v;
     if (s->pct < 0) s->pct = 0;
     if (s->pct > 100) s->pct = 100;
 }
@@ -3281,6 +3311,7 @@ static void render_charge_boot(drm_disp_t *disp)
     else
         snprintf(line2, sizeof line2, "按电源键可熄屏/亮屏");
     draw_center_text_px(W / 2, 364, line2, 14, 0, 0x8e, 0x98, 0xa6, 255);
+    draw_center_text_px(W / 2, 436, "短按亮/熄屏 · 长按电源键开机", 13, 0, 0x68, 0x74, 0x84, 255);
 
     drm_disp_dirty(disp, 0, 0, W - 1, H - 1);
     maybe_dump_fb(disp);
@@ -5059,7 +5090,7 @@ static int build_kv(struct kv *t, const char *path)
     static char s_cellid[20], s_pci[12], s_clients[8], s_up[24], s_rxs[20], s_txs[20];
     static char s_rxb[16], s_txb[16], s_cpu[8], s_mem[8], w_rsrp[6], w_rsrq[6], w_sinr[6], w_bw[6];
     static char s_oper[48], s_ssid[64], s_key[64], s_page[8], s_np[8], s_model[64], s_fw[80];
-    static char s_qci[8], s_ambr[24], s_sbar[640], s_dots[320], s_ta[16], s_tadist[24];
+    static char s_qci[8], s_ambr[32], s_sbar[640], s_dots[320], s_ta[16], s_tadist[24];
     static char s_nrports[64], s_nrbeam[128], s_nrvendor[64], s_sigadvstate[64], s_sigrefresh[16], s_signalcards[10000], s_neighborcards[7000];
     static char s_last_lte_nas[128] = "-";
         static char s_last_nr_nas[128] = "-";
@@ -5711,7 +5742,17 @@ static int build_kv(struct kv *t, const char *path)
     {
         g_stat_bat = clampi(d.bat_percent, 0, 100);
         g_stat_lowbat = d.bat_percent <= 20;
-        g_sms_unread_now = d.sms_unread > 0;
+        {
+            int ur = 0;
+            uint32_t nms = millis();
+            for (int si = 0; si < d.sms_n; si++) {
+#ifdef DEVUI_PLAIN_OPENWRT
+                if (sms_gone(d.sms[si].id, nms) || sms_local_read(d.sms[si].id, nms)) continue;
+#endif
+                if (d.sms[si].unread) ur++;
+            }
+            g_sms_unread_now = d.sms_n > 0 ? (ur > 0) : (d.sms_unread > 0);
+        }
         g_stat_rx = d.rx_speed;
         g_stat_tx = d.tx_speed;
         snprintf(s_sbar, sizeof s_sbar, "<div class='sbar'></div>");
@@ -5865,11 +5906,18 @@ static int build_kv(struct kv *t, const char *path)
             char esc[512];
             html_esc(esc, sizeof esc, prev);
             if (o >= (int)sizeof(s_smslist)) break;
+#ifdef DEVUI_PLAIN_OPENWRT
+            int is_un = d.sms[si].unread && !sms_local_read(d.sms[si].id, millis());
+#else
+            int is_un = d.sms[si].unread;
+#endif
             int wr = snprintf(s_smslist + o, sizeof(s_smslist) - o,
                 "<a href='act:sms:%ld' class='sms%s'>"
                 "<div class='smsh'><span class='smsn'>%s</span><span class='smsd'>%s</span></div>"
                 "<div class='smsp'>%s%s</div></a>",
-                d.sms[si].id, d.sms[si].unread ? " un" : "", d.sms[si].num, d.sms[si].date,
+                d.sms[si].id,
+                is_un ? " un" : "",
+                d.sms[si].num, d.sms[si].date,
                 esc, cut ? "…" : "");
             if (wr < 0) wr = 0;
             if (wr >= (int)(sizeof(s_smslist) - o)) {
@@ -6353,6 +6401,36 @@ static int build_kv(struct kv *t, const char *path)
         snprintf(s_kbd + o, sizeof s_kbd - o, "</div>");
     }
 #endif
+    static char s_homeqos[256], s_homesim[128], s_ccsim[640];
+    snprintf(s_homeqos, sizeof s_homeqos,
+             "<div class=\"home-qos\">QCI <b>%s</b><span class=\"qsep\">·</span>AMBR <b>%s</b></div>",
+             s_qci, s_ambr);
+    s_homesim[0] = s_ccsim[0] = 0;
+#ifdef DEVUI_PLAIN_OPENWRT
+    g_sim_dual = d.sim_dual;
+    g_sim_slot = d.sim_slot;
+    if (d.sim_dual) {
+        int cur = (d.sim_slot == 2) ? 2 : 1;
+        if (g_simslot_pending > 0) {
+            if (d.sim_slot == g_simslot_pending || now_ms > g_simslot_until) g_simslot_pending = 0;
+            else cur = g_simslot_pending;
+        }
+        snprintf(s_homesim, sizeof s_homesim,
+                 "<a href=\"act:sub:control.html\" class=\"hf simchip\">卡 %d</a>", cur);
+        snprintf(s_ccsim, sizeof s_ccsim,
+                 "<div class=\"card\"><div class=\"srow\"><span>SIM 卡槽</span><span class=\"sval\">%s</span></div>"
+                 "<div class=\"seg seg2\">"
+                 "<a href=\"act:simslot:1\" class=\"segc%s\">%s</a>"
+                 "<a href=\"act:simslot:2\" class=\"segc%s\">%s</a>"
+                 "</div></div>",
+                 g_simslot_pending ? "切换中…" : (cur == 2 ? "当前卡 2" : "当前卡 1"),
+                 cur == 1 ? " seg-on" : "", d.sim1_present ? "卡 1" : "卡 1 · 无卡",
+                 cur == 2 ? " seg-on" : "", d.sim2_present ? "卡 2" : "卡 2 · 无卡");
+    }
+#endif
+    t[i++] = (struct kv){ "HOMEQOS", s_homeqos };
+    t[i++] = (struct kv){ "HOMESIM", s_homesim };
+    t[i++] = (struct kv){ "CCSIM", s_ccsim };
     t[i++] = (struct kv){ "USEDLABEL", s_usedlab };
     t[i++] = (struct kv){ "SIMHINT", s_simhint };
     t[i++] = (struct kv){ "SIMTITLE", s_simtitle };
@@ -6431,8 +6509,11 @@ static int build_kv(struct kv *t, const char *path)
     }
     t[i++] = (struct kv){ "NETSEG", s_netseg };   t[i++] = (struct kv){ "TOAST", s_toast };
 #ifdef DEVUI_PLAIN_OPENWRT
-    /* with outside power a power-off is a restart (the backend asks again when it runs it) */
-    t[i++] = (struct kv){ "PWROFFLBL",  g_pwr_confirm == 1 ? (d.charger_connect ? "再按一次重启" : "再按一次") : "关机" };
+    {
+        const char *cc = getenv("DEVUI_CHARGE_CMD");
+        int has_chg = access(cc && cc[0] ? cc : "/usr/sbin/u60pro-charge", X_OK) == 0;
+        t[i++] = (struct kv){ "PWROFFLBL", g_pwr_confirm == 1 ? (d.charger_connect ? (has_chg ? "关机充电" : "再按一次重启") : "再按一次") : "关机" };
+    }
 #else
     t[i++] = (struct kv){ "PWROFFLBL",  g_pwr_confirm == 1 ? "再按一次" : "关机" };
 #endif
@@ -8173,7 +8254,12 @@ int main(void)
         enter_lock(0);                        /* boot into the locked preview */
         render(&disp, CUR_PATH);
     } else {
+        screen_settings_pull();
         render_charge_boot(&disp);
+        if (!backlight_is_on()) {
+            screen_warm_up(&disp);
+            backlight_fade_on();
+        }
     }
     uint32_t last_data = millis(), last_act = millis();
     unsigned datad_generation = data_backend_generation();
@@ -8279,7 +8365,23 @@ int main(void)
                 if (!backlight_is_on()) screen_on_ext(&disp, &ext);
                 else { devui_ext_deactivate(&ext); need_render = 1; }
             } else if (g_charge_boot) {
-                if (!backlight_is_on()) screen_on(&disp, NULL);
+                if (!backlight_is_on()) {
+                    screen_warm_up(&disp);
+                    backlight_fade_on();
+                }
+                html_view_fill_rect(0, 0, W, H, 0x09, 0x0d, 0x14, 255);
+                draw_center_text_px(W / 2, H / 2 - 8, "正在开机...", 22, 1, 0xf5, 0xf7, 0xfa, 255);
+                drm_disp_dirty(&disp, 0, 0, W - 1, H - 1);
+                tx_wait();
+#ifdef DEVUI_PLAIN_OPENWRT
+                {
+                    const char *cc = getenv("DEVUI_CHARGE_CMD");
+                    char shcmd[256];
+                    snprintf(shcmd, sizeof shcmd, "'%s' boot >/dev/null 2>&1 &",
+                             cc && cc[0] ? cc : "/usr/sbin/u60pro-charge");
+                    if (system(shcmd) < 0) {}
+                }
+#endif
             } else if (g_lock_state == 1 && !lock_enabled()) {   /* no PIN: the key unlocks */
                 g_lock_state = 0; g_lock_hold = 0;
                 menu = 1; g_pwr_confirm = 0;
@@ -8308,6 +8410,12 @@ int main(void)
                     }
                 } else if (!strcmp(ra, "sms.delete")) {
                     snprintf(g_toast, sizeof g_toast, "%s", rok ? "已删除" : "删除失败");
+                } else if (!strcmp(ra, "sim.set_slot")) {
+                    int target = g_simslot_pending;
+                    if (!rok) g_simslot_pending = 0;
+                    snprintf(g_toast, sizeof g_toast, "%s",
+                             rok ? (target == 2 ? "已切换至卡 2" : target == 1 ? "已切换至卡 1" : "已切换 SIM 卡")
+                                 : "切卡失败");
                 } else {
                     g_sim_busy_until = 0;
                     /* a wrong code only when the SIM said so (IncorrectPin, a PIN now blocked); anything else
@@ -8384,12 +8492,30 @@ int main(void)
             if (backlight_is_on() != data_awake) data_backend_set_awake(data_awake = backlight_is_on());
         }
         if (g_charge_boot) {
+#ifdef DEVUI_PLAIN_OPENWRT
+            static uint32_t chg_file_chk;
+            if (now - chg_file_chk >= 500) {
+                chg_file_chk = now;
+                if (!boot_is_charge_mode()) { g_run = 0; break; }
+            }
+#endif
             if (live_changed && data_backend_commit_latest()) {
                 state_pending = 0;
                 need_render = 1;
             }
+            int ctx = 0, cty = 0, ctp = 0;
+            touch_input_read(&touch, &ctx, &cty, &ctp);
             touch_input_clear_taps(&touch);
-            prev_press = 0;
+            if (ctp && !prev_press) {
+                last_act = now;
+                if (!backlight_is_on()) screen_on(&disp, NULL);
+            } else if (ctp && backlight_is_on()) {
+                last_act = now;
+            }
+            prev_press = ctp;
+            uint32_t coff = (g_autooff_ms > 0 && g_autooff_ms < 20000) ? (uint32_t)g_autooff_ms : 20000;
+            if (backlight_is_on() && now - last_act >= coff)
+                screen_off(&disp);
             if (now - last_data >= 120) { need_render = 1; last_data = now; }
             if (need_render && backlight_is_on()) render_charge_boot(&disp);
             was_on = backlight_is_on();
@@ -8984,6 +9110,21 @@ int main(void)
                             need_render = 1;
                             goto action_done;
                         }
+                        if (!strncmp(a, "simslot:", 8)) {
+                            int slot = atoi(a + 8);
+                            int cur = g_simslot_pending ? g_simslot_pending : (g_sim_slot == 2 ? 2 : 1);
+                            if (g_sim_dual && (slot == 1 || slot == 2) && slot != cur && !(g_simslot_pending && now < g_simslot_until)) {
+                                char params[32];
+                                snprintf(params, sizeof params, "{\"slot\":%d}", slot);
+                                datad_control_async("sim.set_slot", params, NULL);
+                                g_simslot_pending = slot;
+                                g_simslot_until = now + 25000;
+                                snprintf(g_toast, sizeof g_toast, "正在切换至卡 %d", slot);
+                                g_toast_until = now + 3000;
+                            }
+                            need_render = 1;
+                            goto action_done;
+                        }
                         if (!strncmp(a, "spin:", 5)) {    /* the SIM keypad */
                             const char *k = a + 5;
                             size_t n = strlen(g_sim_entry);
@@ -9523,6 +9664,9 @@ int main(void)
                                         g_sms_del_armed = -1;
 #endif
                                         if (sd.sms[i].unread && sd.sms[i].id > 0) {
+#ifdef DEVUI_PLAIN_OPENWRT
+                                            sms_mark_local_read(sd.sms[i].id, now);
+#endif
                                             char cmd[128], params[64];
                                             snprintf(cmd, sizeof cmd,
                                                 "ubus call zwrt_wms zwrt_wms_modify_tag '{\"id\":\"%ld;\",\"tag\":0}' >/dev/null 2>&1",

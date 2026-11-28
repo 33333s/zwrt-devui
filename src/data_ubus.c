@@ -846,27 +846,56 @@ static void sample_network(struct sampler *s, devui_data_t *d, char *uplink, siz
     snprintf(d->wan_status, sizeof d->wan_status, "%s", uplink[0] ? "connected" : "idle");
 
     if (dev[0]) {
-        char args[64], esc[40];
-        jesc(dev, esc, sizeof esc);
-        snprintf(args, sizeof args, "{\"name\":\"%s\"}", esc);
-        if (ubus_call("network.device", "status", args, s->buf, sizeof s->buf)) {
-            const char *st = jfind(s->buf, "statistics");
-            double rx = 0, tx = 0;
-            if (jnum(jfind(st, "rx_bytes"), &rx) && jnum(jfind(st, "tx_bytes"), &tx)) {
-                uint32_t now = mono_ms();
-                d->rx_bytes = (long)rx;
-                d->tx_bytes = (long)tx;
-                if (s->rate_valid && !strcmp(s->rate_dev, dev) && now != s->rate_t &&
-                    (long long)rx >= s->rate_rx && (long long)tx >= s->rate_tx) {
-                    uint32_t dt = now - s->rate_t;
-                    d->rx_speed = (long)(((long long)rx - s->rate_rx) * 1000 / dt);
-                    d->tx_speed = (long)(((long long)tx - s->rate_tx) * 1000 / dt);
+        /* Prefer QMI WDS live packet counters when the uplink is a qmicall cellular link:
+         * with IPA hardware offload enabled, LAN<->WWAN forwarded bytes bypass rmnet_data*
+         * netdev counters completely, whereas qmi-call's WDS stats include all IPA traffic. */
+        int got_live = 0;
+        if (uplink[0]) {
+            char lpath[96];
+            FILE *lf;
+            snprintf(lpath, sizeof lpath, "/var/run/qmicall-%s.stats.live", uplink);
+            lf = fopen(lpath, "r");
+            if (lf) {
+                long st_ts = 0;
+                unsigned long long l_rx = 0, l_tx = 0, l_ms = 0, l_rxs = 0, l_txs = 0;
+                if (fscanf(lf, "%ld %llu %llu %llu %llu %llu", &st_ts, &l_rx, &l_tx, &l_ms, &l_rxs, &l_txs) == 6) {
+                    uint32_t now = mono_ms();
+                    uint32_t age = now - (uint32_t)l_ms;
+                    if (age <= 5000u) {
+                        d->rx_bytes = (long)l_rx;
+                        d->tx_bytes = (long)l_tx;
+                        d->rx_speed = (long)l_rxs;
+                        d->tx_speed = (long)l_txs;
+                        s->rate_valid = 0;
+                        got_live = 1;
+                    }
                 }
-                snprintf(s->rate_dev, sizeof s->rate_dev, "%s", dev);
-                s->rate_rx = (long long)rx;
-                s->rate_tx = (long long)tx;
-                s->rate_t = now;
-                s->rate_valid = 1;
+                fclose(lf);
+            }
+        }
+        if (!got_live) {
+            char args[64], esc[40];
+            jesc(dev, esc, sizeof esc);
+            snprintf(args, sizeof args, "{\"name\":\"%s\"}", esc);
+            if (ubus_call("network.device", "status", args, s->buf, sizeof s->buf)) {
+                const char *st = jfind(s->buf, "statistics");
+                double rx = 0, tx = 0;
+                if (jnum(jfind(st, "rx_bytes"), &rx) && jnum(jfind(st, "tx_bytes"), &tx)) {
+                    uint32_t now = mono_ms();
+                    d->rx_bytes = (long)rx;
+                    d->tx_bytes = (long)tx;
+                    if (s->rate_valid && !strcmp(s->rate_dev, dev) && now != s->rate_t &&
+                        (long long)rx >= s->rate_rx && (long long)tx >= s->rate_tx) {
+                        uint32_t dt = now - s->rate_t;
+                        d->rx_speed = (long)(((long long)rx - s->rate_rx) * 1000 / dt);
+                        d->tx_speed = (long)(((long long)tx - s->rate_tx) * 1000 / dt);
+                    }
+                    snprintf(s->rate_dev, sizeof s->rate_dev, "%s", dev);
+                    s->rate_rx = (long long)rx;
+                    s->rate_tx = (long long)tx;
+                    s->rate_t = now;
+                    s->rate_valid = 1;
+                }
             }
         }
     } else s->rate_valid = 0;
@@ -1176,6 +1205,23 @@ static int sample_cell(struct sampler *s, devui_data_t *d)
             jstr(jfind(sim, "state"), d->sim_state, sizeof d->sim_state);
             d->sim_pin_retries = (int)jlong(jfind(sim, "pin_retries"), -1);
             d->sim_puk_retries = (int)jlong(jfind(sim, "puk_retries"), -1);
+            d->sim_dual = jbool(jfind(sim, "dual_sim"), 0);
+            d->sim_slot = (int)jlong(jfind(sim, "slot"), 0);
+        }
+        {
+            const char *ss = jfind(s->buf, "sim_slots");
+            if (ss && *ss == '{') {
+                if (jbool(jfind(ss, "dual_sim"), 0)) d->sim_dual = 1;
+                int as = (int)jlong(jfind(ss, "active_slot"), 0);
+                if (as == 1 || as == 2) d->sim_slot = as;
+                const char *arr = jfind(ss, "slots"), *sp = arr, *sit;
+                while (arr && *arr == '[' && (sit = jnext(&sp, NULL, 0)) != NULL) {
+                    int sl = (int)jlong(jfind(sit, "slot"), 0);
+                    int pr = jbool(jfind(sit, "present"), 0);
+                    if (sl == 1) d->sim1_present = pr;
+                    else if (sl == 2) d->sim2_present = pr;
+                }
+            }
         }
         if (u && *u == '{') {
             int a = jnum(jfind(u, "rx"), &d->usage_rx), b = jnum(jfind(u, "tx"), &d->usage_tx);
@@ -1825,8 +1871,18 @@ int datad_control(const char *action, const char *params_json,
         }
         free(st);
         if (ext < 0 && (fp = fopen("/sys/class/power_supply/usb/online", "r"))) { ext = fgetc(fp) == '1'; fclose(fp); }
-        if (ext != 0) ok = ubus_call("system", "reboot", NULL, reply, sizeof reply);
-        else {
+        if (ext != 0) {
+            /* with outside power: the power-off charging mode (u60pro-charge enter); a restart where that program
+             * is missing.  DEVUI_CHARGE_CMD names another program (tests). */
+            const char *chg = getenv("DEVUI_CHARGE_CMD");
+            if (!chg || !chg[0]) chg = "/usr/sbin/u60pro-charge";
+            if (access(chg, X_OK) == 0) {
+                char cmd[256];
+                snprintf(cmd, sizeof cmd, "'%s' enter >/dev/null 2>&1 &", chg);
+                char *argv[] = { "/bin/sh", "-c", cmd, NULL };
+                ok = run_capture(argv, NULL, 0, 3000) == 0;
+            } else ok = ubus_call("system", "reboot", NULL, reply, sizeof reply);
+        } else {
             const char *prog = getenv("DEVUI_POWEROFF");
             char *argv[] = { (char *)(prog && prog[0] ? prog : "poweroff"), NULL };
             ok = run_capture(argv, NULL, 0, 5000) == 0;
@@ -1892,7 +1948,7 @@ int datad_control(const char *action, const char *params_json,
         if (snprintf(args, sizeof args, "{\"action\":\"%s\",\"params\":%s}", esc, params) < (int)sizeof args)
             /* sending a message or checking a PIN waits for the modem and the SIM */
             ok = ubus_call_wait(CELL, "control", args, reply, sizeof reply,
-                                !strcmp(action, "sms.send") || !strcmp(action, "sms.delete") || !strncmp(action, "sim.", 4) ? 30 : 2);
+                                !strncmp(action, "sms.", 4) || !strncmp(action, "sim.", 4) ? 30 : 2);
         if (ok) put_reply(out, cap, reply);
         return ok;
     } else if (!strcmp(action, "aggregation.set") && !strcmp(ubus_model_tag(), "MU5252")) {

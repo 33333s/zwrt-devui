@@ -176,6 +176,7 @@ typedef struct {
      * illegal or busy) with its tries left (-1: unknown), and this month's traffic in bytes (usage_ok 0: none) */
     char sim_state[12];
     int  sim_pin_retries, sim_puk_retries;
+    int  sim_dual, sim_slot, sim1_present, sim2_present;
     int  usage_ok;
     double usage_rx, usage_tx;
     char usage_since[12];
