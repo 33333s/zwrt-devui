@@ -893,7 +893,7 @@ static void cell_neighbors(const char *parent, const char *rat, devui_data_t *d)
 }
 
 /* The secondary carriers in lte.carriers / nr.carriers ({primary, band, earfcn or arfcn, pci, bw, rsrp, rsrq, sinr}; only band and
- * the channel always there) appended to dst as the pages' CA groups "idx,pci,-,band,arfcn,bw,-,rsrp,rsrq,sinr,-", the field
+ * the channel always there; state "deactivated" without rsrp: -140, which the pages show as not active) appended to dst as the pages' CA groups "idx,pci,-,band,arfcn,bw,-,rsrp,rsrq,sinr,-", the field
  * order of the stock lteca / nrca, band as a number, "-" where unknown (the pages split on commas and drop empty fields).
  * The serving cell (primary true, or without that key the serving cell's channel) is shown from its own fields and left
  * out here, as is a carrier without a bandwidth (the pages count and add up only carriers with one). */
@@ -916,6 +916,12 @@ static void cell_scells(const char *parent, long serving, char *dst, size_t n, i
         if ((v = jfind(it, "rsrp"))) snprintf(rp, sizeof rp, "%ld", jlong(v, 0));
         if ((v = jfind(it, "rsrq"))) snprintf(rq, sizeof rq, "%ld", jlong(v, 0));
         if ((v = jfind(it, "sinr"))) { sinr_text(v, sn, sizeof sn); if (!sn[0]) snprintf(sn, sizeof sn, "-"); }
+        {   /* switched off by the network until traffic comes: no measurement; the pages mark a carrier at the
+             * -140 dBm floor as not active */
+            char st[16];
+            jstr(jfind(it, "state"), st, sizeof st);
+            if (!strcmp(st, "deactivated") && !strcmp(rp, "-")) snprintf(rp, sizeof rp, "-140");
+        }
         len = snprintf(g, sizeof g, "%s%d,%s,-,%.4s,%ld,%ld,-,%s,%s,%s,-", o ? ";" : "", idx, pci, bn, ch, mhz, rp, rq, sn);
         if (len <= 0 || (size_t)len >= sizeof g || o + (size_t)len >= n) break;   /* whole groups only */
         memcpy(dst + o, g, (size_t)len + 1);

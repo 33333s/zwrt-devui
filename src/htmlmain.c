@@ -2618,6 +2618,7 @@ static int car_row(char *buf, int o, int cap, const char *band, const char *bw,
     rq = !has_rsrp || inactive ? "q-off" : rp >= -85 ? "q-good" : rp >= -105 ? "q-mid" : "q-bad";
     sq = !has_sinr || inactive ? "q-off" : sn >= 13  ? "q-good" : sn >= 0    ? "q-mid" : "q-bad";
     tag = inactive ? "<span class='coff'>未激活</span>" : "";
+    if (inactive) rsrp_show = sinr_show = "-";   /* the -140 dBm floor is no measurement: the tag says why */
     carrier_metric_html(extra, sizeof extra, metric, is_nr_metric);
     if (signal_value_present(bw))
         snprintf(bw_text, sizeof bw_text, "%sM", bw);
@@ -5088,7 +5089,7 @@ static int build_kv(struct kv *t, const char *path)
     static char s_time[8], s_bat[8], s_rsrp[12], s_rsrq[12], s_sinr[12], s_bw[12], s_date[40];
     static char s_siggauges[400];
     static char s_cellid[20], s_pci[12], s_clients[8], s_up[24], s_rxs[20], s_txs[20];
-    static char s_rxb[16], s_txb[16], s_cpu[8], s_mem[8], w_rsrp[6], w_rsrq[6], w_sinr[6], w_bw[6];
+    static char s_rxb[16], s_txb[16], s_totb[16], s_cpu[8], s_mem[8], w_rsrp[6], w_rsrq[6], w_sinr[6], w_bw[6];
     static char s_oper[48], s_ssid[64], s_key[64], s_page[8], s_np[8], s_model[64], s_fw[80];
     static char s_qci[8], s_ambr[32], s_sbar[640], s_dots[320], s_ta[16], s_tadist[24];
     static char s_nrports[64], s_nrbeam[128], s_nrvendor[64], s_sigadvstate[64], s_sigrefresh[16], s_signalcards[10000], s_neighborcards[7000];
@@ -5157,6 +5158,7 @@ static int build_kv(struct kv *t, const char *path)
     fmt_speed_u(s_txs, sizeof s_txs, d.tx_speed, g_speed_bits);
     fmt_bytes(s_rxb, sizeof s_rxb, d.rx_bytes);
     fmt_bytes(s_txb, sizeof s_txb, d.tx_bytes);
+    fmt_bytes(s_totb, sizeof s_totb, d.rx_bytes + d.tx_bytes);   /* the home page: down and up together */
     snprintf(s_cpu, sizeof s_cpu, "%ld", d.cpu_temp);
     snprintf(s_mem, sizeof s_mem, "%ld", d.mem_used_pct);
     snprintf(s_oper, sizeof s_oper, "%s", d.operator_name[0] ? d.operator_name : "--");
@@ -6223,6 +6225,7 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "CLIENTS", s_clients };  t[i++] = (struct kv){ "UPTIME", s_up };
     t[i++] = (struct kv){ "RXSPEED", s_rxs };      t[i++] = (struct kv){ "TXSPEED", s_txs };
     t[i++] = (struct kv){ "RXBYTES", s_rxb };      t[i++] = (struct kv){ "TXBYTES", s_txb };
+    t[i++] = (struct kv){ "USEDTOTAL", s_totb };
     t[i++] = (struct kv){ "CPU", s_cpu };          t[i++] = (struct kv){ "MEM", s_mem };
     t[i++] = (struct kv){ "QCI", s_qci };          t[i++] = (struct kv){ "AMBR", s_ambr };
     t[i++] = (struct kv){ "SSID", s_ssid };        t[i++] = (struct kv){ "KEY", s_key };
@@ -6282,10 +6285,11 @@ static int build_kv(struct kv *t, const char *path)
     s_cmpnum[0] = s_cmptext[0] = s_kbd[0] = s_smsnew[0] = 0;
 #ifdef DEVUI_PLAIN_OPENWRT
     if (d.usage_ok) {
-        double b[2] = { d.usage_rx, d.usage_tx };
-        char *o[2] = { s_rxb, s_txb };
+        /* down, up, and both together (the home page shows the total; the web pages have each) */
+        double b[3] = { d.usage_rx, d.usage_tx, d.usage_rx + d.usage_tx };
+        char *o[3] = { s_rxb, s_txb, s_totb };
         snprintf(s_usedlab, sizeof s_usedlab, "本月已用");
-        for (int k = 0; k < 2; k++) {
+        for (int k = 0; k < 3; k++) {
             if (b[k] >= 1073741824.0) snprintf(o[k], 16, "%.2f GB", b[k] / 1073741824.0);
             else                      snprintf(o[k], 16, "%.1f MB", b[k] / 1048576.0);
         }
