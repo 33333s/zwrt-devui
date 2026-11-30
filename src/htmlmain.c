@@ -2055,6 +2055,17 @@ static const char *speedtest_function_tile_html(void)
            "</a>";
 }
 
+/* TOPFLOW: the MU5252 page (the three lines' cards and this month's traffic) */
+static const char *tf_function_tile_html(void)
+{
+    if (!dev_is_tf()) return "";
+    return "<a href='act:sub:mu5252.html' class='func-tile ft-signal'>"
+           "<span class='func-ic' id='fic-tf'></span><span class='func-go'>&gt;</span>"
+           "<span class='func-name'>MU5252</span>"
+           "<span class='func-desc'>三路切卡和本月流量</span>"
+           "</a>";
+}
+
 static const char *custom_function_tiles_html(void)
 {
     static char buf[8192];
@@ -2832,6 +2843,14 @@ static int      g_sim_stage;
 static uint32_t g_sim_busy_until;
 static int      g_sim_dual, g_sim_slot, g_simslot_pending;
 static uint32_t g_simslot_until;
+/* TOPFLOW's MU5252 page: a card switch is asked twice (the first tap arms it for 4 s: no switch by a stray or a double
+ * tap), then held as pending - the line's control greyed - until the device says the switch runs and then that it is
+ * over (or 15 s pass without it saying so).  Lines: 0 the built-in 5G (SIM slots 1 / 2), 1 module V3E1 (4G2),
+ * 2 module V3E2 (4G1) (cards 0 the tray's SIM / 1 the built-in card).  cur / dis as the page last showed them. */
+static char     g_tfcard_arm[8];
+static uint32_t g_tfcard_arm_until;
+static int      g_tfcard_pend[3] = { -1, -1, -1 }, g_tfcard_cur[3] = { -1, -1, -1 }, g_tfcard_dis[3] = { 1, 1, 1 };
+static uint32_t g_tfcard_pend_at[3];
 static void sim_entry_clear(void)
 {
     memset(g_sim_entry, 0, sizeof g_sim_entry);
@@ -3074,7 +3093,7 @@ static void draw_dials(void)
 }
 
 /* Function-list icons, drawn in the primary accent into the empty .func-ic
- * circles: #fic-wifi, #fic-sms, #fic-cell, #fic-lock, #fic-speed and a generic
+ * circles: #fic-wifi, #fic-sms, #fic-cell, #fic-lock, #fic-tf, #fic-speed and a generic
  * app grid for each #fic-custom-N. */
 static void draw_func_icons(void)
 {
@@ -3116,6 +3135,15 @@ static void draw_func_icons(void)
         html_view_line(cx - 5.5f, cy - 5.f, cx - 5.5f, cy - 1.f, t, RGB3(c), 255);
         html_view_line(cx + 5.5f, cy - 5.f, cx + 5.5f, cy - 1.f, t, RGB3(c), 255);
         html_view_fill_round_rect((int)(cx - 9.f), (int)(cy - 1.f), 18, 12, 3, RGB3(c), 255);
+    }
+    if (FIC("#fic-tf")) {                       /* TOPFLOW's MU5252 page: a SIM card (corner cut) with its chip */
+        float l = cx - 7.f, r = cx + 7.f, tp = cy - 10.f, bt = cy + 10.f;
+        html_view_line(l, tp, r - 5.f, tp, t, RGB3(c), 255);
+        html_view_line(r - 5.f, tp, r, tp + 5.f, t, RGB3(c), 255);
+        html_view_line(r, tp + 5.f, r, bt, t, RGB3(c), 255);
+        html_view_line(l, bt, r, bt, t, RGB3(c), 255);
+        html_view_line(l, tp, l, bt, t, RGB3(c), 255);
+        html_view_fill_round_rect((int)(cx - 4.f), (int)(cy - 1.f), 8, 7, 2, RGB3(c), 255);
     }
     if (FIC("#fic-speed")) {                    /* speedometer */
         html_view_arc(cx, cy + 3.f, 11.f, t, -120.f, 120.f, RGB3(c), 255);
@@ -6064,9 +6092,9 @@ static int build_kv(struct kv *t, const char *path)
 #endif
 
     /* ---- TopFlow: modems, aggregation, cooling (empty on other models) ---- */
-    static char s_modemcards[3200], s_aggpaths[1400], s_aggstate[64], s_aggsum[40];
+    static char s_modemcards[3600], s_aggpaths[1400], s_aggstate[64], s_aggsum[40], s_tfcards[3600];
     static char s_fanseg[420], s_liqseg[420], s_fanstate[40], s_liqstate[40], s_temps[640], s_ccextra[720];
-    s_modemcards[0] = s_aggpaths[0] = s_aggsum[0] = s_temps[0] = s_ccextra[0] = 0;
+    s_modemcards[0] = s_aggpaths[0] = s_aggsum[0] = s_temps[0] = s_ccextra[0] = s_tfcards[0] = 0;
     s_fanseg[0] = s_liqseg[0] = 0;
     snprintf(s_aggstate, sizeof s_aggstate, "—");
     snprintf(s_fanstate, sizeof s_fanstate, "—");
@@ -6090,7 +6118,7 @@ static int build_kv(struct kv *t, const char *path)
                 const devui_modem_t *m = &d.modem[k];
                 int nr = m->nr_rsrp != 0;
                 char rsrp[12], sinr[12], band[24], rx[20], tx[20], oper[40], temp[12];
-                const char *st, *stc, *qlab = "SINR";
+                const char *st, *stc, *qlab = "SINR", *cardtag = "";
                 snprintf(rsrp, sizeof rsrp, "%d", nr ? m->nr_rsrp : m->lte_rsrp);
                 if (!(nr ? m->nr_rsrp : m->lte_rsrp)) snprintf(rsrp, sizeof rsrp, "-");
                 snprintf(sinr, sizeof sinr, "%s", signal_value_present(nr ? m->nr_snr : m->lte_snr)
@@ -6114,18 +6142,100 @@ static int build_kv(struct kv *t, const char *path)
                 html_esc(oper, sizeof oper, m->oper[0] ? m->oper : "--");
                 if (m->has_temp) snprintf(temp, sizeof temp, "%d°", m->temp);
                 else             snprintf(temp, sizeof temp, "--");
+                /* the card in use (switched on the MU5252 page): the modules' tray SIM / built-in card, the 5G's slot */
+                if (!strcmp(m->id, "5G"))
+                    cardtag = !d.sim_dual ? "" : d.sim_slot == 2 ? "<span class='mcard'>卡 2</span>" : "<span class='mcard'>卡 1</span>";
+                else
+                    cardtag = m->card_sw >= 0 ? "<span class='mcard'>切卡中</span>" :
+                              m->card == 1 ? "<span class='mcard'>内置卡</span>" :
+                              m->card == 0 ? "<span class='mcard'>实体卡</span>" : "";
                 o += snprintf(s_modemcards + o, sizeof s_modemcards - o,
                     "<div class='mrow'><div class='mh'><span class='chip %s'>%s</span>"
-                    "<span class='mo'>%s</span><span class='mst %s'>%s</span></div>"
+                    "<span class='mo'>%s</span>%s<span class='mst %s'>%s</span></div>"
                     "<div class='mm'><span class='ml'>%s</span><b class='%s'>%s</b>"
                     "<span class='ml ml2'>%s</span><b>%s</b><span class='mb'>%s · %s</span></div>"
                     "<div class='mr'><span class='acc'>↓</span>%s <span class='acc2'>↑</span>%s</div></div>",
-                    nr ? "g5" : "g4", m->id, oper, stc, st,
+                    nr ? "g5" : "g4", m->id, oper, cardtag, stc, st,
                     nr ? "NR" : "RSRP", signal_rsrp_class(rsrp), rsrp, qlab, sinr, band, temp, rx, tx);
             }
             if (o < (int)sizeof s_modemcards)
                 snprintf(s_modemcards + o, sizeof s_modemcards - o, "</div>");
         }
+#ifdef DEVUI_PLAIN_OPENWRT
+        /* the MU5252 page: the three lines' cards, each switched by two taps and greyed while a switch runs, with
+         * this month's traffic on the card in use; then the month through the aggregation */
+        {
+            static const char *const ln_id[3] = { "5G", "4G2", "4G1" };
+            int o = snprintf(s_tfcards, sizeof s_tfcards,
+                             "<div class='card'><div class='title'>切卡<span class='sub'>点两次切换</span></div>");
+            for (int pass = 0; pass < 3 && o < (int)sizeof s_tfcards; pass++) {
+                int line = pass == 0 ? 0 : pass == 1 ? 2 : 1;   /* shown 5G, 4G1, 4G2 */
+                const devui_modem_t *m = NULL;
+                char used[24], lab0[40], lab1[40], cls0[24], cls1[24], key0[8], key1[8];
+                const char *sval, *chip = line == 0 ? "g5" : "g4";
+                int cur, sw, v0 = line == 0 ? 1 : 0, v1 = line == 0 ? 2 : 1, present;
+                for (int k = 0; k < d.modem_n; k++)
+                    if (!strcmp(d.modem[k].id, ln_id[line])) m = &d.modem[k];
+                present = m != NULL;
+                if (line == 0) {
+                    cur = d.sim_dual ? (d.sim_slot == 2 ? 2 : 1) : -1;
+                    sw = g_simslot_pending > 0;
+                    if (sw) cur = g_simslot_pending;
+                } else {
+                    cur = m ? m->card : -1;
+                    /* pending: held while the device says a switch runs, else for 15 s after the tap */
+                    if (g_tfcard_pend[line] >= 0 && !(m && m->card_sw >= 0) && tnow - g_tfcard_pend_at[line] > 15000)
+                        g_tfcard_pend[line] = -1;
+                    sw = (m && m->card_sw >= 0) || g_tfcard_pend[line] >= 0;
+                    if (sw) cur = m && m->card_sw >= 0 ? m->card_sw : g_tfcard_pend[line];
+                }
+                g_tfcard_cur[line] = cur;
+                g_tfcard_dis[line] = sw || cur < 0 || !present;
+                if (m && m->usage_ok) {
+                    char b[20];
+                    fmt_bytes(b, sizeof b, (long)(m->usage_rx + m->usage_tx));
+                    snprintf(used, sizeof used, "本月 %s", b);
+                } else snprintf(used, sizeof used, "本月 —");
+                sval = !present ? "未接入" : sw ? "切换中…" : cur < 0 ? (line == 0 ? "单卡" : "读取中") :
+                       line == 0 ? (cur == 2 ? "当前卡 2" : "当前卡 1") : (cur == 1 ? "当前内置卡" : "当前实体卡");
+                o += snprintf(s_tfcards + o, sizeof s_tfcards - o,
+                              "<div class='tfline'><div class='srow'><span><span class='chip %s'>%s</span>"
+                              "<span class='tfu'>%s</span></span><span class='sval'>%s</span></div>",
+                              chip, ln_id[line], used, sval);
+                if (line == 0 && !d.sim_dual) {       /* one SIM slot: nothing to switch */
+                    o += snprintf(s_tfcards + o, sizeof s_tfcards - o, "</div>");
+                    continue;
+                }
+                snprintf(key0, sizeof key0, "%d:%d", line, v0);
+                snprintf(key1, sizeof key1, "%d:%d", line, v1);
+                snprintf(lab0, sizeof lab0, "%s", line == 0 ? "卡 1" : "实体卡");
+                snprintf(lab1, sizeof lab1, "%s", line == 0 ? "卡 2" : "内置卡");
+                snprintf(cls0, sizeof cls0, "%s", cur == v0 ? " seg-on" : "");
+                snprintf(cls1, sizeof cls1, "%s", cur == v1 ? " seg-on" : "");
+                if (!g_tfcard_dis[line] && tnow < g_tfcard_arm_until) {
+                    if (!strcmp(g_tfcard_arm, key0)) { snprintf(lab0, sizeof lab0, "再点一次"); snprintf(cls0, sizeof cls0, " seg-arm"); }
+                    if (!strcmp(g_tfcard_arm, key1)) { snprintf(lab1, sizeof lab1, "再点一次"); snprintf(cls1, sizeof cls1, " seg-arm"); }
+                }
+                if (g_tfcard_dis[line])
+                    o += snprintf(s_tfcards + o, sizeof s_tfcards - o,
+                                  "<div class='seg seg2 seg-dis'><span class='segc%s'>%s</span><span class='segc%s'>%s</span></div></div>",
+                                  cls0, lab0, cls1, lab1);
+                else
+                    o += snprintf(s_tfcards + o, sizeof s_tfcards - o,
+                                  "<div class='seg seg2'><a href='act:tfcard:%s' class='segc%s'>%s</a>"
+                                  "<a href='act:tfcard:%s' class='segc%s'>%s</a></div></div>",
+                                  key0, cls0, lab0, key1, cls1, lab1);
+            }
+            if (o < (int)sizeof s_tfcards) o += snprintf(s_tfcards + o, sizeof s_tfcards - o, "</div>");
+            if (o < (int)sizeof s_tfcards) {
+                char b[20] = "—";
+                if (d.agg_usage_ok) fmt_bytes(b, sizeof b, (long)(d.agg_usage_rx + d.agg_usage_tx));
+                snprintf(s_tfcards + o, sizeof s_tfcards - o,
+                         "<div class='card'><div class='srow'><span>本月走聚合</span><span class='sval'>%s</span></div>"
+                         "<div class='sec'>内置卡由机器自带的云卡服务开通，不在服务区时会一直搜网</div></div>", b);
+            }
+        }
+#endif
 
         if (d.agg_present) {
             int o = 0;
@@ -6497,6 +6607,7 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "STCHART", speedtest_lines_html() };
     t[i++] = (struct kv){ "STHOMEBTN", speedtest_home_button_html() };
     t[i++] = (struct kv){ "STHOMEINLINE", speedtest_home_inline_html() };
+    t[i++] = (struct kv){ "TFFUNCTIONTILE", tf_function_tile_html() };
     t[i++] = (struct kv){ "STFUNCTIONTILE", speedtest_function_tile_html() };
     t[i++] = (struct kv){ "CUSTOMFUNCTIONTILES", custom_function_tiles_html() };
     t[i++] = (struct kv){ "SIGADVSTATE", s_sigadvstate };
@@ -6544,6 +6655,7 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "DHCP_POOL", g_dhcp_pool[0] ? g_dhcp_pool : s_pool };
     t[i++] = (struct kv){ "DHCP_LEASE", s_lease };
     t[i++] = (struct kv){ "MODEMCARDS", s_modemcards };
+    t[i++] = (struct kv){ "TFCARDS", s_tfcards };
     t[i++] = (struct kv){ "AGGCLASS", g_dial.agg_on ? "on" : "off" };
     t[i++] = (struct kv){ "AGGSTATE", s_aggstate };
     t[i++] = (struct kv){ "AGGSUM", s_aggsum };
@@ -8414,6 +8526,12 @@ int main(void)
                     }
                 } else if (!strcmp(ra, "sms.delete")) {
                     snprintf(g_toast, sizeof g_toast, "%s", rok ? "已删除" : "删除失败");
+                } else if (!strcmp(ra, "tf.card.set")) {
+                    /* refused (a switch already under way, no module): the line comes back at once */
+                    if (!rok) {
+                        g_tfcard_pend[1] = g_tfcard_pend[2] = -1;
+                        snprintf(g_toast, sizeof g_toast, "切卡失败");
+                    }
                 } else if (!strcmp(ra, "sim.set_slot")) {
                     int target = g_simslot_pending;
                     if (!rok) g_simslot_pending = 0;
@@ -9110,6 +9228,39 @@ int main(void)
                                 datad_control_async("usb.net.set", params, NULL);
                                 snprintf(g_usbmode_pending, sizeof g_usbmode_pending, "%s", m);
                                 g_usbmode_until = now + 15000;
+                            }
+                            need_render = 1;
+                            goto action_done;
+                        }
+                        if (!strncmp(a, "tfcard:", 7)) {   /* the MU5252 page: asked twice, then sent */
+                            int line = a[7] - '0', v = a[8] == ':' ? atoi(a + 9) : -1;
+                            int ok_v = line == 0 ? (v == 1 || v == 2) : (v == 0 || v == 1);
+                            if (line >= 0 && line <= 2 && ok_v && !g_tfcard_dis[line] && v != g_tfcard_cur[line]) {
+                                char key[8];
+                                snprintf(key, sizeof key, "%d:%d", line, v);
+                                if (!strcmp(g_tfcard_arm, key) && now < g_tfcard_arm_until) {
+                                    char params[48];
+                                    g_tfcard_arm[0] = 0;
+                                    if (line == 0) {
+                                        snprintf(params, sizeof params, "{\"slot\":%d}", v);
+                                        datad_control_async("sim.set_slot", params, NULL);
+                                        g_simslot_pending = v;
+                                        g_simslot_until = now + 25000;
+                                        snprintf(g_toast, sizeof g_toast, "正在切换至卡 %d", v);
+                                    } else {
+                                        snprintf(params, sizeof params, "{\"id\":%d,\"slot\":%d}", line, v);
+                                        datad_control_async("tf.card.set", params, NULL);
+                                        g_tfcard_pend[line] = v;
+                                        g_tfcard_pend_at[line] = now;
+                                        g_tfcard_dis[line] = 1;
+                                        snprintf(g_toast, sizeof g_toast, "正在切卡，约一分钟");
+                                    }
+                                } else {
+                                    snprintf(g_tfcard_arm, sizeof g_tfcard_arm, "%s", key);
+                                    g_tfcard_arm_until = now + 4000;
+                                    snprintf(g_toast, sizeof g_toast, "再点一次确认切卡");
+                                }
+                                g_toast_until = now + 3000;
                             }
                             need_render = 1;
                             goto action_done;

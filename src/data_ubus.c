@@ -538,12 +538,27 @@ static int ota_busy(const char *st)
 static void sample_ota(struct sampler *s, devui_data_t *d)
 {
     uint32_t now = mono_ms(), age = now - s->ota_t;
-    if (!strcmp(ubus_model_tag(), "MU5252")) return;   /* TOPFLOW: a test image in RAM, no updater */
+    int tf = !strcmp(ubus_model_tag(), "MU5252");
     int fast = ota_busy(s->ota_state) || (int32_t)(g_ota_fast_until - now) > 0;
     if (!s->ota_have || age >= (uint32_t)(fast ? OTA_FAST_MS : OTA_MS)) {
         s->ota_t = now;
         s->ota_have = 1;
-        if (ubus_call("u60pro.ota", "status", NULL, s->buf, sizeof s->buf)) {
+        if (tf && ubus_call("topflow", "ota_status", NULL, s->buf, sizeof s->buf)) {
+            /* TOPFLOW's own A/B updates (tf-ota status): state while one runs, else on offer / an error / idle;
+             * nothing waits for a restart (an update restarts into the other slot at once and commits itself) */
+            char st[16] = "", err[8] = "";
+            s->ota_state[0] = s->ota_new[0] = s->ota_pending[0] = 0;
+            s->ota_fails = 0;
+            jstr(jfind(s->buf, "state"), st, sizeof st);
+            jstr(jfind(s->buf, "error"), err, sizeof err);
+            if (ota_busy(st)) snprintf(s->ota_state, sizeof s->ota_state, "%s", st);
+            else if (jbool(jfind(s->buf, "available"), 0)) {
+                snprintf(s->ota_state, sizeof s->ota_state, "available");
+                jstr(jpath(s->buf, "latest", "tag", NULL), s->ota_new, sizeof s->ota_new);
+            } else snprintf(s->ota_state, sizeof s->ota_state, "%s", err[0] ? "error" : "idle");
+        } else if (tf) {
+            if (++s->ota_fails >= OTA_FAILS_CLEAR) s->ota_state[0] = s->ota_new[0] = s->ota_pending[0] = 0;
+        } else if (ubus_call("u60pro.ota", "status", NULL, s->buf, sizeof s->buf)) {
             const char *av = jfind(s->buf, "available");
             s->ota_state[0] = s->ota_new[0] = s->ota_pending[0] = 0;
             s->ota_fails = 0;
@@ -629,6 +644,7 @@ static void sample_topflow(struct sampler *s, devui_data_t *d)
         double v;
         int up = jbool(jfind(it, "up"), 0), present = jbool(jfind(it, "present"), 0);
         memset(m, 0, sizeof *m);
+        m->card = m->card_sw = -1;
         sim[0] = 0;
         /* the device's names: tf-hw's label (V3E2 = 4G1, V3E1 = 4G2, as the stock screen) */
         if (!jstr(jfind(it, "label"), m->id, sizeof m->id) || !m->id[0])
@@ -654,6 +670,31 @@ static void sample_topflow(struct sampler *s, devui_data_t *d)
                 char *sp = NULL;
                 for (char *t = strtok_r(bands, ", ", &sp); t && o < (int)sizeof m->band; t = strtok_r(NULL, ", ", &sp))
                     o += snprintf(m->band + o, sizeof m->band - o, "%sB%s", o ? "+" : "", t);
+            }
+            /* the card in use: +ZRCARDSTA's field 10 (0 the tray's SIM, 1 the device's built-in card) */
+            if (jfind(at, "card")) {
+                long c = jlong(jfind(at, "card"), -1);
+                if (c == 0 || c == 1) m->card = (int)c;
+            }
+        }
+        /* a card switch under way (tf-hw card_switch, at most 3 minutes): the card it goes to */
+        if (jfind(it, "card_switching")) {
+            long c = jlong(jfind(it, "card_switching"), -1);
+            if (c == 0 || c == 1) m->card_sw = (int)c;
+        }
+        /* this month's traffic on the card in use (tf-usage: usage.m<id>.cards["0" | "1"]) */
+        {
+            char key[8], ck[4];
+            double ux, tx;
+            const char *mu, *cu;
+            snprintf(key, sizeof key, "m%ld", jlong(jfind(it, "id"), 0) % 10);
+            mu = jfind(jfind(s->buf, "usage"), key);
+            snprintf(ck, sizeof ck, "%s", (m->card >= 0 ? m->card == 1 : jlong(jfind(mu, "card"), 0) == 1) ? "1" : "0");
+            cu = jfind(jfind(mu, "cards"), ck);
+            if (cu && jnum(jfind(cu, "rx"), &ux) && jnum(jfind(cu, "tx"), &tx)) {
+                m->usage_ok = 1;
+                m->usage_rx = ux;
+                m->usage_tx = tx;
             }
         }
         /* the SIM: tf-hw's +CPIN answer ("READY", "SIM PIN", "NOT INSERTED"), else what the link says */
@@ -717,6 +758,26 @@ static void sample_topflow(struct sampler *s, devui_data_t *d)
             d->agg_path_n++;
         }
         d->agg_paths = d->agg_path_n;
+    }
+    /* this month's traffic through the aggregation (tf-usage: usage.agg) */
+    if ((f = jfind(jfind(s->buf, "usage"), "agg")) != NULL) {
+        double ux, tx;
+        if (jnum(jfind(f, "rx"), &ux) && jnum(jfind(f, "tx"), &tx)) {
+            d->agg_usage_ok = 1;
+            d->agg_usage_rx = ux;
+            d->agg_usage_tx = tx;
+        }
+    }
+    /* the version: the release's tag (TOPFLOW's own updates name it, e.g. tf-f65), and the slot running */
+    {
+        char tag[32] = "", build[32] = "", run[4] = "";
+        jstr(jpath(s->buf, "version", "tag", NULL), tag, sizeof tag);
+        jstr(jpath(s->buf, "version", "build", NULL), build, sizeof build);
+        jstr(jpath(s->buf, "slot", "running", NULL), run, sizeof run);
+        if (!strcmp(run, "a") || !strcmp(run, "b")) snprintf(d->tf_slot, sizeof d->tf_slot, "%s", run);
+        if (tag[0] || build[0])
+            snprintf(d->sw_version, sizeof d->sw_version, "%s%s%s", tag[0] ? tag : build,
+                     d->tf_slot[0] ? (!strcmp(d->tf_slot, "a") ? " · A 槽" : " · B 槽") : "", "");
     }
     /* the ambient light sensor (auto brightness): on only while the screen asks for it, lux while on */
     if ((f = jfind(s->buf, "als")) != NULL && jbool(jfind(f, "present"), 0)) {
@@ -1380,6 +1441,8 @@ static void topflow_cell_modem(struct sampler *s, devui_data_t *d)
     if (strcmp(ubus_model_tag(), "MU5252") || d->modem_n >= DEVUI_MODEM_MAX) return;
     memmove(&d->modem[1], &d->modem[0], (size_t)d->modem_n * sizeof d->modem[0]);
     memset(m, 0, sizeof *m);
+    m->card = m->card_sw = -1;
+    if (d->usage_ok) { m->usage_ok = 1; m->usage_rx = d->usage_rx; m->usage_tx = d->usage_tx; }
     snprintf(m->id, sizeof m->id, "5G");
     snprintf(m->type, sizeof m->type, "%.15s", d->net_type);
     snprintf(m->band, sizeof m->band, "%.23s", d->band);
@@ -1917,6 +1980,17 @@ int datad_control(const char *action, const char *params_json,
             else snprintf(args, sizeof args, "{\"win\":\"%s\",\"other\":\"%s\"}", mode, mode);
             ok = ubus_call("u60pro.usb", "set", args, reply, sizeof reply) && own_ok(reply);
         }
+    } else if (!strcmp(action, "tf.card.set") && !strcmp(ubus_model_tag(), "MU5252")) {
+        /* TOPFLOW: an external module onto the tray's SIM (0) or the built-in card (1): topflow card {id, slot} */
+        long id = jlong(jfind(params, "id"), 0), slot = jlong(jfind(params, "slot"), -1);
+        if ((id == 1 || id == 2) && (slot == 0 || slot == 1)) {
+            snprintf(args, sizeof args, "{\"id\":%ld,\"slot\":%ld}", id, slot);
+            ok = ubus_call("topflow", "card", args, reply, sizeof reply) && own_ok(reply);
+        }
+    } else if ((!strcmp(action, "ota.update") || !strcmp(action, "ota.check")) && !strcmp(ubus_model_tag(), "MU5252")) {
+        /* TOPFLOW: the web page's own calls (tf-ota install: download, the other slot, restart; tf-ota check) */
+        ok = ubus_call("topflow", !strcmp(action, "ota.update") ? "ota_install" : "ota_check", NULL, reply, sizeof reply) &&
+             own_ok(reply);
     } else if (!strcmp(action, "ota.update") || !strcmp(action, "ota.apply") || !strcmp(action, "ota.check")) {
         /* our own: the updater installs in the background, apply restarts into what it installed */
         ok = ubus_call("u60pro.ota", action + 4, NULL, reply, sizeof reply) && own_ok(reply);
@@ -2028,7 +2102,8 @@ static void *job_main(void *arg)
 {
     struct job *j = arg;
     char reply[512];
-    if (j->action && (!strcmp(j->action, "sms.send") || !strcmp(j->action, "sms.delete") || !strncmp(j->action, "sim.", 4))) {
+    if (j->action && (!strcmp(j->action, "sms.send") || !strcmp(j->action, "sms.delete") || !strncmp(j->action, "sim.", 4) ||
+                      !strcmp(j->action, "tf.card.set"))) {
         char out[1024] = "";
         int ok = datad_control(j->action, j->params, out, sizeof out, DEVUI_UBUS_TIMEOUT_MS);
         ok = ok && own_ok(out);

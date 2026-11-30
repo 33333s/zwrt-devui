@@ -39,6 +39,11 @@ typedef struct {
     char rsrq[12];                /* dB, shown where no SINR comes (TopFlow's external modules report RSRQ only) */
     long rx_speed, tx_speed;
     int  temp, has_temp;          /* thermal.modems[] matched by id */
+    /* TopFlow's external modules: the card in use (0 the SIM in the tray, 1 the device's built-in card, -1 unknown),
+     * a switch under way to card_sw (-1: none), this month's traffic on the card in use (usage_ok 0: none) */
+    int  card, card_sw;
+    int  usage_ok;
+    double usage_rx, usage_tx;
 } devui_modem_t;
 
 /* One aggregation (bonding) path from /state.aggregation.paths[]. */
@@ -146,6 +151,11 @@ typedef struct {
     char agg_state[20], agg_transport[12];
     devui_agg_path_t agg_path[DEVUI_AGG_PATH_MAX];
     int  agg_path_n;
+    /* TopFlow: this month's traffic through the aggregation (agg_usage_ok 0: none), the slot running ("a" / "b",
+     * "" unknown) */
+    int  agg_usage_ok;
+    double agg_usage_rx, agg_usage_tx;
+    char tf_slot[4];
 
     /* cooling: cool_present is 0 when the block is absent */
     int  cool_present;

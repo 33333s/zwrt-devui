@@ -111,6 +111,20 @@ int main(void)
     CHECK_STR(d.modem[2].rsrq, "-11.5");
     CHECK_STR(d.modem[2].band, "B3+B8");
     CHECK(d.modem[2].bars == 3);
+    /* the card in use (the AT summary's +ZRCARDSTA field) and this month's traffic on it (tf-usage); a module whose
+     * switch runs (card_switching) with its card unknown; the 5G entry has no module card */
+    CHECK(d.modem[2].card == 0 && d.modem[2].card_sw == -1);
+    CHECK(d.modem[2].usage_ok == 1 && d.modem[2].usage_rx > 1073741823.0 && d.modem[2].usage_tx > 104857599.0);
+    CHECK(d.modem[1].card == -1 && d.modem[1].card_sw == 1);
+    CHECK(d.modem[1].usage_ok == 1 && d.modem[1].usage_rx < 1.0);
+    CHECK(d.modem[0].card == -1 && d.modem[0].card_sw == -1);
+    /* the month through the aggregation; the release and slot as the version; TOPFLOW's own updates */
+    CHECK(d.agg_usage_ok == 1 && d.agg_usage_rx > 2147483647.0 && d.agg_usage_tx > 1073741823.0);
+    CHECK_STR(d.tf_slot, "b");
+    CHECK_STR(d.sw_version, "tf-f65 · B 槽");
+    CHECK_STR(d.ota_state, "available");
+    CHECK_STR(d.ota_new, "tf-f66");
+    CHECK_STR(d.ota_pending, "");
     /* the module's own temperature (tf-adb), none for a module without a reading */
     CHECK(d.modem[2].has_temp == 1 && d.modem[2].temp == 61);
     CHECK(d.modem[1].has_temp == 0);
@@ -184,6 +198,17 @@ int main(void)
     CHECK(logged("topflow fan {\"mode\":\"curve\"}"));
     CHECK(datad_control("cooling.fan.set_mode", "{\"mode\":\"automatic\"}", out, sizeof out, 2000) == 1);
     CHECK(logged("topflow fan {\"mode\":\"auto\"}"));
+
+    /* the modules' card (topflow card), only for a module and a card; TOPFLOW's updates through its own calls */
+    CHECK(datad_control("tf.card.set", "{\"id\":2,\"slot\":1}", out, sizeof out, 2000) == 1);
+    CHECK(logged("topflow card {\"id\":2,\"slot\":1}"));
+    CHECK(datad_control("tf.card.set", "{\"id\":3,\"slot\":1}", out, sizeof out, 2000) == 0);
+    CHECK(datad_control("tf.card.set", "{\"id\":1,\"slot\":2}", out, sizeof out, 2000) == 0);
+    CHECK(count_logged("topflow card") == 1);
+    CHECK(datad_control("ota.check", NULL, out, sizeof out, 2000) == 1);
+    CHECK(logged("topflow ota_check"));
+    CHECK(datad_control("ota.update", NULL, out, sizeof out, 2000) == 1);
+    CHECK(logged("topflow ota_install"));
 
     /* the U60 Pro's own services (USB function, updater, slots) are not in the TOPFLOW image: never asked */
     CHECK(count_logged("u60pro.usb ") == 0);

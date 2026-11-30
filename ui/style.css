@@ -370,6 +370,16 @@ a.kk.kn2 { width: 296px; height: 40px; font-size: 15px; }
 .mr { margin-top: 2px; font-size: 12px; color: #c7d2de; }
 .mr .acc2 { margin-left: 10px; }
 
+/* TopFlow: the card in use on the multi-modem card; the MU5252 page's lines */
+.mcard { margin-left: 8px; font-size: 11px; color: #93a4b8; vertical-align: top; }
+.tfline { padding: 6px 0 8px; border-top: 1px solid rgba(255,255,255,0.07); }
+.tfline .chip { font-size: 12px; height: 18px; line-height: 18px; padding: 0 8px; }
+.tfu { margin-left: 8px; font-size: 13px; color: #c7d2de; }
+/* greyed while a switch runs (litehtml has no opacity: plain colours; three classes win over the themes' .seg-on) */
+.seg-dis .segc { color: #6b7785; }
+.seg-dis .segc.seg-on { background: rgba(255,255,255,0.16); border-color: transparent; color: #c7d2de; }
+.segc.seg-arm { font-weight: 700; border-radius: 14px; border: 1px solid #f59e0b; color: #f59e0b; }
+
 /* TopFlow aggregation paths */
 .aggp { height: 26px; line-height: 25px; overflow: hidden; border-top: 1px solid rgba(255,255,255,0.07); font-size: 13px; }
 .aggp .ad { display: inline-block; width: 8px; height: 8px; margin: 0 8px 0 2px; border-radius: 4px; vertical-align: middle; }
