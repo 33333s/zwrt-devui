@@ -110,7 +110,8 @@
     "arfcn": 628704,
     "primary": false,
     "bw": "60MHz",
-    "pci": 586
+    "pci": 586,
+    "state": "deactivated"
    }
   ],
   "neighbors": [
