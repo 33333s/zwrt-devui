@@ -20,6 +20,10 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <fcntl.h>
+#include <glob.h>
+#include <poll.h>
+#include <sys/inotify.h>
 #include <math.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -7578,7 +7582,6 @@ static uint16_t g_bufA[320 * 480], g_bufB[320 * 480];
 #define QUEUED_SWIPE_PX 52
 #define QUEUED_SCROLL_PX 28
 #define IDLE_SLEEP_ON_US 8000
-#define IDLE_SLEEP_OFF_US 30000
 #define MOTION_SLEEP_US 2000
 
 static int motion_frame_due(uint32_t now, uint32_t *last)
@@ -8116,9 +8119,79 @@ static void als_poll(uint32_t now)
     backlight_set(cur + (gap > 0 ? step : -step));
 }
 
-/* Screen off: backlight to 0 and a black frame. The panel itself stays awake:
- * on the U60 the touch controller shares the display driver chip, and with the
- * panel asleep (DPMS off) the touch driver resets the LCD and finally reboots. */
+/* Panel and touch power while dark.  The touch controller shares the display
+ * driver chip: with the panel asleep (DPMS off) and the touch driver still
+ * running, its ESD monitor resets the LCD and finally reboots.  So the touch
+ * driver is suspended first (sitronix ts_suspend=1 with gesture wake off: smart
+ * wake-up off, IRQ off, controller powered down, the ESD monitor stopped), then
+ * the panel; waking goes the other way round (DPMS on, ts_suspend=0, a frame,
+ * then the backlight).  DEVUI_PANEL_SLEEP: 0 the old way (backlight off, a black
+ * frame, panel and touch awake); 1 (the default) the touch controller asleep and
+ * the panel awake (lights as fast as before: DPMS on alone takes ~0.67 s in the
+ * panel driver, 12-01); 2 the panel asleep as well.  Without ts_suspend the
+ * panel stays awake. */
+static int  g_panel_sleep = -1;       /* -1: not decided yet; 0 none, 1 touch, 2 touch + panel */
+static int  g_panel_asleep;
+static char g_ts_suspend[192];
+static void panel_sleep_init(void)
+{
+    const char *e = getenv("DEVUI_PANEL_SLEEP");
+    glob_t g;
+    g_panel_sleep = (e && e[0] >= '0' && e[0] <= '2') ? e[0] - '0' : 1;
+    g_ts_suspend[0] = 0;
+    if (glob("/sys/bus/i2c/devices/*/sitronix_ts_i2c.*/ts_suspend", 0, NULL, &g) == 0) {
+        if (g.gl_pathc > 0) snprintf(g_ts_suspend, sizeof g_ts_suspend, "%s", g.gl_pathv[0]);
+        globfree(&g);
+    }
+    if (g_panel_sleep && !g_ts_suspend[0]) {
+        fprintf(stderr, "panel: no touch ts_suspend, the panel stays awake while dark\n");
+        g_panel_sleep = 0;
+    }
+}
+static int ts_suspend_write(int v)
+{
+    int fd = open(g_ts_suspend, O_WRONLY | O_CLOEXEC), ok;
+    if (fd < 0) return -1;
+    ok = write(fd, v ? "1" : "0", 1) == 1;
+    close(fd);
+    return ok ? 0 : -1;
+}
+/* Waking the touch controller (ts_suspend=0) is a hardware reset of 0.4-0.8 s
+ * inside the write: done by a thread, so the first frame and the backlight do
+ * not wait for it (measured 12-01: backlight 0.8 s after the key with the
+ * write in line).  Going dark waits for that thread first. */
+static pthread_t g_ts_wake_thr;
+static int       g_ts_wake_running;
+static void *ts_wake_main(void *arg)
+{
+    (void)arg;
+    (void)ts_suspend_write(0);
+    return NULL;
+}
+static void ts_wake_join(void)
+{
+    if (g_ts_wake_running) { pthread_join(g_ts_wake_thr, NULL); g_ts_wake_running = 0; }
+}
+static void panel_power(drm_disp_t *d, int on)
+{
+    if (g_panel_sleep < 0) panel_sleep_init();
+    if (!g_panel_sleep) return;
+    if (!on && !g_panel_asleep) {
+        ts_wake_join();
+        if (ts_suspend_write(1) != 0) { fprintf(stderr, "panel: ts_suspend 1 failed, the panel stays awake\n"); return; }
+        if (g_panel_sleep == 2 && drm_disp_dpms(d, 0) != 0) { (void)ts_suspend_write(0); return; }
+        g_panel_asleep = 1;
+    } else if (on && g_panel_asleep) {
+        if (g_panel_sleep == 2) (void)drm_disp_dpms(d, 1);
+        ts_wake_join();
+        if (pthread_create(&g_ts_wake_thr, NULL, ts_wake_main, NULL) == 0) g_ts_wake_running = 1;
+        else (void)ts_suspend_write(0);
+        g_panel_asleep = 0;
+    }
+}
+
+/* Screen off: backlight to 0, a black frame, then the touch controller and the
+ * panel to sleep (panel_power). */
 static void screen_off(drm_disp_t *d)
 {
     als_close();
@@ -8127,6 +8200,34 @@ static void screen_off(drm_disp_t *d)
     memset(d->fb, 0, (size_t)d->pitch_px * d->height * sizeof(uint16_t));
     html_view_bg_drop(d->fb);
     drm_disp_dirty(d, 0, 0, d->width - 1, d->height - 1);
+    tx_wait();
+    panel_power(d, 0);
+}
+
+/* Dark and nothing to draw: wait for the power key, a /tmp/u60-wake written
+ * (inotify on /tmp), the external display socket, or the timeout, instead of
+ * waking every 30 ms. */
+static int g_wake_ifd = -2;
+static void dark_wait(key_input_t *k, int ext_fd, int timeout_ms)
+{
+    struct pollfd p[3];
+    int n = 0;
+    if (g_wake_ifd == -2) {
+        g_wake_ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (g_wake_ifd >= 0 && inotify_add_watch(g_wake_ifd, "/tmp", IN_CLOSE_WRITE | IN_MOVED_TO) < 0) {
+            close(g_wake_ifd);
+            g_wake_ifd = -1;
+        }
+    }
+    if (k->pressed) timeout_ms = 20;          /* a key held: the long press is timed by the loop */
+    if (k->fd >= 0) { p[n].fd = k->fd; p[n].events = POLLIN; n++; }
+    if (g_wake_ifd >= 0) { p[n].fd = g_wake_ifd; p[n].events = POLLIN; n++; }
+    if (ext_fd >= 0) { p[n].fd = ext_fd; p[n].events = POLLIN; n++; }
+    if (g_wake_ifd < 0 && timeout_ms > 150) timeout_ms = 150;   /* the wake file is looked at by the loop */
+    if (poll(p, (nfds_t)n, timeout_ms) > 0 && g_wake_ifd >= 0) {
+        char buf[1024];
+        while (read(g_wake_ifd, buf, sizeof buf) > 0) {}
+    }
 }
 /* Screen on: render, then "warm up" the command-mode panel with a few more
  * frame pushes while the backlight is still 0; this drives it past the
@@ -8135,12 +8236,15 @@ static void screen_off(drm_disp_t *d)
 #define SCREEN_ON_WARM_PUSHES 2
 static void screen_warm_up(drm_disp_t *d)
 {
+    panel_power(d, 1);
     for (int k = 0; k < SCREEN_ON_WARM_PUSHES; k++)
         drm_disp_dirty(d, 0, 0, d->width - 1, d->height - 1);
 }
 
 static void screen_on(drm_disp_t *d, const char *path)
 {
+    panel_power(d, 1);
+    g_pages_scan_at = 0;                      /* pages, wallpaper and light looked at again at once */
     if (g_charge_boot) render_charge_boot(d);
     else               render(d, path);       /* backlight still 0 from screen_off */
     screen_warm_up(d);
@@ -8150,6 +8254,8 @@ static void screen_on(drm_disp_t *d, const char *path)
 
 static void screen_on_ext(drm_disp_t *d, devui_ext_t *ext)
 {
+    panel_power(d, 1);
+    g_pages_scan_at = 0;
     render_ext_view(d, ext);                  /* backlight still 0 from screen_off */
     screen_warm_up(d);
     backlight_fade_on();
@@ -8488,14 +8594,10 @@ int main(void)
                 need_render = 1;
             }
             int ctx = 0, cty = 0, ctp = 0;
-            touch_input_read(&touch, &ctx, &cty, &ctp);
+            /* a touch only keeps a lit screen on: the power key alone lights it */
+            if (backlight_is_on()) touch_input_read(&touch, &ctx, &cty, &ctp);
             touch_input_clear_taps(&touch);
-            if (ctp && !prev_press) {
-                last_act = now;
-                if (!backlight_is_on()) screen_on(&disp, NULL);
-            } else if (ctp && backlight_is_on()) {
-                last_act = now;
-            }
+            if (ctp && backlight_is_on()) last_act = now;
             prev_press = ctp;
             uint32_t coff = (g_autooff_ms > 0 && g_autooff_ms < 20000) ? (uint32_t)g_autooff_ms : 20000;
             if (backlight_is_on() && now - last_act >= coff)
@@ -8503,7 +8605,10 @@ int main(void)
             if (now - last_data >= 120) { need_render = 1; last_data = now; }
             if (need_render && backlight_is_on()) render_charge_boot(&disp);
             was_on = backlight_is_on();
-            if (!animating) usleep(backlight_is_on() ? IDLE_SLEEP_ON_US : IDLE_SLEEP_OFF_US);
+            if (!animating) {
+                if (backlight_is_on()) usleep(IDLE_SLEEP_ON_US);
+                else dark_wait(&key, -1, 500);   /* the charge-mode file is looked at twice a second */
+            }
             continue;
         }
 
@@ -8511,7 +8616,8 @@ int main(void)
         int x, y, pressed;
         int replay_release = 0;
         selfcheck_stage("touch");
-        touch_input_read(&touch, &x, &y, &pressed);
+        x = y = pressed = 0;
+        if (backlight_is_on()) touch_input_read(&touch, &x, &y, &pressed);
 
         int on_now = backlight_is_on();
         if (on_now && !was_on) {          /* first frame after waking: drop the wake touch */
@@ -9771,7 +9877,7 @@ action_done:
             (void)datad_set_signal_parse(g_sig_parse);
         }
 
-        if (!g_charge_boot && now - g_pages_scan_at >= 1000) {
+        if (!g_charge_boot && backlight_is_on() && now - g_pages_scan_at >= 1000) {
             g_pages_scan_at = now;
             if (device_update(data_model_tag())) {
                 apply_panel_rotation(&disp, &touch);
@@ -9789,7 +9895,8 @@ action_done:
         if (backlight_is_on()) als_poll(now);
 
         int st_poll_ms = (g_st_state == ST_STATE_RUNNING || g_st_home_open) ? 300 : 900;
-        if (!dragging && !scroll_inertia && now - g_st_poll_at >= (uint32_t)st_poll_ms) {
+        if (!dragging && !scroll_inertia && (backlight_is_on() || g_st_state == ST_STATE_RUNNING) &&
+            now - g_st_poll_at >= (uint32_t)st_poll_ms) {
             int st_changed = speedtest_poll(now);
             if (!g_lock_state && (path_is_speedtest(CUR_PATH) || g_st_home_open) && (st_changed || g_st_state == ST_STATE_RUNNING))
                 need_render = 1;
@@ -9820,7 +9927,8 @@ action_done:
             usleep(IDLE_SLEEP_ON_US);   /* live_main sends the frames */
         } else if (!animating) {
             tx_wait();   /* nothing writes the fb mid-send */
-            usleep(backlight_is_on() ? IDLE_SLEEP_ON_US : IDLE_SLEEP_OFF_US);
+            if (backlight_is_on()) usleep(IDLE_SLEEP_ON_US);
+            else dark_wait(&key, ext_ok ? ext.srv_fd : -1, g_st_state == ST_STATE_RUNNING ? 900 : 5000);
         }
     }
 

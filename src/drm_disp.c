@@ -292,6 +292,55 @@ void drm_disp_present(drm_disp_t *d, int y1, int y2)
         drm_disp_dirty(d, 0, y1, d->width - 1, y2);   /* one call: each costs a full transfer on the U60 */
 }
 
+/* The connector's "DPMS" property id (0: not looked up / not there). */
+static uint32_t dpms_prop_id(drm_disp_t *d)
+{
+    static uint32_t id, looked;
+    if (looked) return id;
+    looked = 1;
+    struct drm_mode_get_connector c;
+    memset(&c, 0, sizeof c);
+    c.connector_id = d->connector_id;
+    if (xioctl(d->fd, DRM_IOCTL_MODE_GETCONNECTOR, &c) < 0 || !c.count_props) return 0;
+    uint32_t n = c.count_props;
+    uint32_t *props = calloc(n, sizeof *props);
+    uint64_t *vals = calloc(n, sizeof *vals);
+    if (!props || !vals) { free(props); free(vals); return 0; }
+    memset(&c, 0, sizeof c);
+    c.connector_id = d->connector_id;
+    c.count_props = n;
+    c.props_ptr = (uint64_t)(uintptr_t)props;
+    c.prop_values_ptr = (uint64_t)(uintptr_t)vals;
+    if (xioctl(d->fd, DRM_IOCTL_MODE_GETCONNECTOR, &c) == 0) {
+        for (uint32_t i = 0; i < n && i < c.count_props; i++) {
+            struct drm_mode_get_property p;
+            memset(&p, 0, sizeof p);
+            p.prop_id = props[i];
+            if (xioctl(d->fd, DRM_IOCTL_MODE_GETPROPERTY, &p) == 0 && !strcmp(p.name, "DPMS")) { id = props[i]; break; }
+        }
+    }
+    free(props);
+    free(vals);
+    if (!id) fprintf(stderr, "drm: connector %u has no DPMS property\n", d->connector_id);
+    return id;
+}
+
+int drm_disp_dpms(drm_disp_t *d, int on)
+{
+    uint32_t id = dpms_prop_id(d);
+    if (!id) return -1;
+    struct drm_mode_connector_set_property s;
+    memset(&s, 0, sizeof s);
+    s.value = on ? 0 : 3;              /* DRM_MODE_DPMS_ON / DRM_MODE_DPMS_OFF */
+    s.prop_id = id;
+    s.connector_id = d->connector_id;
+    if (xioctl(d->fd, DRM_IOCTL_MODE_SETPROPERTY, &s) < 0) {
+        fprintf(stderr, "drm: DPMS %s failed: %s\n", on ? "on" : "off", strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
 void drm_disp_close(drm_disp_t *d)
 {
     if (d->fb && d->fb != MAP_FAILED && d->map_size)
