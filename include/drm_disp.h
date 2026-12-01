@@ -39,6 +39,11 @@ void drm_disp_dirty(drm_disp_t *d, int x1, int y1, int x2, int y2);
  * full ~30 ms panel transfer whatever the clip). */
 void drm_disp_present(drm_disp_t *d, int y1, int y2);
 
+/* Panel power through the connector's DPMS property: on = 1 wakes it, 0 puts it
+ * to sleep.  Returns 0 when set, negative when the connector has no DPMS
+ * property or the driver refused. */
+int  drm_disp_dpms(drm_disp_t *d, int on);
+
 void drm_disp_close(drm_disp_t *d);
 
 #endif /* ZWRT_DEVUI_DRM_DISP_H */
