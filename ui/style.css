@@ -188,8 +188,21 @@ a.rev.r { float: right; }
         padding: 0 6px 2px; vertical-align: middle; box-sizing: border-box;
         position: relative; top: -1px; }
 .coff { color: #93a4b8; margin-left: 12px; border: 1px solid #56677a; border-radius: 8px; }
-.chsr { color: #f2e8ff; margin-left: 8px; border: 1px solid rgba(196,181,253,0.7);
-        border-radius: 999px; background: rgba(124,58,237,0.76); }
+/* high-speed-rail tag: ice blue, a thin border, a bullet train (htmlmain.c car_row) before the words */
+.chsr-i { display: inline-block; position: relative; width: 15px; height: 10px; margin-right: 4px;
+          vertical-align: middle; top: -1px; }
+.chsr-i i { display: block; height: 1px; }
+.chsr-i b { display: block; position: absolute; top: 2px; width: 2px; height: 2px; }
+.chsr-i .w7 { width: 7px; }  .chsr-i .w9 { width: 9px; }   .chsr-i .w10 { width: 10px; } .chsr-i .w12 { width: 12px; }
+.chsr-i .w13 { width: 13px; } .chsr-i .w14 { width: 14px; } .chsr-i .w15 { width: 15px; }
+.chsr-i .k1 { left: 1px; } .chsr-i .k2 { left: 4px; }
+.chsr-i .k3 { left: 8px; height: 1px; } .chsr-i .k4 { left: 8px; top: 3px; width: 4px; height: 1px; }
+.chsr-i u { display: block; height: 1px; width: 15px; margin-top: 1px; }
+.chsr { color: #e0f2fe; margin-left: 8px; padding: 0 6px 2px 5px; border: 1px solid rgba(125,211,252,0.55);
+        border-radius: 8px; background: rgba(56,189,248,0.16); }
+.chsr-i i { background: #7dd3fc; }
+.chsr-i b { background: rgba(8,47,73,0.9); }
+.chsr-i u { background: rgba(125,211,252,0.45); }
 
 /* neighbour cells */
 .neigh-toggle { display: block; text-decoration: none; color: #f2f6fa; }

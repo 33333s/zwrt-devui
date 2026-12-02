@@ -200,6 +200,31 @@ int main(void)
         CHECK_STR(ra, "sms.send");
         CHECK(datad_job_result(ra, sizeof ra, &rok, re, sizeof re) == 0);
     }
+    {   /* marking read: refused twice, sent again until taken (1, 2 x DEVUI_SMS_RETRY_MS); it is no page result */
+        const char *st = getenv("MOCK_STATE");
+        char f[256];
+        FILE *fp;
+        int n = 0;
+        snprintf(f, sizeof f, "%s.markfail", st ? st : "ubus.state");
+        if ((fp = fopen(f, "w"))) { fputs("2\n", fp); fclose(fp); }
+        datad_control_async("sms.mark_read", "{\"ids\":\"100003;\",\"tag\":0}", NULL);
+        for (int k = 0; k < 80 && n < 3; k++) { usleep(50000); n = count_logged("sms.mark_read"); }
+        usleep(400000);   /* nothing after the one that was taken */
+        CHECK(count_logged("sms.mark_read") == 3);
+        CHECK(logged("{\"action\":\"sms.mark_read\",\"params\":{\"ids\":\"100003;\",\"tag\":0}}"));
+        /* refused every time: four tries, then it gives up */
+        if ((fp = fopen(f, "w"))) { fputs("9\n", fp); fclose(fp); }
+        datad_control_async("sms.mark_read", "{\"ids\":\"100004;\",\"tag\":0}", NULL);
+        for (int k = 0; k < 120 && n < 7; k++) { usleep(50000); n = count_logged("sms.mark_read"); }
+        usleep(1200000);
+        CHECK(count_logged("100004;") == 4);
+        {
+            char ra[32] = "";
+            int rok = -1;
+            CHECK(datad_job_result(ra, sizeof ra, &rok, NULL, 0) == 0);
+        }
+        remove(f);
+    }
     CHECK(datad_control("power.direct_supply.set", "{\"enabled\":true}", NULL, 0, 800) == 1);
     CHECK(logged("uci set u60pro.battery.charge_mode=bypass"));
     CHECK(logged("u60pro.hw reload"));

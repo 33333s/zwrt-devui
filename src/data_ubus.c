@@ -1707,11 +1707,35 @@ int datad_job_result(char *action, size_t acap, int *ok, char *err, size_t ecap)
     return n;
 }
 
+/* Marking a message read: the answer is checked (the call failing or {"ok": false}); a failure is logged
+ * and the mark sent again after 1, 2 and 4 s (DEVUI_SMS_RETRY_MS: the first wait in milliseconds).  The page
+ * keeps the message read meanwhile; the modem service keeps its own read marks across a restart. */
+static void mark_read_job(const char *params)
+{
+    const char *e = getenv("DEVUI_SMS_RETRY_MS");
+    long wait_ms = e && atol(e) > 0 ? atol(e) : 1000;
+    for (int t = 1; ; t++) {
+        char out[512] = "", err[96] = "";
+        int ok = datad_control("sms.mark_read", params, out, sizeof out, DEVUI_UBUS_TIMEOUT_MS) && own_ok(out);
+        if (ok) {
+            if (t > 1) fprintf(stderr, "data: sms.mark_read %s done on try %d\n", params, t);
+            return;
+        }
+        jstr(jfind(out, "error"), err, sizeof err);
+        fprintf(stderr, "data: sms.mark_read %s failed (try %d of 4): %s\n", params, t, err[0] ? err : "no answer");
+        if (t >= 4) return;
+        struct timespec ts = { wait_ms / 1000, (wait_ms % 1000) * 1000000L };
+        nanosleep(&ts, NULL);
+        wait_ms *= 2;
+    }
+}
+
 static void *job_main(void *arg)
 {
     struct job *j = arg;
     char reply[512];
-    if (j->action && (!strcmp(j->action, "sms.send") || !strcmp(j->action, "sms.delete") || !strncmp(j->action, "sim.", 4))) {
+    if (j->action && !strcmp(j->action, "sms.mark_read")) mark_read_job(j->params ? j->params : "{}");
+    else if (j->action && (!strcmp(j->action, "sms.send") || !strcmp(j->action, "sms.delete") || !strncmp(j->action, "sim.", 4))) {
         char out[1024] = "";
         int ok = datad_control(j->action, j->params, out, sizeof out, DEVUI_UBUS_TIMEOUT_MS);
         ok = ok && own_ok(out);

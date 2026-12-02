@@ -2602,13 +2602,18 @@ static int car_row(char *buf, int o, int cap, const char *band, const char *bw,
     const char *sinr_show = signal_value_present(sinr) ? sinr : "-";
     int has_rsrp;
     int has_sinr;
+    int n;
     double rp;
     double sn;
     int inactive;
     const char *rq;
     const char *sq;
     const char *tag;
-    const char *hsr = hsr_hint ? "<span class='chsr'>高铁专网</span>" : "";
+    /* the high-speed-rail tag: a bullet train seen from the side (rows of 1 px, as the renderer clamps a corner radius to
+     * half the box; windows, the cockpit, the rail below: ui/style.css .chsr-i) and the words */
+    const char *hsr = hsr_hint ? "<span class='chsr'>"
+        "<span class='chsr-i'><i class='w7'></i><i class='w9'></i><i class='w10'></i><i class='w12'></i><i class='w13'></i><i class='w14'></i><i class='w15'></i><i class='w14'></i><b class='k1'></b><b class='k2'></b><b class='k3'></b><b class='k4'></b><u></u></span>"
+        "高铁专网</span>" : "";
     int is_nr_metric = band && band[0] == 'n';
     const char *al = is_nr_metric ? "ARFCN" : "EARFCN";
     char bw_text[20];
@@ -2628,7 +2633,8 @@ static int car_row(char *buf, int o, int cap, const char *band, const char *bw,
         snprintf(bw_text, sizeof bw_text, "%sM", bw);
     else
         snprintf(bw_text, sizeof bw_text, "-");
-    return o + snprintf(buf + o, cap - o,
+    if (o < 0 || o >= cap - 1) return o < 0 ? 0 : cap - 1;   /* full: nothing more, and never past the end */
+    n = snprintf(buf + o, cap - o,
         "<div class='ccd%s%s'><span class='cb'>%s</span><span class='cbw'> %s</span>%s%s"
         "<span class='cinfo'><span class='carfcn'>%s %s</span><span class='cpci'>PCI %s</span></span>"
         "<div class='cm'><span class='ml'>RSRP</span><span class='%s'>%s</span>"
@@ -2638,6 +2644,7 @@ static int car_row(char *buf, int o, int cap, const char *band, const char *bw,
         al, (arfcn && arfcn[0]) ? arfcn : "-", (pci && pci[0]) ? pci : "-",
         rq, rsrp_show, sq, sinr_show,
         extra);
+    return n < 0 ? o : n >= cap - o ? cap - 1 : o + n;
 }
 
 static int carrier_is_inactive(const char *rsrp)
@@ -2799,12 +2806,12 @@ static uint32_t g_sms_read_until[8];
 static void sms_mark_local_read(long id, uint32_t now)
 {
     for (int i = 0; i < 8; i++)
-        if (g_sms_read[i] == id) { g_sms_read_until[i] = now + 15000; return; }
+        if (g_sms_read[i] == id) { g_sms_read_until[i] = now + 30000; return; }
     int slot = 0;
     for (int i = 0; i < 8; i++)
         if (!g_sms_read[i] || now >= g_sms_read_until[i]) { slot = i; break; }
     g_sms_read[slot] = id;
-    g_sms_read_until[slot] = now + 15000;
+    g_sms_read_until[slot] = now + 30000;   /* covers the mark's retries (data_ubus.c mark_read_job) */
 }
 static int sms_local_read(long id, uint32_t now)
 {
