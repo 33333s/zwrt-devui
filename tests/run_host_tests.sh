@@ -18,6 +18,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# the supply names (5.15 battery / usb, 6.12 qcom-battmgr-*) and what sleeps while dark
+${CC:-cc} -std=c11 -O1 -Wall -Wextra -Wno-unused-parameter -Werror -D_GNU_SOURCE -I"$ROOT/include" \
+    "$ROOT/tests/psy_panel_test.c" -o "$WORK/psy_panel_test"
+"$WORK/psy_panel_test"
+
 ${CC:-cc} -std=c11 -O1 -Wall -Wextra -Wno-unused-parameter -Werror -D_GNU_SOURCE \
     -DDEVUI_BACKEND_PORT="$PORT" -I"$ROOT/include" -pthread \
     "$ROOT/src/data.c" "$ROOT/src/json.c" "$ROOT/tests/datad_client_test.c" \

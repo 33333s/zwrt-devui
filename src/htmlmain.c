@@ -16,6 +16,8 @@
 #include "backlight.h"
 #include "devui_ext.h"
 #include "selfcheck.h"
+#include "psy_path.h"
+#include "panel_policy.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -498,11 +500,11 @@ static void local_tz_refresh(time_t now)
 static int boot_has_external_power(void)
 {
     long v;
-    char st[32];
-    if (read_long_path("/sys/class/power_supply/usb/online", &v) && v != 0) return 1;
+    char st[32], pp[256];
+    if (read_long_path(psy_path(pp, sizeof pp, "usb", "online"), &v) && v != 0) return 1;
     if (read_long_path("/sys/class/power_supply/charger_zte/present_mbb", &v) && v != 0) return 1;
     if (read_long_path("/sys/class/power_supply/type-c_zte/present_mbb", &v) && v != 0) return 1;
-    if (read_line_path("/sys/class/power_supply/battery/status", st, sizeof st)) {
+    if (read_line_path(psy_path(pp, sizeof pp, "battery", "status"), st, sizeof st)) {
         if (!strcmp(st, "Charging") || !strcmp(st, "Full")) return 1;
     }
     if (read_long_path("/sys/class/power_supply/charger_zte/status_mbb", &v) && v == 1) return 1;
@@ -3222,7 +3224,7 @@ struct charge_boot_state {
 static void charge_boot_refresh(struct charge_boot_state *s)
 {
     static devui_data_t d;
-    char st[32];
+    char st[32], pp[256];
     long v;
     memset(s, 0, sizeof *s);
     s->pct = -1;
@@ -3234,20 +3236,20 @@ static void charge_boot_refresh(struct charge_boot_state *s)
         s->chg_uv = d.chg_uv;
         s->chg_ua = d.chg_ua;
     }
-    if (s->pct < 0 && read_long_path("/sys/class/power_supply/battery/capacity", &v))
+    if (s->pct < 0 && read_long_path(psy_path(pp, sizeof pp, "battery", "capacity"), &v))
         s->pct = (int)v;
-    if (read_line_path("/sys/class/power_supply/battery/status", st, sizeof st)) {
+    if (read_line_path(psy_path(pp, sizeof pp, "battery", "status"), st, sizeof st)) {
         if (!strcmp(st, "Full")) s->full = 1;
         if (!strcmp(st, "Charging")) s->charging = 1;
     }
-    if (!s->charger && read_long_path("/sys/class/power_supply/usb/online", &v))
+    if (!s->charger && read_long_path(psy_path(pp, sizeof pp, "usb", "online"), &v))
         s->charger = v != 0;
-    if (!s->charger && read_long_path("/sys/class/power_supply/usb/present", &v))
+    if (!s->charger && read_long_path(psy_path(pp, sizeof pp, "usb", "present"), &v))
         s->charger = v != 0;
     if (!s->charger && (s->charging || s->full)) s->charger = 1;
-    if (s->chg_uv <= 0 && read_long_path("/sys/class/power_supply/usb/voltage_now", &v) && v > 0)
+    if (s->chg_uv <= 0 && read_long_path(psy_path(pp, sizeof pp, "usb", "voltage_now"), &v) && v > 0)
         s->chg_uv = v;
-    if (s->chg_ua <= 0 && read_long_path("/sys/class/power_supply/usb/current_now", &v))
+    if (s->chg_ua <= 0 && read_long_path(psy_path(pp, sizeof pp, "usb", "current_now"), &v))
         s->chg_ua = v < 0 ? -v : v;
     if (s->pct < 0) s->pct = 0;
     if (s->pct > 100) s->pct = 100;
@@ -8152,22 +8154,27 @@ static int  g_panel_sleep = -1;       /* -1: not decided yet; 0 none, 1 touch, 2
 static int  g_panel_asleep;
 static char g_ts_suspend[192];
 static char g_touch_inhibit[96];      /* the touch device's inhibited (touch_input, main loop) */
+static int  g_panel_dpms_auto;        /* 2 chosen for want of the sitronix driver (not by DEVUI_PANEL_SLEEP) */
 static void panel_sleep_init(void)
 {
     const char *e = getenv("DEVUI_PANEL_SLEEP");
+    int have_ts = 0;
     glob_t g;
-    g_panel_sleep = (e && e[0] >= '0' && e[0] <= '2') ? e[0] - '0' : 1;
     g_ts_suspend[0] = 0;
     if (glob("/sys/bus/i2c/devices/*/sitronix_ts_i2c.*/ts_suspend", 0, NULL, &g) == 0) {
-        if (g.gl_pathc > 0) snprintf(g_ts_suspend, sizeof g_ts_suspend, "%s", g.gl_pathv[0]);
+        if (g.gl_pathc > 0) { snprintf(g_ts_suspend, sizeof g_ts_suspend, "%s", g.gl_pathv[0]); have_ts = 1; }
         globfree(&g);
     }
-    if (!g_ts_suspend[0] && g_touch_inhibit[0]) {
+    /* panel_policy.h: 1 with the sitronix driver (5.15 as before), 2 without it (6.12: inhibited + DPMS off) */
+    g_panel_sleep = panel_sleep_mode(e, getenv("DEVUI_PANEL_DPMS"), have_ts, g_touch_inhibit[0] != 0);
+    g_panel_dpms_auto = !have_ts && g_panel_sleep == 2 && !(e && e[0] >= '0' && e[0] <= '2');
+    if (!have_ts && g_touch_inhibit[0]) {
         snprintf(g_ts_suspend, sizeof g_ts_suspend, "%s", g_touch_inhibit);
-        fprintf(stderr, "panel: no touch ts_suspend, the touch input %s is inhibited while dark\n", g_ts_suspend);
+        fprintf(stderr, "panel: no touch ts_suspend, the touch input %s is inhibited while dark%s\n", g_ts_suspend,
+                g_panel_sleep == 2 ? ", the panel DPMS off" : "");
     }
-    if (g_panel_sleep && !g_ts_suspend[0]) {
-        fprintf(stderr, "panel: no touch ts_suspend, the panel stays awake while dark\n");
+    if (!g_ts_suspend[0]) {
+        if (g_panel_sleep) fprintf(stderr, "panel: no touch ts_suspend, the panel stays awake while dark\n");
         g_panel_sleep = 0;
     }
 }
@@ -8202,7 +8209,17 @@ static void panel_power(drm_disp_t *d, int on)
     if (!on && !g_panel_asleep) {
         ts_wake_join();
         if (ts_suspend_write(1) != 0) { fprintf(stderr, "panel: ts_suspend 1 failed, the panel stays awake\n"); return; }
-        if (g_panel_sleep == 2 && drm_disp_dpms(d, 0) != 0) { (void)ts_suspend_write(0); return; }
+        if (g_panel_sleep == 2 && drm_disp_dpms(d, 0) != 0) {
+            if (g_panel_dpms_auto) {
+                /* chosen for want of the sitronix driver and the panel refuses DPMS off: touch only from now on */
+                fprintf(stderr, "panel: DPMS off refused, the panel stays awake while dark (touch input inhibited)\n");
+                g_panel_sleep = 1;
+                g_panel_dpms_auto = 0;
+            } else {
+                (void)ts_suspend_write(0);
+                return;
+            }
+        }
         g_panel_asleep = 1;
     } else if (on && g_panel_asleep) {
         if (g_panel_sleep == 2) (void)drm_disp_dpms(d, 1);

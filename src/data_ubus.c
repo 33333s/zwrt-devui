@@ -32,6 +32,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "data.h"
+#include "psy_path.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -1592,13 +1593,14 @@ int datad_control(const char *action, const char *params_json,
          * DEVUI_POWEROFF names another program (tests). */
         char *st = malloc(REPLY_MAX);
         int ext = -1;
+        char pp[256];
         FILE *fp;
         if (st && ubus_call(HW, "status", NULL, st, REPLY_MAX)) {
             const char *c = jfind(st, "charger");
             if (jbool(jfind(c, "available"), 0)) ext = jbool(jfind(c, "online"), 0);
         }
         free(st);
-        if (ext < 0 && (fp = fopen("/sys/class/power_supply/usb/online", "r"))) { ext = fgetc(fp) == '1'; fclose(fp); }
+        if (ext < 0 && (fp = fopen(psy_path(pp, sizeof pp, "usb", "online"), "r"))) { ext = fgetc(fp) == '1'; fclose(fp); }
         if (ext != 0) {
             /* with outside power: the power-off charging mode (u60pro-charge enter); a restart where that program
              * is missing.  DEVUI_CHARGE_CMD names another program (tests). */
