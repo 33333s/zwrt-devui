@@ -19,6 +19,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 static int xioctl(int fd, unsigned long req, void *arg)
@@ -250,14 +251,23 @@ fail:
     return -1;
 }
 
-void drm_disp_dirty(drm_disp_t *d, int x1, int y1, int x2, int y2)
+static long mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+#define DIRTY_SLOW_MS 300
+
+int drm_disp_dirty(drm_disp_t *d, int x1, int y1, int x2, int y2)
 {
     if (x1 < 0) x1 = 0;
     if (y1 < 0) y1 = 0;
     if (x2 >= d->width)  x2 = d->width - 1;
     if (y2 >= d->height) y2 = d->height - 1;
     if (x2 < x1 || y2 < y1)
-        return;
+        return 0;
 
     struct drm_clip_rect clip;
     clip.x1 = (uint16_t)x1;
@@ -271,10 +281,16 @@ void drm_disp_dirty(drm_disp_t *d, int x1, int y1, int x2, int y2)
     dirty.num_clips = 1;
     dirty.clips_ptr = (uint64_t)(uintptr_t)&clip;
     /* Some KMS drivers don't implement DIRTYFB; ignore -EINVAL/-ENOSYS. */
-    (void)xioctl(d->fd, DRM_IOCTL_MODE_DIRTYFB, &dirty);
+    long t0 = mono_ms();
+    int rc = 0;
+    if (xioctl(d->fd, DRM_IOCTL_MODE_DIRTYFB, &dirty) < 0 && errno != EINVAL && errno != ENOSYS && errno != EOPNOTSUPP)
+        rc = -1;
+    else if (mono_ms() - t0 >= DIRTY_SLOW_MS)
+        rc = 1;
     if (d->shadow)
         memcpy(d->shadow + (size_t)y1 * d->pitch_px, d->fb + (size_t)y1 * d->pitch_px,
                (size_t)(y2 - y1 + 1) * d->pitch_px * sizeof(uint16_t));
+    return rc;
 }
 
 void drm_disp_present(drm_disp_t *d, int y1, int y2)

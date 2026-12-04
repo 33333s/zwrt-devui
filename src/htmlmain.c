@@ -8215,6 +8215,7 @@ static void screen_off(drm_disp_t *d)
  * (inotify on /tmp), the external display socket, or the timeout, instead of
  * waking every 30 ms. */
 static int g_wake_ifd = -2;
+static int g_wake_event;   /* something was written in /tmp while dark: the wake file is looked at at once */
 static void dark_wait(key_input_t *k, int ext_fd, int timeout_ms)
 {
     struct pollfd p[3];
@@ -8233,7 +8234,7 @@ static void dark_wait(key_input_t *k, int ext_fd, int timeout_ms)
     if (g_wake_ifd < 0 && timeout_ms > 150) timeout_ms = 150;   /* the wake file is looked at by the loop */
     if (poll(p, (nfds_t)n, timeout_ms) > 0 && g_wake_ifd >= 0) {
         char buf[1024];
-        while (read(g_wake_ifd, buf, sizeof buf) > 0) {}
+        while (read(g_wake_ifd, buf, sizeof buf) > 0) g_wake_event = 1;
     }
 }
 /* Screen on: render, then "warm up" the command-mode panel with a few more
@@ -8243,9 +8244,17 @@ static void dark_wait(key_input_t *k, int ext_fd, int timeout_ms)
 #define SCREEN_ON_WARM_PUSHES 2
 static void screen_warm_up(drm_disp_t *d)
 {
+    int rc = 0;
     panel_power(d, 1);
     for (int k = 0; k < SCREEN_ON_WARM_PUSHES; k++)
-        drm_disp_dirty(d, 0, 0, d->width - 1, d->height - 1);
+        rc = drm_disp_dirty(d, 0, 0, d->width - 1, d->height - 1);
+    /* the last push refused or as slow as the QPIC's BAM timeout (r103 dmesg: qpic_lcdc_send_pkt_bam timeout 0): the
+     * panel may still hold the black frame of going dark, so once more before the backlight comes up */
+    if (rc != 0) {
+        fprintf(stderr, "screen on: frame push %s, sent again\n", rc < 0 ? "refused" : "timed out");
+        if (drm_disp_dirty(d, 0, 0, d->width - 1, d->height - 1) != 0)
+            fprintf(stderr, "screen on: frame push failed again\n");
+    }
 }
 
 static void screen_on(drm_disp_t *d, const char *path)
@@ -8530,8 +8539,11 @@ int main(void)
              * shell without touching the power key: /tmp/u60-wake lights the screen as a short press does and
              * draws the page again; with "unlock" in it a screen locked without a PIN is unlocked as well. */
             static uint32_t wake_chk;
-            if (now - wake_chk >= 150) {
+            /* a write in /tmp seen while dark is looked at at once: the 150 ms step skipped a wake file written right
+             * after another file and left it for the next dark wait (up to 5 s) */
+            if (g_wake_event || now - wake_chk >= 150) {
                 FILE *wf;
+                g_wake_event = 0;
                 wake_chk = now;
                 if ((wf = fopen("/tmp/u60-wake", "r")) != NULL) {
                     char buf[128] = "";
@@ -8579,6 +8591,21 @@ int main(void)
                             else screen_on(&disp, g_charge_boot ? NULL : CUR_PATH);
                         } else need_render = 1;
                     }
+                }
+            }
+        }
+        {   /* The backlight lit by someone else while this program is dark (u60pro-hw r23 and older with screen.manager hwd,
+             * a shell): the panel holds the black frame left going dark (5.15 r103: lit, grey and empty for 69 s), so the
+             * page is drawn and the screen taken as lit.  Looked at on dark wake-ups, at most once a second (the dark
+             * wait is 5 s at most, 0.5 s in power-off charging). */
+            static uint32_t bl_chk;
+            if (!backlight_is_on() && now - bl_chk >= 1000) {
+                bl_chk = now;
+                if (backlight_hw_level() > 0) {
+                    fprintf(stderr, "backlight lit from outside while dark (%d): drawing the page\n", backlight_hw_level());
+                    last_act = now;
+                    if (!g_charge_boot && ext_ok && devui_ext_active(&ext) && !g_lock_state) screen_on_ext(&disp, &ext);
+                    else screen_on(&disp, g_charge_boot ? NULL : CUR_PATH);
                 }
             }
         }

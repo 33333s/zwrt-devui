@@ -13,7 +13,8 @@ void backlight_init(void);
 void backlight_on(void);      /* restore the remembered on-level (instant) */
 void backlight_off(void);
 void backlight_toggle(void);
-int  backlight_is_on(void);
+int  backlight_is_on(void);   /* this program's own idea (set by its writes) */
+int  backlight_hw_level(void); /* what the LED reads now (-1: unreadable) */
 
 /* Animated screen off/on (blocking): fade the live brightness without changing
  * the remembered user level. Off ramps level->1 then 0 (about 0.125s at full,
