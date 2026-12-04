@@ -6257,6 +6257,13 @@ static int build_kv(struct kv *t, const char *path)
                 const devui_agg_path_t *a = &d.agg_path[k];
                 char lab[24], lat[16], loss[16];
                 html_esc(lab, sizeof lab, a->label);
+                if (a->latency_ms < 0 && a->loss_pct < 0) {
+                    /* no latency / loss reported (the stock backend keeps them to itself): the state only */
+                    o += snprintf(s_aggpaths + o, sizeof s_aggpaths - o,
+                        "<div class='aggp'><span class='ad %s'></span><span class='an'>%s</span>"
+                        "<span class='av'>%s</span></div>", a->online ? "on" : "off", lab, a->online ? "在线" : "离线");
+                    continue;
+                }
                 if (a->latency_ms >= 0) snprintf(lat, sizeof lat, "%.0f ms", a->latency_ms);
                 else                    snprintf(lat, sizeof lat, "-- ms");
                 if (a->loss_pct >= 0)   snprintf(loss, sizeof loss, "%.1f%%", a->loss_pct);
@@ -6265,6 +6272,15 @@ static int build_kv(struct kv *t, const char *path)
                     "<div class='aggp'><span class='ad %s'></span><span class='an'>%s</span>"
                     "<span class='av'>%s<span class='muted'> · 丢包 </span>%s</span></div>",
                     a->online ? "on" : "off", lab, lat, loss);
+            }
+            /* the stock backend: what ZTE's cloud says is left (and used today) */
+            if (d.agg_quota_ok && o < (int)sizeof s_aggpaths) {
+                char rb[20], tb[20] = "—";
+                fmt_bytes(rb, sizeof rb, (long)d.agg_residual);
+                if (d.agg_today >= 0) fmt_bytes(tb, sizeof tb, (long)d.agg_today);
+                o += snprintf(s_aggpaths + o, sizeof s_aggpaths - o,
+                    "<div class='srow'><span>原厂聚合剩余</span><span class='sval'>%s<span class='muted'> · 今日 </span>%s</span></div>",
+                    rb, tb);
             }
         }
 

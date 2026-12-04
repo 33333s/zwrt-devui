@@ -733,8 +733,23 @@ static void sample_topflow(struct sampler *s, devui_data_t *d)
         d->agg_present = 1;
         d->agg_enabled = jbool(jfind(a, "enabled"), 0);
         d->agg_online = jbool(jfind(a, "running"), 0);
-        snprintf(d->agg_state, sizeof d->agg_state, "%s", !jbool(jfind(a, "plugin"), 0) ? "unavailable" :
+        /* backend (tf-f68 on): icg-v3 | stock | none; older reports have none and mean the plugin */
+        d->agg_backend[0] = 0;
+        jstr(jfind(a, "backend"), d->agg_backend, sizeof d->agg_backend);
+        snprintf(d->agg_state, sizeof d->agg_state, "%s",
+                 (d->agg_backend[0] ? !strcmp(d->agg_backend, "none") : !jbool(jfind(a, "plugin"), 0)) ? "unavailable" :
                  d->agg_online ? "online" : d->agg_enabled ? "connecting" : "disabled");
+        /* the stock backend's quota from ZTE's cloud (bytes) */
+        d->agg_quota_ok = 0;
+        {
+            const char *q = jfind(a, "quota");
+            double rb, tb;
+            if (q && jnum(jfind(q, "residual_bytes"), &rb)) {
+                d->agg_quota_ok = 1;
+                d->agg_residual = rb;
+                d->agg_today = jnum(jfind(q, "today_bytes"), &tb) ? tb : -1.0;
+            }
+        }
         arr = jfind(a, "paths");
         d->agg_paths_online = 0;
         for (p = arr; arr && d->agg_path_n < DEVUI_AGG_PATH_MAX && (it = jnext(&p, NULL, 0)) != NULL; ) {

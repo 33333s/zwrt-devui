@@ -28,7 +28,16 @@ case "$obj $method" in
 	# sensor as the last "topflow als" left it ($MOCK_STATE.alsoff: switched off, no lux)
 	[ -n "$MOCK_TOPFLOW" ] || exit 4
 	if [ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.alsoff" ]; then als='"als":{"present":true,"enabled":false}'; else als='"als":{"present":true,"enabled":true,"lux":120}'; fi
-	sed "s/\"als\":{\"present\":true,\"enabled\":true,\"lux\":120}/$als/" <<'EOF'
+	# $MOCK_STATE.stock: the stock aggregation backend (tf-stockagg: no plugin, ZTE's quota, paths without RTT / loss);
+	# $MOCK_STATE.none: no backend at all
+	agg='"agg":{"enabled":true,"plugin":true,' lat=
+	if [ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.stock" ]; then
+		agg='"agg":{"enabled":true,"plugin":false,"backend":"stock","state_detail":{"state":"online"},"quota":{"today_bytes":209223575,"residual_bytes":51975796045,"at":1},'
+		lat='s/"rtt_ms":[0-9.]*,"loss_pct":[0-9.]*/"rtt_ms":null,"loss_pct":null/g'
+	elif [ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.none" ]; then
+		agg='"agg":{"enabled":true,"plugin":true,"backend":"none","quota":null,'
+	fi
+	sed -e "s/\"als\":{\"present\":true,\"enabled\":true,\"lux\":120}/$als/" -e "s/\"agg\":{\"enabled\":true,\"plugin\":true,/$agg/" -e "${lat:-s/^//}" <<'EOF'
 {"model":"MU5252","modules":[{"id":1,"name":"V3E1","label":"4G2","power":true,"present":true,"usb":"19d2:0581 DEMO Mobile Boardband","netdev":true,"interface":"zte_mwan3","up":true,"ipv4":"10.107.192.140","gateway":"10.107.192.137","uptime":300,"at":"{ \"port\": \"ttyUSB4\", \"sim\": \"READY\", \"cfun\": 1, \"reg\": \"home\", \"plmn\": \"45412\", \"operator\": \"CMHK\", \"rat\": \"LTE\", \"rsrp_dbm\": -97, \"rsrq_db\": -11.5, \"bands\": \"3,8\", \"card\": 0, \"time\": 1795370839 }","temp_c":61},{"id":2,"name":"V3E2","label":"4G1","power":true,"present":true,"usb":"19d2:1716 DEMO Mobile Boardband","netdev":true,"interface":"zte_mwan4","up":false,"ipv4":"","gateway":"","uptime":0,"card_switching":1}],"eth":{"role":"lan","carrier":false,"speed":0},"fan":{"mode":"manual","present":true,"pwm":255,"level":3,"max_level":3,"zone":"sys-therm-4","temp_mc":44262,"zone_enabled":false},"liquid":{"present":true,"mode":"auto","level":1,"max":2},"als":{"present":true,"enabled":true,"lux":120},"temps":[{"name":"sys-therm-1","mc":38500},{"name":"cpuss-0","mc":47100}],"backlight":{"brightness":180,"max":255},"agg":{"enabled":true,"plugin":true,"running":true,"paths":[{"id":3,"addr":"10.107.192.140","dev":"V3E1net0","online":true,"rtt_ms":35,"loss_pct":0.33,"rx_bps":0,"tx_bps":0},{"id":5,"addr":"192.168.57.12","dev":"V3E2net0","online":false,"rtt_ms":37,"loss_pct":0.79,"rx_bps":171,"tx_bps":171},{"id":7,"addr":"192.0.2.9","dev":"eth0"}]},"tunnel":{"enabled":true,"up":true},"version":{"tag":"tf-f65","build":"tf-0123456789a","date":"2026-12-01"},"slot":{"running":"b","committed":"b","trial":0},"usage":{"time":1795370839,"m1":{"dev":"V3E1net0","interface":"zte_mwan3","card":0,"cards":{"0":{"rx":1073741824,"tx":104857600,"active":true},"1":{"rx":5,"tx":5,"active":false}}},"m2":{"dev":"V3E2net0","interface":"zte_mwan4","card":0,"cards":{"0":{"rx":0,"tx":0,"active":true},"1":{"rx":0,"tx":0,"active":false}}},"agg":{"rx":2147483648,"tx":1073741824,"paths":{"1":{"rx":0,"tx":0}}}}}
 EOF
 	;;

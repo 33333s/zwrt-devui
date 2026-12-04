@@ -156,6 +156,11 @@ typedef struct {
     int  agg_usage_ok;
     double agg_usage_rx, agg_usage_tx;
     char tf_slot[4];
+    /* TopFlow: the aggregation backend ("icg-v3" / "stock" / "none", "" when not reported) and, for the stock one, the
+     * cloud's quota (agg_quota_ok 0: none; bytes) */
+    char agg_backend[12];
+    int  agg_quota_ok;
+    double agg_today, agg_residual;
 
     /* cooling: cool_present is 0 when the block is absent */
     int  cool_present;

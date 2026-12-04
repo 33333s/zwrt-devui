@@ -166,6 +166,32 @@ int main(void)
     CHECK_STR(d.agg_path[2].label, "ETH");
     CHECK(d.agg_path[2].online == 1 && d.agg_path[2].latency_ms < 0);
 
+    /* the stock aggregation backend (tf-f68): no plugin but online, ZTE's quota, paths without RTT / loss; then no
+     * backend at all (unavailable even with plugin true) */
+    {
+        const char *ms = getenv("MOCK_STATE");
+        char path[512];
+        FILE *fp;
+        int t;
+        snprintf(path, sizeof path, "%s.stock", ms ? ms : "/nonexistent");
+        CHECK(ms && (fp = fopen(path, "w")) != NULL && fclose(fp) == 0);
+        for (t = 0; t < 40000 && strcmp(d.agg_backend, "stock"); t += 200) { usleep(200000); data_refresh_live(&d); }
+        fprintf(stderr, "DBG status calls %d t=%d\n", count_logged("topflow status"), t);
+        CHECK_STR(d.agg_backend, "stock");
+        CHECK_STR(d.agg_state, "online");
+        CHECK(d.agg_quota_ok == 1 && d.agg_residual > 51975796044.0 && d.agg_today > 209223574.0);
+        CHECK(d.agg_path_n == 3 && d.agg_path[0].online == 1 && d.agg_path[0].latency_ms < 0 && d.agg_path[0].loss_pct < 0);
+        unlink(path);
+        snprintf(path, sizeof path, "%s.none", ms ? ms : "/nonexistent");
+        CHECK(ms && (fp = fopen(path, "w")) != NULL && fclose(fp) == 0);
+        for (t = 0; t < 40000 && strcmp(d.agg_backend, "none"); t += 200) { usleep(200000); data_refresh_live(&d); }
+        CHECK_STR(d.agg_backend, "none");
+        CHECK_STR(d.agg_state, "unavailable");
+        CHECK(d.agg_quota_ok == 0);
+        unlink(path);
+    }
+
+
     /* the fan: manual at 255 = always on; beside it the sensor that drives it (fan.temp_mc), not the hottest zone */
     CHECK(d.cool_present == 1);
     CHECK_STR(d.fan_mode, "always_on");
