@@ -368,6 +368,7 @@ static int  g_cl_pending;                            /* an unlock of the cell lo
 static uint32_t g_cl_until;
 static uint32_t g_ota_confirm_until;   /* "restart now" was tapped once: a second tap before this restarts */
 static uint32_t g_ota_hold_until;      /* an update was just asked for: the card says so until the updater does */
+static int g_ota_wipe;                 /* the update on offer does not keep the settings: web page only */
 static int  g_typec_attached = -1;
 static int  g_usb_net_pending = -1;
 static int  g_typec_pending = -1;
@@ -6276,6 +6277,12 @@ static int build_kv(struct kv *t, const char *path)
         otahint = "<span class=\"hf\">正在更新</span>";
         snprintf(s_otacard, sizeof s_otacard, "<div class=\"card resetbtn2\">%s</div>",
                  !strcmp(d.ota_state, "installing") ? "正在安装新固件" : "正在下载新固件");
+    } else if (!strcmp(d.ota_state, "available") && d.ota_wipe) {
+        /* another channel / kernel line: the settings are not kept, and the updater installs it only when that is
+         * confirmed on the web page (rpcd update refuses it without confirm_wipe) - no button here */
+        otahint = "<span class=\"hf\">有新固件</span>";
+        snprintf(s_otacard, sizeof s_otacard, "<div class=\"card resetbtn2\">新固件 %.24s<br>请前往网页端确认更新</div>",
+                 !strncmp(d.ota_new, "mu5250-openwrt-", 15) ? d.ota_new + 15 : d.ota_new);
     } else if (!strcmp(d.ota_state, "available")) {
         otahint = "<span class=\"hf\">有新固件</span>";
         if (now_ms < g_ota_confirm_until)
@@ -6284,6 +6291,7 @@ static int build_kv(struct kv *t, const char *path)
             snprintf(s_otacard, sizeof s_otacard, "<a href=\"act:otaupdate\" class=\"card resetbtn2\">新固件 %.24s · 点按更新</a>",
                      !strncmp(d.ota_new, "mu5250-openwrt-", 15) ? d.ota_new + 15 : d.ota_new);
     }
+    g_ota_wipe = d.ota_wipe;
 #endif
     t[i++] = (struct kv){ "OTAHINT", otahint };
     t[i++] = (struct kv){ "OTACARD", s_otacard };
@@ -9202,7 +9210,11 @@ int main(void)
                             goto action_done;
                         }
                         if (!strcmp(a, "otaupdate")) {    /* installs and restarts at once: asked twice */
-                            if (now < g_ota_confirm_until) {
+                            if (g_ota_wipe) {             /* a page drawn before the offer changed: web page only */
+                                snprintf(g_toast, sizeof g_toast, "请前往网页端确认更新");
+                                g_toast_until = now + 4000;
+                                g_ota_confirm_until = 0;
+                            } else if (now < g_ota_confirm_until) {
                                 datad_control_async("ota.update", NULL, NULL);
                                 g_ota_confirm_until = 0;
                                 g_ota_hold_until = now + 8000;

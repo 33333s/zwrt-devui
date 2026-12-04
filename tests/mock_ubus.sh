@@ -46,6 +46,10 @@ EOF
 "u60pro.usb set") echo '{"ok":true}';;
 "u60pro.ota status")
 	[ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.nota" ] && exit 7
+	if [ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.otawipe" ]; then
+		echo '{"running_slot":"a","seq":104,"version":"mu5250-openwrt-release-2026-12-04","update_channel":"dev","running_channel":"stable","dev_eligible":true,"state":"available","available":{"seq":3,"build":"u60-6a12d0e0001","version":"mu5250-openwrt-dev-2026-12-05","channel":"dev","kernel":"6.12","wipe_config":true,"kind":"full","size":33554432}}'
+		exit 0
+	fi
 	echo '{"running_slot":"a","running_build":"u60-11c27563567","seq":40,"version":"mu5250-openwrt-2026-11-12","mode":"auto","window":"3-5","state":"available","checked":1794463953,"available":{"seq":41,"build":"u60-7a1c93e55d0","version":"mu5250-openwrt-2026-11-13","date":"2026-11-13","kind":"delta","size":8388608,"notes":"notes"}}';;
 "u60pro.ota update"|"u60pro.ota check") echo '{"ok":true}';;
 "u60pro.ota apply") echo '{"ok":false,"error":"nothing installed waits for a reboot"}';;

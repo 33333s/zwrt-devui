@@ -249,7 +249,22 @@ int main(void)
         CHECK(data_refresh_live(&d) == 1);
         CHECK_STR(d.ota_state, "available");
         CHECK_STR(d.ota_new, "mu5250-openwrt-2026-11-13");
+        CHECK(d.ota_wipe == 0);
         touch_state("nota", 0);
+        /* an update of the other channel (the settings are not kept): ota_wipe, the screen shows no button for it */
+        touch_state("otawipe", 1);
+        usleep(5600000);
+        (void)data_backend_poll(0);
+        CHECK(data_refresh_live(&d) == 1);
+        CHECK_STR(d.ota_state, "available");
+        CHECK_STR(d.ota_new, "mu5250-openwrt-dev-2026-12-05");
+        CHECK(d.ota_wipe == 1);
+        touch_state("otawipe", 0);
+        usleep(5600000);
+        (void)data_backend_poll(0);
+        CHECK(data_refresh_live(&d) == 1);
+        CHECK(d.ota_wipe == 0);
+        CHECK_STR(d.ota_new, "mu5250-openwrt-2026-11-13");
     }
     CHECK(datad_control("ota.apply", NULL, NULL, 0, 800) == 0);   /* nothing waits for a restart */
     CHECK(datad_control("powerbank.set", "{\"enabled\":true}", NULL, 0, 800) == 1);

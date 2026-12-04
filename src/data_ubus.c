@@ -395,7 +395,7 @@ struct sampler {
     /* the updater as last asked, when, and how many times in a row it did not answer */
     char ota_state[16], ota_new[48], ota_pending[32];
     uint32_t ota_t;
-    int ota_have, ota_fails;
+    int ota_have, ota_fails, ota_wipe;
     /* the USB service as last asked */
     int usb_have, usb_busy, usb_uplink, usb_uplink_up;
     char usb_mode[8], usb_host[12], usb_dir[4], usb_uplink_ip[48];
@@ -514,16 +514,20 @@ static void sample_ota(struct sampler *s, devui_data_t *d)
             const char *av = jfind(s->buf, "available");
             s->ota_state[0] = s->ota_new[0] = s->ota_pending[0] = 0;
             s->ota_fails = 0;
+            s->ota_wipe = 0;
             jstr(jfind(s->buf, "state"), s->ota_state, sizeof s->ota_state);
             jstr(jfind(s->buf, "pending_reboot"), s->ota_pending, sizeof s->ota_pending);
             if (av) {
                 jstr(jfind(av, "version"), s->ota_new, sizeof s->ota_new);
                 if (!s->ota_new[0]) jstr(jfind(av, "build"), s->ota_new, sizeof s->ota_new);
+                s->ota_wipe = jbool(jfind(av, "wipe_config"), 0);
             }
         } else if (++s->ota_fails >= OTA_FAILS_CLEAR) {
             s->ota_state[0] = s->ota_new[0] = s->ota_pending[0] = 0;   /* no updater (any more) */
+            s->ota_wipe = 0;
         }
     }
+    d->ota_wipe = s->ota_wipe;
     snprintf(d->ota_state, sizeof d->ota_state, "%s", s->ota_state);
     snprintf(d->ota_new, sizeof d->ota_new, "%s", s->ota_new);
     snprintf(d->ota_pending, sizeof d->ota_pending, "%s", s->ota_pending);
