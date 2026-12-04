@@ -182,6 +182,9 @@ typedef struct {
     int  usage_ok;
     double usage_rx, usage_tx;
     char usage_since[12];
+    /* today's traffic in bytes (u60pro-cell r38: usage.today_rx / today_tx); usage_today_ok 0: the service has none */
+    int  usage_today_ok;
+    double usage_today_rx, usage_today_tx;
 } devui_data_t;
 
 /* Start the backend transport and seed the first visible snapshot if available. */

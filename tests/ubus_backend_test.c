@@ -149,6 +149,7 @@ int main(void)
     CHECK(d.sim_pin_retries == 3 && d.sim_puk_retries == 10);
     CHECK(d.usage_ok && d.usage_rx > 18.7e9 && d.usage_tx > 1.28e9);
     CHECK_STR(d.usage_since, "2026-11-01");
+    CHECK(d.usage_today_ok && d.usage_today_rx == 734003200.0 && d.usage_today_tx == 52428800.0);   /* u60pro-cell r38 */
     CHECK_STR(d.lte_bands, "1,3,8");
     CHECK_STR(d.lte_bands_all, "1,3,5,8,28,41");
     CHECK(d.neighbor_n == 2 && !strcmp(d.neighbor[0].rat, "LTE") && d.neighbor[0].pci == 301 && d.neighbor[0].band == 3);
@@ -364,6 +365,7 @@ int main(void)
         CHECK(data_refresh_live(&d) == 1);
         CHECK(d.sim_dual == 1 && d.sim_slot == 2 && d.sim1_present == 1 && d.sim2_present == 1);
         CHECK_STR(d.rat_badge, "5GA");
+        CHECK(d.usage_ok == 1 && d.usage_today_ok == 0);   /* a usage without today_rx/tx (u60pro-cell before r38): no today */
         unlink(flag);
     }
     /* the modem service's own answers (tests/fixtures/u60pro.cell.*.json, from its offline test): NSA with carrier aggregation,

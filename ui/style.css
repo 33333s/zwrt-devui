@@ -148,6 +148,10 @@ a.rev.r { float: right; }
 .home-fact:last-child { width: 116px; }
 .home-fact .fk { display: block; font-size: 11px; color: #93a4b8; }
 .home-fact .fv { display: block; margin-top: 2px; font-size: 13px; font-weight: 700; }
+/* this month and today side by side in the one card (f2), split by a hairline */
+.home-fact .fcol { display: block; }
+.home-fact.f2 .fcol { display: inline-block; box-sizing: border-box; width: 50%; vertical-align: top; }
+.home-fact.f2 .fday { border-left: 1px solid rgba(147, 164, 184, 0.28); }
 .home-qos { margin: 6px 10px 0; padding: 5px 8px; border-radius: 12px; background: url(glass); border: 1px solid transparent;
             text-align: center; font-size: 11px; color: #93a4b8; white-space: nowrap; overflow: hidden; }
 .home-qos b { color: #f2f6fa; font-weight: 700; }

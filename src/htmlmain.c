@@ -617,6 +617,14 @@ static void fmt_bytes(char *o, size_t n, long b) {
     if (b >= 1024L * 1024 * 1024) snprintf(o, n, "%.2f GB", b / 1073741824.0);
     else                          snprintf(o, n, "%.1f MB", b / 1048576.0);
 }
+/* today's traffic: from a few bytes to a few GB (the month's own figure keeps its MB / GB) */
+static void fmt_day_bytes(char *o, size_t n, double b) {
+    if (b < 0) b = 0;
+    if (b >= 1073741824.0)   snprintf(o, n, "%.2f GB", b / 1073741824.0);
+    else if (b >= 1048576.0) snprintf(o, n, "%.1f MB", b / 1048576.0);
+    else if (b >= 1024.0)    snprintf(o, n, "%.0f KB", b / 1024.0);
+    else                     snprintf(o, n, "%.0f B", b);
+}
 static void fmt_uptime(char *o, size_t n, long s) {
     long d = s / 86400; s %= 86400;
     snprintf(o, n, "%ldd %02ld:%02ld:%02ld", d, s / 3600, (s / 60) % 60, s % 60);
@@ -6301,7 +6309,10 @@ static int build_kv(struct kv *t, const char *path)
     /* plain OpenWrt: this month's traffic on the home page, the SIM page, writing a message */
     static char s_usedlab[16], s_simhint[96], s_simtitle[48], s_simdots[640], s_simmsg[96], s_simpad[2400];
     static char s_cmpnum[64], s_cmptext[1100], s_kbd[4200], s_smsnew[160];
+    /* today's traffic beside this month's, in the same card (u60pro-cell r38); a service without it: the card as before */
+    static char s_factcls[8], s_todayfact[160];
     snprintf(s_usedlab, sizeof s_usedlab, "本次已用");
+    s_factcls[0] = s_todayfact[0] = 0;
     s_simhint[0] = s_simtitle[0] = s_simdots[0] = s_simmsg[0] = s_simpad[0] = 0;
     s_cmpnum[0] = s_cmptext[0] = s_kbd[0] = s_smsnew[0] = 0;
 #ifdef DEVUI_PLAIN_OPENWRT
@@ -6313,6 +6324,13 @@ static int build_kv(struct kv *t, const char *path)
         for (int k = 0; k < 3; k++) {
             if (b[k] >= 1073741824.0) snprintf(o[k], 16, "%.2f GB", b[k] / 1073741824.0);
             else                      snprintf(o[k], 16, "%.1f MB", b[k] / 1048576.0);
+        }
+        if (d.usage_today_ok) {
+            char tb[16];
+            fmt_day_bytes(tb, sizeof tb, d.usage_today_rx + d.usage_today_tx);
+            snprintf(s_factcls, sizeof s_factcls, " f2");
+            snprintf(s_todayfact, sizeof s_todayfact,
+                     "<span class='fcol fday'><span class='fk'>本日已用</span><span class='fv'>%s</span></span>", tb);
         }
     }
     snprintf(s_smsnew, sizeof s_smsnew, "<a href='act:smsnew' class='card cmpbtn'><span class='acc'>写短信</span></a>");
@@ -6453,6 +6471,8 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "HOMESIM", s_homesim };
     t[i++] = (struct kv){ "CCSIM", s_ccsim };
     t[i++] = (struct kv){ "USEDLABEL", s_usedlab };
+    t[i++] = (struct kv){ "FACTCLS", s_factcls };
+    t[i++] = (struct kv){ "TODAYFACT", s_todayfact };
     t[i++] = (struct kv){ "SIMHINT", s_simhint };
     t[i++] = (struct kv){ "SIMTITLE", s_simtitle };
     t[i++] = (struct kv){ "SIMDOTS", s_simdots };

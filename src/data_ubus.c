@@ -1008,6 +1008,8 @@ static int sample_cell(struct sampler *s, devui_data_t *d)
             int a = jnum(jfind(u, "rx"), &d->usage_rx), b = jnum(jfind(u, "tx"), &d->usage_tx);
             d->usage_ok = a || b;
             jstr(jfind(u, "since"), d->usage_since, sizeof d->usage_since);
+            a = jnum(jfind(u, "today_rx"), &d->usage_today_rx); b = jnum(jfind(u, "today_tx"), &d->usage_today_tx);
+            d->usage_today_ok = d->usage_ok && (a || b);
         }
     }
     {   /* the messages, newest first: {id, number, date, text, unread} */
