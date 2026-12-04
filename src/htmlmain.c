@@ -8135,11 +8135,15 @@ static void als_poll(uint32_t now)
  * then the backlight).  DEVUI_PANEL_SLEEP: 0 the old way (backlight off, a black
  * frame, panel and touch awake); 1 (the default) the touch controller asleep and
  * the panel awake (lights as fast as before: DPMS on alone takes ~0.67 s in the
- * panel driver, 12-01); 2 the panel asleep as well.  Without ts_suspend the
- * panel stays awake. */
+ * panel driver, 12-01); 2 the panel asleep as well.  Without ts_suspend (6.12:
+ * no sitronix driver) the touch screen's own input device is inhibited instead
+ * (/sys/class/input/eventN/device/inhibited of the device touch_input opened: 1
+ * dark, 0 lit - only that device, never the keys); with neither the panel stays
+ * awake. */
 static int  g_panel_sleep = -1;       /* -1: not decided yet; 0 none, 1 touch, 2 touch + panel */
 static int  g_panel_asleep;
 static char g_ts_suspend[192];
+static char g_touch_inhibit[96];      /* the touch device's inhibited (touch_input, main loop) */
 static void panel_sleep_init(void)
 {
     const char *e = getenv("DEVUI_PANEL_SLEEP");
@@ -8149,6 +8153,10 @@ static void panel_sleep_init(void)
     if (glob("/sys/bus/i2c/devices/*/sitronix_ts_i2c.*/ts_suspend", 0, NULL, &g) == 0) {
         if (g.gl_pathc > 0) snprintf(g_ts_suspend, sizeof g_ts_suspend, "%s", g.gl_pathv[0]);
         globfree(&g);
+    }
+    if (!g_ts_suspend[0] && g_touch_inhibit[0]) {
+        snprintf(g_ts_suspend, sizeof g_ts_suspend, "%s", g_touch_inhibit);
+        fprintf(stderr, "panel: no touch ts_suspend, the touch input %s is inhibited while dark\n", g_ts_suspend);
     }
     if (g_panel_sleep && !g_ts_suspend[0]) {
         fprintf(stderr, "panel: no touch ts_suspend, the panel stays awake while dark\n");
@@ -8299,6 +8307,7 @@ int main(void)
     touch_input_t touch;
     long long touch_dir_stamp = file_mtime_ns("/dev/input");   /* taken first: a device added from here on changes it */
     int touch_ok = touch_input_init(&touch, disp.width, disp.height) == 0;
+    if (touch_ok) snprintf(g_touch_inhibit, sizeof g_touch_inhibit, "%s", touch.inhibit_path);
     key_input_t key;     key_input_init(&key);
     backlight_init();
     (void)data_backend_init();
@@ -8408,6 +8417,9 @@ int main(void)
                     if (touch_input_init(&touch, W, H) == 0) {
                         touch.rot180 = g_panel_rot;
                         fprintf(stderr, "touch: found after start\n");
+                        /* the dark-screen touch handling decided without it: decided again (not while asleep) */
+                        snprintf(g_touch_inhibit, sizeof g_touch_inhibit, "%s", touch.inhibit_path);
+                        if (!g_panel_asleep && !g_ts_wake_running && g_panel_sleep == 0 && g_touch_inhibit[0]) g_panel_sleep = -1;
                     }
                 }
             }
