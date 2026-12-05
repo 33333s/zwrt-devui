@@ -71,17 +71,26 @@ int main(void)
     /* panel_sleep_mode(env_sleep, env_dpms, have_ts_suspend, have_inhibit) */
     CHECK(panel_sleep_mode(NULL, NULL, 1, 0) == 1);     /* 5.15: touch controller only, as before */
     CHECK(panel_sleep_mode(NULL, NULL, 1, 1) == 1);     /* 5.15 with an inhibitable input too: still 1 */
-    CHECK(panel_sleep_mode(NULL, NULL, 0, 1) == 2);     /* 6.12: inhibited + DPMS off */
-    CHECK(panel_sleep_mode(NULL, "0", 0, 1) == 1);      /* DEVUI_PANEL_DPMS=0: no DPMS */
-    CHECK(panel_sleep_mode(NULL, "1", 0, 1) == 2);
-    CHECK(panel_sleep_mode("1", NULL, 0, 1) == 1);      /* DEVUI_PANEL_SLEEP decides where it is set */
+    CHECK(panel_sleep_mode(NULL, NULL, 0, 1) == 1);     /* 6.12: touch input inhibited, the panel awake (as 5.15) */
+    CHECK(panel_sleep_mode(NULL, "1", 0, 1) == 2);      /* DEVUI_PANEL_DPMS=1: inhibited + DPMS off */
+    CHECK(panel_sleep_mode(NULL, "0", 0, 1) == 1);
+    CHECK(panel_sleep_mode(NULL, "", 0, 1) == 1);
+    CHECK(panel_sleep_mode(NULL, "11", 0, 1) == 1);     /* not "1": the default */
+    CHECK(panel_sleep_mode(NULL, "1", 1, 0) == 1);      /* with the sitronix driver DEVUI_PANEL_DPMS changes nothing */
+    CHECK(panel_sleep_mode(NULL, "1", 1, 1) == 1);
+    CHECK(panel_sleep_mode("2", NULL, 0, 1) == 2);      /* DEVUI_PANEL_SLEEP=2: DPMS off on 6.12 */
+    CHECK(panel_sleep_mode("1", "1", 0, 1) == 1);       /* DEVUI_PANEL_SLEEP decides where it is set */
+    CHECK(panel_sleep_mode("1", NULL, 0, 1) == 1);
     CHECK(panel_sleep_mode("0", NULL, 0, 1) == 0);
+    CHECK(panel_sleep_mode("0", "1", 0, 1) == 0);
     CHECK(panel_sleep_mode("2", NULL, 1, 0) == 2);
     CHECK(panel_sleep_mode("0", NULL, 1, 0) == 0);
     CHECK(panel_sleep_mode("x", NULL, 1, 0) == 1);      /* not a mode: the default */
+    CHECK(panel_sleep_mode("x", NULL, 0, 1) == 1);
     CHECK(panel_sleep_mode(NULL, NULL, 0, 0) == 0);     /* nothing to quiet the touch screen: panel stays awake */
     CHECK(panel_sleep_mode("2", NULL, 0, 0) == 0);
-    CHECK(panel_sleep_mode("", NULL, 0, 1) == 2);
+    CHECK(panel_sleep_mode(NULL, "1", 0, 0) == 0);
+    CHECK(panel_sleep_mode("", NULL, 0, 1) == 1);
 
     printf("psy/panel: %d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;

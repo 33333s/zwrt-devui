@@ -6330,7 +6330,7 @@ static int build_kv(struct kv *t, const char *path)
             fmt_day_bytes(tb, sizeof tb, d.usage_today_rx + d.usage_today_tx);
             snprintf(s_factcls, sizeof s_factcls, " f2");
             snprintf(s_todayfact, sizeof s_todayfact,
-                     "<span class='fcol fday'><span class='fk'>本日已用</span><span class='fv'>%s</span></span>", tb);
+                     "<td class='fcol fday'><span class='fk'>本日已用</span><span class='fv'>%s</span></td>", tb);
         }
     }
     snprintf(s_smsnew, sizeof s_smsnew, "<a href='act:smsnew' class='card cmpbtn'><span class='acc'>写短信</span></a>");
@@ -8166,7 +8166,9 @@ static void als_poll(uint32_t now)
  * frame, panel and touch awake); 1 (the default) the touch controller asleep and
  * the panel awake (lights as fast as before: DPMS on alone takes ~0.67 s in the
  * panel driver, 12-01); 2 the panel asleep as well.  Without ts_suspend (6.12:
- * no sitronix driver) the touch screen's own input device is inhibited instead
+ * no sitronix driver) the touch screen's own input device is inhibited instead,
+ * the panel awake as on 5.15 (DEVUI_PANEL_DPMS=1 or DEVUI_PANEL_SLEEP=2 for DPMS
+ * off)
  * (/sys/class/input/eventN/device/inhibited of the device touch_input opened: 1
  * dark, 0 lit - only that device, never the keys); with neither the panel stays
  * awake. */
@@ -8174,7 +8176,7 @@ static int  g_panel_sleep = -1;       /* -1: not decided yet; 0 none, 1 touch, 2
 static int  g_panel_asleep;
 static char g_ts_suspend[192];
 static char g_touch_inhibit[96];      /* the touch device's inhibited (touch_input, main loop) */
-static int  g_panel_dpms_auto;        /* 2 chosen for want of the sitronix driver (not by DEVUI_PANEL_SLEEP) */
+static int  g_panel_dpms_auto;        /* 2 asked by DEVUI_PANEL_DPMS=1 without the sitronix driver (not DEVUI_PANEL_SLEEP) */
 static void panel_sleep_init(void)
 {
     const char *e = getenv("DEVUI_PANEL_SLEEP");
@@ -8185,7 +8187,7 @@ static void panel_sleep_init(void)
         if (g.gl_pathc > 0) { snprintf(g_ts_suspend, sizeof g_ts_suspend, "%s", g.gl_pathv[0]); have_ts = 1; }
         globfree(&g);
     }
-    /* panel_policy.h: 1 with the sitronix driver (5.15 as before), 2 without it (6.12: inhibited + DPMS off) */
+    /* panel_policy.h: 1 with the sitronix driver (5.15) and without it (6.12: inhibited, the panel awake) */
     g_panel_sleep = panel_sleep_mode(e, getenv("DEVUI_PANEL_DPMS"), have_ts, g_touch_inhibit[0] != 0);
     g_panel_dpms_auto = !have_ts && g_panel_sleep == 2 && !(e && e[0] >= '0' && e[0] <= '2');
     if (!have_ts && g_touch_inhibit[0]) {
@@ -8231,7 +8233,7 @@ static void panel_power(drm_disp_t *d, int on)
         if (ts_suspend_write(1) != 0) { fprintf(stderr, "panel: ts_suspend 1 failed, the panel stays awake\n"); return; }
         if (g_panel_sleep == 2 && drm_disp_dpms(d, 0) != 0) {
             if (g_panel_dpms_auto) {
-                /* chosen for want of the sitronix driver and the panel refuses DPMS off: touch only from now on */
+                /* DEVUI_PANEL_DPMS=1 and the panel refuses DPMS off: touch only from now on */
                 fprintf(stderr, "panel: DPMS off refused, the panel stays awake while dark (touch input inhibited)\n");
                 g_panel_sleep = 1;
                 g_panel_dpms_auto = 0;
