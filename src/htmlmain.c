@@ -1479,12 +1479,8 @@ static void clear_pin(void) { g_pin[0] = 0; remove(LOCK_PIN_FILE); }
 #define LOCK_IDLE_MS     60000
 static int g_lock_hold;      /* 0..100: progress of the unlock hold, drawn on the badge */
 
-static void enter_lock(int setup)
-{
-    g_lock_state = setup ? 2 : 1;
-    g_lock_hold = 0;
-    g_pin_entry[0] = 0; g_lock_err = 0; g_scroll = 0;
-}
+/* defined after the overlay state it clears (dialogs, sheets, armed taps) */
+static void enter_lock(int setup);
 
 /* ---- persisted UI settings (theme / speed unit / auto-off / refresh interval).
  * Stored next to the binary (devui.conf in the install directory) so they survive reinstalling the
@@ -7490,6 +7486,37 @@ static void back_pull_end(drm_disp_t *d, int dx, int quick)
 static void capture_fb(drm_disp_t *d);   /* fwd: fb snapshot for modal overlay */
 static void render_sms_overlay(drm_disp_t *d, int restore_background);
 
+/* Locking (screen off, the idle minute, the power key, start) leaves nothing
+ * half open: a message dialog, a band / signal dialog, a pulled sheet, the home
+ * speed test, an armed delete / power / restart tap.  An overlay replaces the
+ * document taps go to (html_view_render_overlay), so one left open over the
+ * locked preview or the PIN pad hid "长按解锁" and took the pad's taps: the
+ * screen looked frozen.  An ordinary subpage stays and comes back on unlock. */
+static void enter_lock(int setup)
+{
+    g_lock_state = setup ? 2 : 1;
+    g_lock_hold = 0;
+    g_pin_entry[0] = 0; g_lock_err = 0; g_scroll = 0;
+    g_modal = 0;
+    g_sms_open = -1;
+    g_sms_scroll = g_sms_scroll_max = 0;
+#ifdef DEVUI_PLAIN_OPENWRT
+    g_sms_del_armed = -1;
+    g_sms_del_until = 0;
+#endif
+    g_pwr_confirm = 0;
+    g_ota_confirm_until = 0;
+    g_st_home_open = 0;
+    if (g_sheet) subpage_close();   /* a pulled sheet goes back where it came from */
+    g_pull.active = 0;
+    g_back.active = 0;
+    invalidate_render_html_cache();
+}
+
+/* No dialog is ever drawn over, or takes the taps of, the lock screen. */
+static int modal_visible(void)      { return !g_lock_state && g_modal; }
+static int sms_dialog_visible(void) { return !g_lock_state && g_sms_open >= 0; }
+
 static void maybe_dump_fb(drm_disp_t *d)
 {
     if (access("/tmp/u60-dumpfb", F_OK) != 0) return;
@@ -7509,7 +7536,7 @@ static void live_render(const char *path);
 
 static void render(drm_disp_t *disp, const char *path)
 {
-    if (g_live_run && !g_render_quiet && !g_modal && g_sms_open < 0) { live_render(path); return; }
+    if (g_live_run && !g_render_quiet && !modal_visible() && !sms_dialog_visible()) { live_render(path); return; }
     tx_wait();
     g_scrollbuf_ok = 0;   /* the page may have changed: scroll from a fresh buffer */
     const char *html = page_html(path);
@@ -7569,11 +7596,11 @@ static void render(drm_disp_t *disp, const char *path)
     if (g_lock_state == 1) draw_lock_icon();   /* locked preview: lock glyph */
     int H = disp->height, maxs = g_page_h - H;
     (void)maxs;
-    if (g_modal) {                                    /* dim page + second-level dialog */
+    if (modal_visible()) {                            /* dim page + second-level dialog */
         html_view_fill_rect(0, 28, disp->width, H - 28, 0, 0, 0, 150);
         capture_fb(disp);                             /* snapshot page+dim for fast modal refresh */
         html_view_render_overlay(modal_html());
-    } else if (g_sms_open >= 0) {                     /* dim page + SMS detail dialog */
+    } else if (sms_dialog_visible()) {                /* dim page + SMS detail dialog */
         html_view_fill_rect(0, 28, disp->width, H - 28, 0, 0, 0, 150);
         capture_fb(disp);
         render_sms_overlay(disp, 0);
@@ -7711,7 +7738,7 @@ static void live_render(const char *path)
 static void prep_current(const drm_disp_t *d, uint16_t *buf)
 {
     const int W = d->width, H = d->height;
-    if (g_modal || g_sms_open >= 0 || g_toast[0] || W * H > 320 * 480) {
+    if (modal_visible() || sms_dialog_visible() || g_toast[0] || W * H > 320 * 480) {
         html_view_set_scroll(g_scroll);
         render_page_to_pair_buf(buf, g_pages[g_cur], page_html(g_pages[g_cur]), g_scroll);
         return;
@@ -8516,6 +8543,7 @@ int main(void)
                 screen_off(&disp);
                 if (!g_charge_boot) {
                     if (ext_ok) devui_ext_deactivate(&ext);
+                    menu = 0;
                     enter_lock(0);   /* power key locks the screen */
                 }
             } else {
@@ -8639,6 +8667,7 @@ int main(void)
                             screen_off(&disp);
                             if (!g_charge_boot) {
                                 if (ext_ok) devui_ext_deactivate(&ext);
+                                menu = 0;
                                 enter_lock(0);
                             }
                         }
@@ -8817,7 +8846,7 @@ int main(void)
             }
             dragging = 0; drag_dir = 0; scroll_dir = 0; sliding = 0; segging = 0;
             scroll_inertia = 0; scroll_track_valid = 0; scroll_v = 0.0f;
-        } else if (g_sms_open >= 0) {
+        } else if (sms_dialog_visible()) {
             if (pressed && !prev_press) {
                 down_x = x;
                 down_y = y;
@@ -8883,7 +8912,7 @@ int main(void)
                     }
                 }
             }
-        } else if (g_modal) {
+        } else if (modal_visible()) {
             /* second-level band-lock dialog: tap only (level-1 is disabled) */
             if (pressed && !prev_press) {
                 down_x = x;
@@ -9915,6 +9944,7 @@ action_done:
         if (g_autooff_ms > 0 && backlight_is_on() && now - last_act >= (uint32_t)g_autooff_ms) {
             screen_off(&disp);
             if (ext_ok) devui_ext_deactivate(&ext);
+            menu = 0;
             enter_lock(0);
         }
         /* never sleeping: still lock after a minute untouched */
@@ -10010,7 +10040,7 @@ action_done:
         int live_ok = g_wp_live && html_view_live_frames() > 0 && backlight_is_on() && !pressed &&
                       !dragging && !scroll_inertia && !sliding && !segging && !edge_pull && !back_pull &&
                       !g_pull.active && now - last_act >= TOUCH_QUIET_MS && !(ext_ok && devui_ext_active(&ext)) &&
-                      !menu && !g_modal && g_sms_open < 0 && !g_scroll &&
+                      !menu && !modal_visible() && !sms_dialog_visible() && !g_scroll &&
                       (g_lock_state == 1 || (g_wp_live == 2 && !g_lock_state && !g_subpage[0] && g_cur == 0));
         selfcheck_stage("live");
         if (!live_ok) live_stop();
