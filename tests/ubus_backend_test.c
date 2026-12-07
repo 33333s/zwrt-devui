@@ -398,6 +398,8 @@ int main(void)
                 CHECK_STR(d.net_type, "5G SA");
                 CHECK(d.nr_cell_id == 30064771073L);              /* a string in the status */
                 CHECK(d.qci == 8);                                  /* qos.qci of a 5G flow, still labelled QCI */
+                /* the SCell as QMI's band list gives it (band and ARFCN only): kept, bandwidth "-" */
+                CHECK_STR(d.nrca, "1,-,-,41,504990,-,-,-,-,-,-");
             } else if (k == 3) {
                 CHECK_STR(d.net_type, "5G NSA");
                 CHECK_STR(d.band, "n28");
@@ -415,6 +417,35 @@ int main(void)
             }
         }
         unlink(flag);
+
+        /* 5G SA carriers as u60pro-cell r42 gives them (the primary one always with bw / pci / rsrp / sinr):
+         * 2CC active, 2CC with the SCell deactivated, 1CC without nr.bw; LTE without lte.bw */
+        {
+            static const char *const sfix[] = { "sa2cc", "sa-off", "sa1cc-nobw", "lte-nobw" };
+            for (int k = 0; k < 4; k++) {
+                snprintf(path, sizeof path, "%s/fixtures/u60pro.cell.%s.json", getenv("TEST_DIR") ? getenv("TEST_DIR") : "tests", sfix[k]);
+                if ((fp = fopen(flag, "w"))) { fputs(path, fp); fclose(fp); }
+                usleep(900000);
+                (void)data_backend_poll(0);
+                memset(&d, 0, sizeof d);
+                CHECK(data_refresh_live(&d) == 1);
+                if (k == 0) {
+                    CHECK_STR(d.net_type, "5G SA");
+                    CHECK_STR(d.nr_bw, "100");
+                    CHECK_STR(d.nrca, "1,321,-,41,504990,40,-,-96,-,12.5,-");   /* the primary one not repeated */
+                } else if (k == 1) {
+                    CHECK_STR(d.nrca, "1,500,-,79,723360,80,-,-140,-,-,-");     /* deactivated: -140, shown as not active */
+                } else if (k == 2) {
+                    CHECK_STR(d.nr_bw, "");                                     /* none: the page shows "-" */
+                    CHECK(d.nr_pci == 428 && d.nr_channel == 627264);
+                    CHECK_STR(d.nrca, "");                                      /* one carrier: no SCells */
+                } else {
+                    CHECK_STR(d.net_type, "4G LTE");
+                    CHECK_STR(d.lteca, "0,211,0,B3,1300,-,0,-88,-9,12.5,-60");  /* the serving cell without a bandwidth */
+                }
+            }
+            unlink(flag);
+        }
 
         /* the cell lock the modem holds, in each shape the service gives it: LTE only, NR only, none, no field */
         {

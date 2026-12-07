@@ -907,7 +907,7 @@ static void cell_scells(const char *parent, long serving, char *dst, size_t n, i
     const char *arr = parent ? jfind(parent, "carriers") : NULL, *p, *it, *v, *bn;
     size_t o = strlen(dst);
     for (p = arr; arr && *arr == '[' && (it = jnext(&p, NULL, 0)) != NULL; ) {
-        char band[12], pci[12] = "-", rp[12] = "-", rq[12] = "-", sn[16] = "-", g[96];
+        char band[12], pci[12] = "-", rp[12] = "-", rq[12] = "-", sn[16] = "-", bw[24] = "-", g[96];
         long ch, mhz;
         int len;
         if ((v = jfind(it, "earfcn")) == NULL) v = jfind(it, "arfcn");
@@ -915,8 +915,9 @@ static void cell_scells(const char *parent, long serving, char *dst, size_t n, i
         if ((v = jfind(it, "primary")) ? jbool(v, 0) : ch == serving) continue;
         jstr(jfind(it, "band"), band, sizeof band);
         bn = band + strcspn(band, "0123456789");
-        mhz = jlong(jfind(it, "bw"), 0);              /* "60MHz" */
-        if (ch < 0 || mhz <= 0 || !*bn) continue;
+        mhz = jlong(jfind(it, "bw"), 0);              /* "60MHz"; none for a carrier only the band list gives (SA) */
+        if (ch < 0 || !*bn) continue;
+        if (mhz > 0) snprintf(bw, sizeof bw, "%ld", mhz);
         if ((v = jfind(it, "pci"))) snprintf(pci, sizeof pci, "%ld", jlong(v, 0));
         if ((v = jfind(it, "rsrp"))) snprintf(rp, sizeof rp, "%ld", jlong(v, 0));
         if ((v = jfind(it, "rsrq"))) snprintf(rq, sizeof rq, "%ld", jlong(v, 0));
@@ -927,7 +928,7 @@ static void cell_scells(const char *parent, long serving, char *dst, size_t n, i
             jstr(jfind(it, "state"), st, sizeof st);
             if (!strcmp(st, "deactivated") && !strcmp(rp, "-")) snprintf(rp, sizeof rp, "-140");
         }
-        len = snprintf(g, sizeof g, "%s%d,%s,-,%.4s,%ld,%ld,-,%s,%s,%s,-", o ? ";" : "", idx, pci, bn, ch, mhz, rp, rq, sn);
+        len = snprintf(g, sizeof g, "%s%d,%s,-,%.4s,%ld,%s,-,%s,%s,%s,-", o ? ";" : "", idx, pci, bn, ch, bw, rp, rq, sn);
         if (len <= 0 || (size_t)len >= sizeof g || o + (size_t)len >= n) break;   /* whole groups only */
         memcpy(dst + o, g, (size_t)len + 1);
         o += (size_t)len;
@@ -1095,9 +1096,11 @@ static int sample_cell(struct sampler *s, devui_data_t *d)
             char band[12], bw[12];
             jstr(jfind(lte, "band"), band, sizeof band);
             jstr(jfind(lte, "bw"), bw, sizeof bw);
-            if (band[0] && atoi(bw) > 0)
-                snprintf(d->lteca, sizeof d->lteca, "0,%ld,0,%s,%ld,%d,0,%d,%d,%s,%d",
-                         jlong(jfind(lte, "pci"), 0), band, jlong(jfind(lte, "arfcn"), 0), atoi(bw),
+            bw[strspn(bw, "0123456789")] = 0;   /* "20MHz"; "-" without one */
+            if (atoi(bw) <= 0) snprintf(bw, sizeof bw, "-");
+            if (band[0])
+                snprintf(d->lteca, sizeof d->lteca, "0,%ld,0,%s,%ld,%s,0,%d,%d,%s,%d",
+                         jlong(jfind(lte, "pci"), 0), band, jlong(jfind(lte, "arfcn"), 0), bw,
                          d->lte_rsrp, d->lte_rsrq, d->lte_snr[0] ? d->lte_snr : "-", d->lte_rssi);
             if (d->lteca[0]) cell_scells(lte, jlong(jfind(lte, "arfcn"), -1), d->lteca, sizeof d->lteca, 1);   /* its SCells */
         }

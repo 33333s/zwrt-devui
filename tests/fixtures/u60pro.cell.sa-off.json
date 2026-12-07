@@ -1,0 +1,4 @@
+{"connected":false,"registration":"registered","operator":"CMHK","mcc":454,"mnc":12,"rat":"5G","mode":"SA","bars":3,"band":"n78","ca":["n78","n79"],
+ "nr":{"band":"n78","rsrp":-92,"rsrq":-11,"sinr":10.0,"pci":428,"arfcn":627264,"bw":"100MHz",
+  "carriers":[{"band":"n78","arfcn":627264,"primary":true,"bw":"100MHz","pci":428,"rsrp":-92,"sinr":10.0},
+              {"band":"n79","arfcn":723360,"primary":false,"bw":"80MHz","pci":500,"state":"deactivated"}]}}

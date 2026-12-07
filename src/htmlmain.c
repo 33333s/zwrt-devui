@@ -5605,35 +5605,38 @@ static int build_kv(struct kv *t, const char *path)
 
     /* NR carriers: PCell from main fields + nrca SCells */
     s_nrrows[0] = 0;
-    if (show_nr && nr_band[0] && d.nr_bw[0]) {
+    if (show_nr && nr_band[0]) {   /* also without a bandwidth (SA: QMI may give none): "-" then */
         struct signal_carrier_metric *metric;
+        int pbw = atoi(d.nr_bw) > 0 ? atoi(d.nr_bw) : 0;
         snprintf(rp, sizeof rp, "%d", d.nr_rsrp); snprintf(pc, sizeof pc, "%d", d.nr_pci);
         snprintf(ac, sizeof ac, "%ld", d.nr_channel);
         metric = signal_pick_carrier_metric(sig.nr_carriers, sig.nr_carrier_n, pc, ac, 1);
-        no = car_row(s_nrrows, no, sizeof s_nrrows, nr_band, d.nr_bw, ac, pc, rp, d.nr_snr,
+        no = car_row(s_nrrows, no, sizeof s_nrrows, nr_band, pbw ? d.nr_bw : "-", ac, pc, rp, d.nr_snr,
                      hsr_freq_hint(d.mcc, ac), metric);
-        nr_show_cc = 1; nr_show_bw = atoi(d.nr_bw);
-        if (!carrier_is_inactive(rp)) { nr_cc = 1; nr_bw = atoi(d.nr_bw); }
+        nr_show_cc = 1; nr_show_bw = pbw;
+        if (!carrier_is_inactive(rp)) { nr_cc = 1; nr_bw = pbw; }
     }
     if (show_nr) {
         char nrca[256]; strncpy(nrca, d.nrca, sizeof nrca - 1); nrca[sizeof nrca - 1] = 0;
         for (char *grp = strtok(nrca, ";"); grp; grp = strtok(NULL, ";")) {
             char g[96]; strncpy(g, grp, sizeof g - 1); g[sizeof g - 1] = 0;
             char *f[12]; int nf = ca_split(g, f, 12);
-            if (nf > 5 && atoi(f[5]) > 0) {
-                double rpv = (nf > 7 && f[7] && f[7][0]) ? atof(f[7]) : 0.0;
+            /* every SCell with a band, active or not, with or without a bandwidth ("-") */
+            if (nf > 5 && f[3] && f[3][0] && strcmp(f[3], "-")) {
+                int sbw = atoi(f[5]) > 0 ? atoi(f[5]) : 0;
+                double rpv = (nf > 7 && f[7] && f[7][0] && strcmp(f[7], "-")) ? atof(f[7]) : 0.0;
                 char bn[12]; snprintf(bn, sizeof bn, "n%s", f[3]);
                 const char *nr_ac = nf > 4 ? f[4] : "-";
                 const char *nr_pci = nf > 1 ? f[1] : "-";
                 struct signal_carrier_metric *metric =
                     signal_pick_carrier_metric(sig.nr_carriers, sig.nr_carrier_n,
                                                nr_pci, nr_ac, 0);
-                no = car_row(s_nrrows, no, sizeof s_nrrows, bn, f[5], nr_ac,
+                no = car_row(s_nrrows, no, sizeof s_nrrows, bn, sbw ? f[5] : "-", nr_ac,
                              nr_pci, nf > 7 ? f[7] : "-", nf > 9 ? f[9] : "-",
                              hsr_freq_hint(d.mcc, nr_ac), metric);
                 nr_show_cc++;
-                nr_show_bw += atoi(f[5]);
-                if (rpv > -140.0) { nr_cc++; nr_bw += atoi(f[5]); }
+                nr_show_bw += sbw;
+                if (rpv > -140.0) { nr_cc++; nr_bw += sbw; }
             }
         }
     }
@@ -5671,7 +5674,9 @@ static int build_kv(struct kv *t, const char *path)
             }
             if ((!f_rp || !f_rp[0]) && sig_rp_buf[0]) f_rp = sig_rp_buf;
             if ((!f_sn || !f_sn[0]) && sig_sn_buf[0]) f_sn = sig_sn_buf;
-            if (f_bw && atoi(f_bw) > 0) {
+            /* with a band; the bandwidth may be "-" (the serving cell without one from the service) */
+            if (f_band && f_band[0] && strcmp(f_band, "-") && f_bw && (atoi(f_bw) > 0 || !strcmp(f_bw, "-"))) {
+                int lbw = atoi(f_bw) > 0 ? atoi(f_bw) : 0;
                 char bn[12];
                 if (f_band && (f_band[0] == 'B' || f_band[0] == 'b')) snprintf(bn, sizeof bn, "%s", f_band);
                 else snprintf(bn, sizeof bn, "B%s", (f_band && f_band[0]) ? f_band : "-");
@@ -5690,8 +5695,8 @@ static int build_kv(struct kv *t, const char *path)
                              f_pci ? f_pci : "-", lr, ls, hsr_freq_hint(d.mcc, f_arfcn),
                              metric);
                 lte_show_cc++;
-                lte_show_bw += atoi(f_bw);
-                if (!carrier_is_inactive(lr)) { lte_cc++; lte_bw += atoi(f_bw); }
+                lte_show_bw += lbw;
+                if (!carrier_is_inactive(lr)) { lte_cc++; lte_bw += lbw; }
             }
         }
     }
@@ -5705,13 +5710,17 @@ static int build_kv(struct kv *t, const char *path)
     else if (is_sa)  { total_bw = nr_bw;          total_show_bw = nr_show_bw;               cmode = "5G SA"; }
     else if (is_lte) { total_bw = lte_bw;         total_show_bw = lte_show_bw;              cmode = "4G LTE"; }
     else             { total_bw = 0;              total_show_bw = 0;                         cmode = d.net_type[0] ? d.net_type : "No Service"; }
+    /* " · N MHz" only when a bandwidth is known (SA carriers from the band list have none) */
+    char mhz_all[24] = "", mhz_lte[24] = "";
+    if (total_show_bw > 0) snprintf(mhz_all, sizeof mhz_all, " · %d MHz", total_show_bw);
+    if (lte_show_bw > 0) snprintf(mhz_lte, sizeof mhz_lte, " · %d MHz", lte_show_bw);
     { char cnt[48];
       if (lte_show_cc && nr_show_cc) snprintf(cnt, sizeof cnt, "%d LTE + %d NR 载波", lte_show_cc, nr_show_cc);
       else if (nr_show_cc)           snprintf(cnt, sizeof cnt, "%d NR 载波", nr_show_cc);
       else if (lte_show_cc)          snprintf(cnt, sizeof cnt, "%d LTE 载波", lte_show_cc);
       else                 snprintf(cnt, sizeof cnt, "无载波");
-      snprintf(s_carriers, sizeof s_carriers, "<div class='sec'>%s · %s · %d MHz</div>%s%s",
-               cmode, cnt, total_show_bw, s_nrrows, s_lterows); }
+      snprintf(s_carriers, sizeof s_carriers, "<div class='sec'>%s · %s%s</div>%s%s",
+               cmode, cnt, mhz_all, s_nrrows, s_lterows); }
     const char *hsr_card_cls = d.hsr ? " hsrmode" : "";
     const char *hsr_mode_note = d.hsr ? "<div class='hsrmode-note'>高铁模式</div>" : "";
     if ((is_endc || is_nsa) && s_nrrows[0] && s_lterows[0]) {
@@ -5720,15 +5729,15 @@ static int build_kv(struct kv *t, const char *path)
                  "<div class='title'>%s <span class='sub'>%s</span>"
                  "<span class='qa'><b>QCI %s</b><br>AMBR %s</span></div>"
                  "%s"
-                 "<div class='sec'>%s · %d LTE + %d NR 载波 · %d MHz</div>"
+                 "<div class='sec'>%s · %d LTE + %d NR 载波%s</div>"
                  "<div class='ctitle'>NR</div>%s"
                  "</div>",
                  hsr_card_cls, s_oper, d.net_type, s_qci, s_ambr, hsr_mode_note,
-                 cmode, lte_show_cc, nr_show_cc, total_show_bw, s_nrrows);
+                 cmode, lte_show_cc, nr_show_cc, mhz_all, s_nrrows);
         snprintf(s_lte_block, sizeof s_lte_block,
                  "<div class='card'><div class='ctitle'>LTE</div>"
-                 "<div class='sec'>%d LTE 载波 · %d MHz</div>%s</div>",
-                 lte_show_cc, lte_show_bw, s_lterows);
+                 "<div class='sec'>%d LTE 载波%s</div>%s</div>",
+                 lte_show_cc, mhz_lte, s_lterows);
         snprintf(s_sigcards, sizeof s_sigcards, "%s%s", s_nr_block, s_lte_block);
     } else {
         snprintf(s_sigcards, sizeof s_sigcards,
