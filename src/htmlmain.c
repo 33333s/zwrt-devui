@@ -297,6 +297,15 @@ static int  g_autooff_ms; /* auto screen-off timeout, 0 = never */
 static int  g_refresh_ms = 1000; /* state refresh interval, 0 = paused */
 static int  g_sig_read;   /* ML1/raw signaling read switch */
 static int  g_sig_parse;  /* decoded LTE/NR signaling parse switch + page visibility */
+/* The two signalling switches (高级设置: 读取信令, 解析信令) drive datad: its modem API (sigweb) or the public datad's
+ * DIAG neighbour collector.  Plain OpenWrt has neither: the modem service (u60pro-celld) keeps the neighbour list by
+ * itself and has no "neighbor.set", and nothing decodes signalling, so both switches did nothing there but empty the
+ * signalling cards.  There they stay off and out of sight: no 高级设置 card, no 信令读取 tile, no 01a-cell.html. */
+#ifdef DEVUI_PLAIN_OPENWRT
+#define SIG_SETTINGS 0
+#else
+#define SIG_SETTINGS 1
+#endif
 static int  g_neighbor_open; /* expand neighbor-cell list on the first signal page */
 static int  g_saved_bright = -1; /* persisted backlight level, -1 = none yet */
 static int  g_auto_bright;        /* TopFlow: follow the ambient light sensor */
@@ -564,7 +573,7 @@ static void scan_pages(void)
             l > 5 && strcmp(de->d_name + l - 5, ".html") == 0 &&
             strcmp(de->d_name, "menu.html") != 0 &&
             strcmp(de->d_name, "lockscreen.html") != 0) {
-            if (!g_sig_parse && strcmp(de->d_name, "01a-cell.html") == 0)
+            if ((!SIG_SETTINGS || !g_sig_parse) && strcmp(de->d_name, "01a-cell.html") == 0)
                 continue;
             if (!page_for_model(UI_DIR, de->d_name))
                 continue;
@@ -1508,6 +1517,7 @@ static void load_conf(void)
         else if (sscanf(line, "st_dur=%d", &v) == 1)     g_st_dur = v;
     }
     fclose(fp);
+    if (!SIG_SETTINGS) g_sig_read = g_sig_parse = 0;   /* a devui.conf from elsewhere: nothing to switch on here */
 }
 static void save_conf(void)
 {
@@ -1913,7 +1923,7 @@ static int path_is_signal_page(const char *path)
 static int signal_live_enabled(void)
 {
     /* Raw reads may stay on for datad, but UI decoded cards obey parse only. */
-    return g_sig_parse;
+    return SIG_SETTINGS && g_sig_parse;
 }
 
 static int speedtest_page_index(void)
@@ -3508,6 +3518,7 @@ static int datad_set_signal_read(int on)
         datad_modem_control(q);
         return 0;
     }
+    if (!SIG_SETTINGS) return 0;   /* the modem service has no neighbor.set ("not supported") */
     /* Public datad: "read signaling" drives the DIAG neighbor collector. */
     datad_control_async("neighbor.set", on ? "{\"enabled\":true}" : "{\"enabled\":false}", NULL);
     return 0;
@@ -4605,6 +4616,25 @@ static int fetch_signal_raw_vendor(const char *kind, char *dst, size_t cap)
     return signal_detect_vendor_from_text(data, dst, cap);
 }
 
+/* 06-system.html: the 高级设置 card (opens the signal settings dialog) and 02-functions.html: the 信令读取 tile (the
+ * decoded signalling cache, cell.html); neither on plain OpenWrt (SIG_SETTINGS) */
+static const char *sig_settings_card_html(const char *state)
+{
+    static char buf[256];
+    if (!SIG_SETTINGS) return "";
+    snprintf(buf, sizeof buf, "<a href=\"act:openmodal:sig\" class=\"card lockcard\">"
+             "<div class=\"title\">高级设置</div><div class=\"sec\">%s</div></a>", state);
+    return buf;
+}
+
+static const char *sig_function_tile_html(void)
+{
+    if (!SIG_SETTINGS) return "";
+    return "<a href=\"act:sub:cell.html\" class=\"func-tile ft-signal\">"
+           "<span class=\"func-ic\" id=\"fic-cell\"></span><span class=\"func-go\">&gt;</span>"
+           "<span class=\"func-name\">信令读取</span><span class=\"func-desc\">查看机内解析缓存</span></a>";
+}
+
 static void signal_settings_summary(char *dst, size_t cap)
 {
     if (!dst || cap == 0) return;
@@ -4747,6 +4777,13 @@ static const char *sms_modal_html(void)
 }
 
 /* Build the second-level band-lock dialog (overlaid on the dimmed page). */
+/* act:openmodal:<r> -> the dialog: sa 1, nsa 2, lte (anything else) 3, sig 4 (none on plain OpenWrt) */
+static int modal_for(const char *r)
+{
+    if (!strcmp(r, "sig")) return SIG_SETTINGS ? 4 : 0;
+    return !strcmp(r, "sa") ? 1 : !strcmp(r, "nsa") ? 2 : 3;
+}
+
 static const char *modal_html(void)
 {
     static char out[3200];
@@ -6533,6 +6570,8 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "STFUNCTIONTILE", speedtest_function_tile_html() };
     t[i++] = (struct kv){ "CUSTOMFUNCTIONTILES", custom_function_tiles_html() };
     t[i++] = (struct kv){ "SIGADVSTATE", s_sigadvstate };
+    t[i++] = (struct kv){ "SIGADVCARD", sig_settings_card_html(s_sigadvstate) };
+    t[i++] = (struct kv){ "SIGFUNCTIONTILE", sig_function_tile_html() };
     t[i++] = (struct kv){ "MEMDETAIL", s_memdet }; t[i++] = (struct kv){ "UPSHORT", s_upshort };
     t[i++] = (struct kv){ "CHGV", s_chgv };       t[i++] = (struct kv){ "CHGI", s_chgi };
     t[i++] = (struct kv){ "BATV", s_batv };       t[i++] = (struct kv){ "BATI", s_bati };
@@ -7187,6 +7226,29 @@ static void live_stop(void)
  * the top (from_top) or the bottom edge, `under` stays put beneath it. */
 #define SHEET_SLIDE_MS 220
 
+/* One frame of a sheet over the page, into g_next: the status bar (rows
+ * 0..DEVUI_EXT_STATUSBAR_H) stays put, taken from `bar` (the frame on screen
+ * when the slide began), and only the rows under it move, as in a page swipe
+ * (compose_frame) and the edge swipe back (back_draw).  vis (0..H) is how far
+ * the sheet is in, scaled to the content rows.  The control center (from_top)
+ * comes down from under the status bar, the SMS list up from the bottom edge;
+ * the sheet's own status bar never moves with it (it showed as a second status
+ * bar inside the screen while the SMS list was pulled up). */
+static void sheet_compose(drm_disp_t *d, const uint16_t *over, const uint16_t *under, const uint16_t *bar,
+                          int from_top, int vis)
+{
+    const int H = d->height, S = DEVUI_EXT_STATUSBAR_H, C = H - S;
+    if (vis < 0) vis = 0;
+    if (vis > H) vis = H;
+    int cv = (vis * C + H / 2) / H;                       /* content rows of the sheet on screen */
+    for (int r = 0; r < H; r++) {
+        uint16_t *row = &g_next[(size_t)r * d->width];
+        if (r < S)                                    slide_row(d, bar, r, r, row);
+        else if (from_top ? r < S + cv : r >= H - cv) slide_row(d, over, from_top ? r + C - cv : r - (H - cv) + S, r, row);
+        else                                          slide_row(d, under, r, r, row);
+    }
+}
+
 static void sheet_slide(drm_disp_t *d, const uint16_t *over, const uint16_t *under, int from_top, int opening)
 {
     const int H = d->height;
@@ -7198,12 +7260,9 @@ static void sheet_slide(drm_disp_t *d, const uint16_t *over, const uint16_t *und
         if (t > 1.f) t = 1.f;
         int vis = (int)(H * (1.f - (1.f - t) * (1.f - t) * (1.f - t)) + .5f);
         if (!opening) vis = H - vis;                          /* visible rows of `over` */
-        for (int r = 0; r < H; r++) {
-            int in_over = from_top ? r < vis : r >= H - vis;
-            uint16_t *row = &g_next[(size_t)r * d->width];
-            if (in_over) slide_row(d, over, from_top ? r + H - vis : r - (H - vis), r, row);
-            else         slide_row(d, under, r, r, row);
-        }
+        /* the status bar of the frame it began on, and on the last frame the one it ends on (the slide ends on
+         * the rendered frame, nothing draws it again) */
+        sheet_compose(d, over, under, (t >= 1.f) == opening ? over : under, from_top, vis);
         next_show(d, 0, H - 1);
         if (t >= 1.f) break;
     }
@@ -7292,12 +7351,7 @@ static void sheet_pull_draw(drm_disp_t *d, int vis)
     const uint16_t *over = g_pull.closing ? g_slide_a : g_slide_b;
     const uint16_t *under = g_pull.closing ? g_slide_b : g_slide_a;
     if (d->width * H > 320 * 480) return;
-    for (int r = 0; r < H; r++) {
-        int in_over = g_pull.from_top ? r < vis : r >= H - vis;
-        uint16_t *row = &g_next[(size_t)r * d->width];
-        if (in_over) slide_row(d, over, g_pull.from_top ? r + H - vis : r - (H - vis), r, row);
-        else         slide_row(d, under, r, r, row);
-    }
+    sheet_compose(d, over, under, g_slide_a, g_pull.from_top, vis);   /* the status bar of the frame the pull began on */
     next_show(d, 0, H - 1);
     g_pull.vis = vis;
 }
@@ -7514,7 +7568,7 @@ static void enter_lock(int setup)
 }
 
 /* No dialog is ever drawn over, or takes the taps of, the lock screen. */
-static int modal_visible(void)      { return !g_lock_state && g_modal; }
+static int modal_visible(void)      { return !g_lock_state && g_modal && (SIG_SETTINGS || g_modal != 4); }
 static int sms_dialog_visible(void) { return !g_lock_state && g_sms_open >= 0; }
 
 static void maybe_dump_fb(drm_disp_t *d)
@@ -7985,7 +8039,10 @@ static void handle_modal_tap(drm_disp_t *disp, int x, int y, uint32_t now,
     if (g_modal == 4) {
         if (strncmp(act, "act:", 4)) return;
         const char *a = act + 4;
-        if (!strcmp(a, "sigread")) {
+        if (!SIG_SETTINGS && (!strcmp(a, "sigread") || !strcmp(a, "sigparse"))) {
+            g_modal = 0;                 /* never opened there (modal_for); nothing to switch */
+            *need_render = 1;
+        } else if (!strcmp(a, "sigread")) {
             g_sig_read = !g_sig_read;
             (void)datad_set_signal_read(g_sig_read);
             signal_async_publish(NULL, 0);
@@ -9853,9 +9910,7 @@ int main(void)
                             snprintf(g_toast, sizeof g_toast, "网络模式已切换"); g_toast_until = now + 1600;
                         }
                         else if (!strncmp(a, "openmodal:", 10)) {   /* open band-lock dialog */
-                            const char *r = a + 10;
-                            if (!strcmp(r, "sig")) g_modal = 4;
-                            else g_modal = !strcmp(r, "sa") ? 1 : !strcmp(r, "nsa") ? 2 : 3;
+                            g_modal = modal_for(a + 10);
                             need_render = 1;
                         }
                         else if (!strncmp(a, "sms:", 4)) {   /* open SMS detail + mark read */

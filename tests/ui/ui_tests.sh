@@ -1,0 +1,78 @@
+#!/bin/bash
+# Host tests of the screen program on the real htmlmain.c, for both backends: the ubus one (plain OpenWrt:
+# tests/mock_ubus.sh, tests/mock_uci.sh) and the datad one (tests/mock_datad.py).
+#   lock_overlay_test   locking leaves no dialog over the lock screen
+#   sheet_bar_test      a pulled sheet (SMS list, control center) keeps one status bar, in place
+#   sig_settings_test   the signalling switches (高级设置) only where they do something: hidden on plain OpenWrt
+# Built with the preview's FreeType and litehtml (tests/ui/build_preview.sh builds them once).
+# usage: bash tests/ui/ui_tests.sh [test ...]   (gcc/g++, git, python3, a CJK font as for preview.sh)
+set -e
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+PORT="${DEVUI_PREVIEW_PORT:-29463}"
+CACHE="${DEVUI_PREVIEW_CACHE:-$HOME/.cache/devui-preview}"
+TESTS="${*:-lock_overlay_test sheet_bar_test sig_settings_test}"
+for f in /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc \
+         /usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf; do
+    [ -n "${DEVUI_FONT:-}" ] || { [ -f "$f" ] && export DEVUI_FONT="$f"; }
+done
+
+bash "$ROOT/tests/ui/build_preview.sh" "$PORT" >/dev/null   # the cached libraries
+FT="$CACHE/src/freetype"
+LH="$CACHE/src/litehtml"
+
+O="$(mktemp -d)"
+MOCK=
+cleanup() {
+    [ -z "$MOCK" ] || { kill "$MOCK" 2>/dev/null; wait "$MOCK" 2>/dev/null || true; }
+    rm -rf "$O"
+}
+trap cleanup EXIT
+
+# the mocks are run as programs (a checkout or an archive may not keep their mode)
+install -m 755 "$ROOT/tests/mock_ubus.sh" "$O/mock_ubus.sh"
+install -m 755 "$ROOT/tests/mock_uci.sh" "$O/mock_uci.sh"
+# the ui with a 01a-cell.html (the decoded signalling page of datad builds; the U60's ui has none)
+cp -a "$ROOT/ui" "$O/ui-sig"
+cp "$ROOT/ui/01-signal.html" "$O/ui-sig/01a-cell.html"
+
+build() {   # build <data source> <dir> [extra cflags]
+    local src="$1" dir="$O/$2"
+    local cflags="-std=c11 -O1 -w -D_GNU_SOURCE -DUI_DIR=\"$ROOT/ui\" -DDEVUI_BACKEND_PORT=$PORT -I$ROOT -I$ROOT/include -I$ROOT/third_party/stb -I$FT/include -pthread $3"
+    mkdir -p "$dir/common"
+    for f in "$src" json touch_input key_input backlight devui_ext drm_disp livewp selfcheck; do
+        gcc $cflags -c "$ROOT/src/$f.c" -o "$dir/common/$f.o"
+    done
+    g++ -std=c++17 -O1 -w -I"$ROOT/include" -I"$FT/include" -I"$LH/include" -I"$LH/include/litehtml" \
+        -I"$ROOT/third_party/stb" -c "$ROOT/src/html_view.cpp" -o "$dir/common/html_view.o"
+    for t in $TESTS; do
+        gcc $cflags -c "$ROOT/tests/ui/$t.c" -o "$dir/$t.o"
+        g++ "$dir/$t.o" "$dir"/common/*.o "$CACHE/liblitehtml.a" "$CACHE/libfreetype.a" -pthread -lm -o "$dir/$t"
+    done
+}
+
+build data_ubus ubus -DDEVUI_PLAIN_OPENWRT
+build data datad
+
+rc=0
+run() {   # run <dir> <test>
+    local e=()
+    [ "$1" = ubus ] && e+=(DEVUI_UBUS="$O/mock_ubus.sh" DEVUI_UCI="$O/mock_uci.sh" DEVUI_UBUS_WARMUP_MS=1200)
+    [ "$2" = sig_settings_test ] && e+=(SIG_TEST_UI="$O/ui-sig")
+    env "${e[@]}" "$O/$1/$2" 2>/dev/null || { rc=1; echo "!! $2 ($1) failed"; }
+}
+
+echo "== ubus backend (plain OpenWrt)"
+for t in $TESTS; do run ubus "$t"; done
+
+echo "== datad backend"
+python3 "$ROOT/tests/mock_datad.py" "$PORT" "$O/calls.log" "$ROOT/tests/ui/sample_state.json" &
+MOCK=$!
+for _ in $(seq 50); do
+    python3 -c "import socket,sys; socket.create_connection(('127.0.0.1', int(sys.argv[1])), 1)" "$PORT" 2>/dev/null && break
+    sleep 0.1
+done
+for t in $TESTS; do run datad "$t"; done
+
+[ "$rc" = 0 ] && echo "ui_tests: PASS ($TESTS; both backends)" || echo "ui_tests: FAIL"
+exit "$rc"

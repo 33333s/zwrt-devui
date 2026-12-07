@@ -11,7 +11,7 @@
  * screen, a pulled sheet closes while an ordinary subpage stays, and armed
  * taps are disarmed.
  *
- * usage: lock_overlay_test   (run by tests/ui/lock_overlay_test.sh)
+ * usage: lock_overlay_test   (run by tests/ui/ui_tests.sh)
  *
  * SPDX-License-Identifier: MIT
  */
@@ -206,7 +206,8 @@ int main(void)
     lock_case(&disp, lock_path, "message dialog", 0);
     lock_case(&disp, lock_path, "5G SA band dialog", 1);
     lock_case(&disp, lock_path, "LTE band dialog", 3);
-    lock_case(&disp, lock_path, "signal settings dialog", 4);
+    if (SIG_SETTINGS)                     /* no signal settings dialog on plain OpenWrt (sig_settings_test) */
+        lock_case(&disp, lock_path, "signal settings dialog", 4);
 
     guard_case(&disp, lock_path, "message dialog", 0);
     guard_case(&disp, lock_path, "band dialog", 2);
