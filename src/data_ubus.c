@@ -174,6 +174,24 @@ static const char *jpath(const char *obj, ...)
     return obj;
 }
 
+/* four hex digits at p (a \u escape) */
+static int hex4ok(const char *p)
+{
+    for (int i = 0; i < 4; i++)
+        if (!isxdigit((unsigned char)p[i])) return 0;
+    return 1;
+}
+
+static unsigned hex4(const char *p)
+{
+    unsigned v = 0;
+    for (int i = 0; i < 4; i++) {
+        unsigned char c = (unsigned char)p[i];
+        v = v * 16 + (unsigned)(c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10);
+    }
+    return v;
+}
+
 static int jstr(const char *v, char *dst, size_t n)
 {
     size_t o = 0;
@@ -190,21 +208,37 @@ static int jstr(const char *v, char *dst, size_t n)
     for (v++; *v && *v != '"' && o + 1 < n; v++) {
         if (*v == '\\' && v[1]) {
             v++;
+            /* every JSON escape: \" \\ \/ as the character, \b \f \n \r \t as control characters (a message's
+             * CR LF line ends come as \r\n: a bare 'r' on the page otherwise), \uXXXX as UTF-8 with surrogate
+             * pairs joined (an emoji); a lone surrogate or \u0000 becomes U+FFFD */
             if (*v == 'n') dst[o++] = '\n';
             else if (*v == 't') dst[o++] = '\t';
-            else if (*v == 'u' && isxdigit((unsigned char)v[1]) && isxdigit((unsigned char)v[2]) &&
-                     isxdigit((unsigned char)v[3]) && isxdigit((unsigned char)v[4])) {
-                char hex[5] = { v[1], v[2], v[3], v[4], 0 };
-                unsigned cp = (unsigned)strtoul(hex, NULL, 16);
+            else if (*v == 'r') dst[o++] = '\r';
+            else if (*v == 'b') dst[o++] = '\b';
+            else if (*v == 'f') dst[o++] = '\f';
+            else if (*v == 'u' && hex4ok(v + 1)) {
+                unsigned cp = hex4(v + 1);
                 v += 4;
+                if (cp >= 0xD800 && cp <= 0xDBFF && v[1] == '\\' && v[2] == 'u' && hex4ok(v + 3) &&
+                    hex4(v + 3) >= 0xDC00 && hex4(v + 3) <= 0xDFFF) {
+                    cp = 0x10000u + ((cp - 0xD800u) << 10) + (hex4(v + 3) - 0xDC00u);
+                    v += 6;
+                } else if ((cp >= 0xD800 && cp <= 0xDFFF) || cp == 0)
+                    cp = 0xFFFD;
                 if (cp < 0x80) dst[o++] = (char)cp;
                 else if (cp < 0x800) {
                     if (o + 2 >= n) break;
                     dst[o++] = (char)(0xC0 | (cp >> 6));
                     dst[o++] = (char)(0x80 | (cp & 0x3F));
-                } else {
+                } else if (cp < 0x10000) {
                     if (o + 3 >= n) break;
                     dst[o++] = (char)(0xE0 | (cp >> 12));
+                    dst[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                    dst[o++] = (char)(0x80 | (cp & 0x3F));
+                } else {
+                    if (o + 4 >= n) break;
+                    dst[o++] = (char)(0xF0 | (cp >> 18));
+                    dst[o++] = (char)(0x80 | ((cp >> 12) & 0x3F));
                     dst[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
                     dst[o++] = (char)(0x80 | (cp & 0x3F));
                 }

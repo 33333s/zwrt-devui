@@ -144,7 +144,10 @@ int main(void)
     CHECK_STR(d.sms[0].num, "10086");
     CHECK_STR(d.sms[0].date, "11-12 23:18");
     CHECK_STR(d.sms[0].text, "余额 12.50");
-    CHECK(d.sms[1].id == 200001 && strlen(d.sms[1].date) == 11 && !strcmp(d.sms[1].text, "hello"));
+    CHECK(d.sms[1].id == 200001 && strlen(d.sms[1].date) == 11);
+    /* every JSON escape decoded: \r\n a CR LF (not a literal r), a surrogate pair one 4-byte emoji, \b \f \" \\ \/,
+     * a lone high surrogate U+FFFD */
+    CHECK_STR(d.sms[1].text, "hello\r\n----r\r\n\xF0\x9F\x98\x80\b\f\"q\"\\/\xEF\xBF\xBD\xE4\xBD\xA0");
     CHECK_STR(d.sim_state, "pin");
     CHECK(d.sim_pin_retries == 3 && d.sim_puk_retries == 10);
     CHECK(d.usage_ok && d.usage_rx > 18.7e9 && d.usage_tx > 1.28e9);

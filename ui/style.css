@@ -295,9 +295,13 @@ body.mo { margin: 0; padding: 0; background: transparent; }   /* litehtml keeps 
         border: 1px solid transparent; }
 .bchip { background: transparent; border-color: rgba(255,255,255,0.16); color: #f2f6fa; }
 .bchip-on { font-weight: 700; }
-.mbtns { position: absolute; left: 14px; right: 14px; bottom: 14px; overflow: hidden; }
-.mbtn2 { display: inline-block; width: 31%; text-align: center; font-size: 14px; padding: 11px 0;
-         border-radius: 14px; text-decoration: none; margin-right: 2%; font-weight: 700; }
+/* the button row: exactly as tall as its buttons (line 20 + padding 22 = 42 px; litehtml otherwise adds a line box
+ * under inline blocks and the row, anchored at the bottom, rose 20 px into the message text above it, which ends
+ * 11 px over the row); the buttons top-aligned; three of 32% with two 2% gaps fill the row exactly */
+.mbtns { position: absolute; left: 14px; right: 14px; bottom: 14px; height: 42px; overflow: hidden; font-size: 0; line-height: 0; }
+.mbtn2 { display: inline-block; vertical-align: top; width: 32%; text-align: center; font-size: 14px; line-height: 20px;
+         padding: 11px 0; border-radius: 14px; text-decoration: none; margin-left: 2%; font-weight: 700; }
+.mbtns .mbtn2:first-child { margin-left: 0; }
 
 /* ---- toast (centred pill) ---- */
 .toast { position: absolute; left: 40px; right: 40px; top: 214px; text-align: center;
@@ -331,7 +335,7 @@ body.mo { margin: 0; padding: 0; background: transparent; }   /* litehtml keeps 
 .smsmview { position: absolute; left: 14px; right: 14px; top: 72px; bottom: 67px; overflow: hidden; }
 .smsmbody { position: relative; margin-right: 4px; font-size: 15px; line-height: 1.5;
             overflow-wrap: break-word; word-wrap: break-word; }
-.mfull { width: 100%; margin-right: 0; }
+.mfull { width: 100%; margin-left: 0; }
 /* the message dialog of plain OpenWrt: reply and delete beside close */
 .modal .mbtn2.sec { background: rgba(255,255,255,0.10); border-color: transparent; color: #f2f6fa; }
 .modal .mbtn2.warn { background: #f87171; border-color: #f87171; color: #ffffff; }

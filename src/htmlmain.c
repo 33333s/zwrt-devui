@@ -4657,17 +4657,23 @@ static void html_esc(char *dst, size_t cap, const char *src)
     dst[o] = 0;
 }
 
-/* SMS bodies are text nodes too, but preserve their original line breaks. */
+/* SMS bodies are text nodes too, but keep their line breaks: each line end (CR LF, LF or a bare CR, as messages
+ * come) is one <br>, so no CR reaches the page; a run of more than 20 characters without a space (a link, a code)
+ * gets a break chance (<wbr>) every 20, so the view wraps it instead of cutting it at its right edge. */
 static void html_esc_breaks(char *dst, size_t cap, const char *src)
 {
     size_t o = 0;
-    for (const char *s = src; *s && o + 7 < cap; s++) {
+    int run = 0;
+    for (const char *s = src; *s && o + 12 < cap; s++) {
         const char *r = NULL;
-        if      (*s == '&')  r = "&amp;";
-        else if (*s == '<')  r = "&lt;";
-        else if (*s == '>')  r = "&gt;";
-        else if (*s == '\n') r = "<br>";
-        else if (*s == '\r') continue;
+        unsigned char c = (unsigned char)*s;
+        if (c == '\r' && s[1] == '\n') s++;   /* CR LF: one line end */
+        if      (c == '&')  r = "&amp;";
+        else if (c == '<')  r = "&lt;";
+        else if (c == '>')  r = "&gt;";
+        else if (c == '\n' || c == '\r') r = "<br>";
+        if (c == '\n' || c == '\r' || c == ' ' || c == '\t' || c >= 0x80) run = 0;   /* CJK wraps anywhere already */
+        else if (++run > 20) { memcpy(dst + o, "<wbr>", 5); o += 5; run = 1; }
         if (r) { size_t L = strlen(r); memcpy(dst + o, r, L); o += L; }
         else dst[o++] = *s;
     }

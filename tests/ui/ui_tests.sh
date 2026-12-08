@@ -5,6 +5,7 @@
 #   sheet_bar_test      a pulled sheet (SMS list, control center) keeps one status bar, in place
 #   sig_settings_test   the signalling switches (高级设置) only where they do something: hidden on plain OpenWrt
 #   carrier_rows_test   the signal page lists every carrier (SA secondary ones without a bandwidth too), no "· 0 MHz"
+#   sms_modal_test      a long message (CR LF line ends) stays inside its view at every scroll; buttons untouched
 # Built with the preview's FreeType and litehtml (tests/ui/build_preview.sh builds them once).
 # usage: bash tests/ui/ui_tests.sh [test ...]   (gcc/g++, git, python3, a CJK font as for preview.sh)
 set -e
@@ -12,7 +13,7 @@ set -e
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PORT="${DEVUI_PREVIEW_PORT:-29463}"
 CACHE="${DEVUI_PREVIEW_CACHE:-$HOME/.cache/devui-preview}"
-TESTS="${*:-lock_overlay_test sheet_bar_test sig_settings_test carrier_rows_test}"
+TESTS="${*:-lock_overlay_test sheet_bar_test sig_settings_test carrier_rows_test sms_modal_test}"
 for f in /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc \
          /usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf; do
     [ -n "${DEVUI_FONT:-}" ] || { [ -f "$f" ] && export DEVUI_FONT="$f"; }
