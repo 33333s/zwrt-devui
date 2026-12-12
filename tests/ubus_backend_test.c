@@ -144,11 +144,15 @@ int main(void)
     CHECK_STR(d.sms[0].num, "10086");
     CHECK_STR(d.sms[0].date, "11-12 23:18");
     CHECK_STR(d.sms[0].text, "余额 12.50");
-    CHECK(d.sms[1].id == 200001 && strlen(d.sms[1].date) == 11 && !strcmp(d.sms[1].text, "hello"));
+    CHECK(d.sms[1].id == 200001 && strlen(d.sms[1].date) == 11);
+    /* every JSON escape decoded: \r\n a CR LF (not a literal r), a surrogate pair one 4-byte emoji, \b \f \" \\ \/,
+     * a lone high surrogate U+FFFD */
+    CHECK_STR(d.sms[1].text, "hello\r\n----r\r\n\xF0\x9F\x98\x80\b\f\"q\"\\/\xEF\xBF\xBD\xE4\xBD\xA0");
     CHECK_STR(d.sim_state, "pin");
     CHECK(d.sim_pin_retries == 3 && d.sim_puk_retries == 10);
     CHECK(d.usage_ok && d.usage_rx > 18.7e9 && d.usage_tx > 1.28e9);
     CHECK_STR(d.usage_since, "2026-11-01");
+    CHECK(d.usage_today_ok && d.usage_today_rx == 734003200.0 && d.usage_today_tx == 52428800.0);   /* u60pro-cell r38 */
     CHECK_STR(d.lte_bands, "1,3,8");
     CHECK_STR(d.lte_bands_all, "1,3,5,8,28,41");
     CHECK(d.neighbor_n == 2 && !strcmp(d.neighbor[0].rat, "LTE") && d.neighbor[0].pci == 301 && d.neighbor[0].band == 3);
@@ -200,6 +204,31 @@ int main(void)
         CHECK_STR(ra, "sms.send");
         CHECK(datad_job_result(ra, sizeof ra, &rok, re, sizeof re) == 0);
     }
+    {   /* marking read: refused twice, sent again until taken (1, 2 x DEVUI_SMS_RETRY_MS); it is no page result */
+        const char *st = getenv("MOCK_STATE");
+        char f[256];
+        FILE *fp;
+        int n = 0;
+        snprintf(f, sizeof f, "%s.markfail", st ? st : "ubus.state");
+        if ((fp = fopen(f, "w"))) { fputs("2\n", fp); fclose(fp); }
+        datad_control_async("sms.mark_read", "{\"ids\":\"100003;\",\"tag\":0}", NULL);
+        for (int k = 0; k < 80 && n < 3; k++) { usleep(50000); n = count_logged("sms.mark_read"); }
+        usleep(400000);   /* nothing after the one that was taken */
+        CHECK(count_logged("sms.mark_read") == 3);
+        CHECK(logged("{\"action\":\"sms.mark_read\",\"params\":{\"ids\":\"100003;\",\"tag\":0}}"));
+        /* refused every time: four tries, then it gives up */
+        if ((fp = fopen(f, "w"))) { fputs("9\n", fp); fclose(fp); }
+        datad_control_async("sms.mark_read", "{\"ids\":\"100004;\",\"tag\":0}", NULL);
+        for (int k = 0; k < 120 && n < 7; k++) { usleep(50000); n = count_logged("sms.mark_read"); }
+        usleep(1200000);
+        CHECK(count_logged("100004;") == 4);
+        {
+            char ra[32] = "";
+            int rok = -1;
+            CHECK(datad_job_result(ra, sizeof ra, &rok, NULL, 0) == 0);
+        }
+        remove(f);
+    }
     CHECK(datad_control("power.direct_supply.set", "{\"enabled\":true}", NULL, 0, 800) == 1);
     CHECK(logged("uci set u60pro.battery.charge_mode=bypass"));
     CHECK(logged("u60pro.hw reload"));
@@ -224,7 +253,22 @@ int main(void)
         CHECK(data_refresh_live(&d) == 1);
         CHECK_STR(d.ota_state, "available");
         CHECK_STR(d.ota_new, "mu5250-openwrt-2026-11-13");
+        CHECK(d.ota_wipe == 0);
         touch_state("nota", 0);
+        /* an update of the other channel (the settings are not kept): ota_wipe, the screen shows no button for it */
+        touch_state("otawipe", 1);
+        usleep(5600000);
+        (void)data_backend_poll(0);
+        CHECK(data_refresh_live(&d) == 1);
+        CHECK_STR(d.ota_state, "available");
+        CHECK_STR(d.ota_new, "mu5250-openwrt-dev-2026-12-05");
+        CHECK(d.ota_wipe == 1);
+        touch_state("otawipe", 0);
+        usleep(5600000);
+        (void)data_backend_poll(0);
+        CHECK(data_refresh_live(&d) == 1);
+        CHECK(d.ota_wipe == 0);
+        CHECK_STR(d.ota_new, "mu5250-openwrt-2026-11-13");
     }
     CHECK(datad_control("ota.apply", NULL, NULL, 0, 800) == 0);   /* nothing waits for a restart */
     CHECK(datad_control("powerbank.set", "{\"enabled\":true}", NULL, 0, 800) == 1);
@@ -324,6 +368,7 @@ int main(void)
         CHECK(data_refresh_live(&d) == 1);
         CHECK(d.sim_dual == 1 && d.sim_slot == 2 && d.sim1_present == 1 && d.sim2_present == 1);
         CHECK_STR(d.rat_badge, "5GA");
+        CHECK(d.usage_ok == 1 && d.usage_today_ok == 0);   /* a usage without today_rx/tx (u60pro-cell before r38): no today */
         unlink(flag);
     }
     /* the modem service's own answers (tests/fixtures/u60pro.cell.*.json, from its offline test): NSA with carrier aggregation,
@@ -356,6 +401,8 @@ int main(void)
                 CHECK_STR(d.net_type, "5G SA");
                 CHECK(d.nr_cell_id == 30064771073L);              /* a string in the status */
                 CHECK(d.qci == 8);                                  /* qos.qci of a 5G flow, still labelled QCI */
+                /* the SCell as QMI's band list gives it (band and ARFCN only): kept, bandwidth "-" */
+                CHECK_STR(d.nrca, "1,-,-,41,504990,-,-,-,-,-,-");
             } else if (k == 3) {
                 CHECK_STR(d.net_type, "5G NSA");
                 CHECK_STR(d.band, "n28");
@@ -373,6 +420,35 @@ int main(void)
             }
         }
         unlink(flag);
+
+        /* 5G SA carriers as u60pro-cell r42 gives them (the primary one always with bw / pci / rsrp / sinr):
+         * 2CC active, 2CC with the SCell deactivated, 1CC without nr.bw; LTE without lte.bw */
+        {
+            static const char *const sfix[] = { "sa2cc", "sa-off", "sa1cc-nobw", "lte-nobw" };
+            for (int k = 0; k < 4; k++) {
+                snprintf(path, sizeof path, "%s/fixtures/u60pro.cell.%s.json", getenv("TEST_DIR") ? getenv("TEST_DIR") : "tests", sfix[k]);
+                if ((fp = fopen(flag, "w"))) { fputs(path, fp); fclose(fp); }
+                usleep(900000);
+                (void)data_backend_poll(0);
+                memset(&d, 0, sizeof d);
+                CHECK(data_refresh_live(&d) == 1);
+                if (k == 0) {
+                    CHECK_STR(d.net_type, "5G SA");
+                    CHECK_STR(d.nr_bw, "100");
+                    CHECK_STR(d.nrca, "1,321,-,41,504990,40,-,-96,-,12.5,-");   /* the primary one not repeated */
+                } else if (k == 1) {
+                    CHECK_STR(d.nrca, "1,500,-,79,723360,80,-,-140,-,-,-");     /* deactivated: -140, shown as not active */
+                } else if (k == 2) {
+                    CHECK_STR(d.nr_bw, "");                                     /* none: the page shows "-" */
+                    CHECK(d.nr_pci == 428 && d.nr_channel == 627264);
+                    CHECK_STR(d.nrca, "");                                      /* one carrier: no SCells */
+                } else {
+                    CHECK_STR(d.net_type, "4G LTE");
+                    CHECK_STR(d.lteca, "0,211,0,B3,1300,-,0,-88,-9,12.5,-60");  /* the serving cell without a bandwidth */
+                }
+            }
+            unlink(flag);
+        }
 
         /* the cell lock the modem holds, in each shape the service gives it: LTE only, NR only, none, no field */
         {

@@ -98,6 +98,7 @@ int touch_input_init(touch_input_t *t, int screen_w, int screen_h)
     t->raw_min_x = 0; t->raw_max_x = screen_w - 1;
     t->raw_min_y = 0; t->raw_max_y = screen_h - 1;
 
+    t->inhibit_path[0] = 0;
     DIR *dir = opendir("/dev/input");
     if (!dir) {
         fprintf(stderr, "touch: opendir /dev/input failed: %s\n", strerror(errno));
@@ -122,6 +123,9 @@ int touch_input_init(touch_input_t *t, int screen_w, int screen_h)
                             &t->raw_min_x, &t->raw_max_x);
             load_axis_range(fd, use_mt ? ABS_MT_POSITION_Y : ABS_Y,
                             &t->raw_min_y, &t->raw_max_y);
+            /* the standard input inhibit of this very device (not the keys: only the touch screen) */
+            snprintf(t->inhibit_path, sizeof(t->inhibit_path), "/sys/class/input/%.40s/device/inhibited", de->d_name);
+            if (access(t->inhibit_path, W_OK) != 0) t->inhibit_path[0] = 0;
             fprintf(stderr, "touch: using %s (%s, x[%d..%d] y[%d..%d])\n",
                     path, use_mt ? "MT" : "ST",
                     t->raw_min_x, t->raw_max_x, t->raw_min_y, t->raw_max_y);

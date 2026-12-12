@@ -14,6 +14,7 @@
 # A file $MOCK_STATE.pbblocked makes the hardware service report reverse charging
 # as blocked (off, and refused: the reason comes with it); $MOCK_STATE.onbattery
 # takes the charger away.  $MOCK_STATE.nota: the updater does not answer (the call times out).
+# $MOCK_STATE.markfail: a count of sms.mark_read controls that answer {"ok":false}.
 while [ $# -gt 0 ] && [ "$1" != call ]; do shift; done
 [ "$1" = call ] || exit 1
 obj=$2; method=$3; args=$4
@@ -78,6 +79,10 @@ EOF
 "u60pro.usb set") echo '{"ok":true}';;
 "u60pro.ota status")
 	[ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.nota" ] && exit 7
+	if [ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.otawipe" ]; then
+		echo '{"running_slot":"a","seq":104,"version":"mu5250-openwrt-release-2026-12-04","update_channel":"dev","running_channel":"stable","dev_eligible":true,"state":"available","available":{"seq":3,"build":"u60-6a12d0e0001","version":"mu5250-openwrt-dev-2026-12-05","channel":"dev","kernel":"6.12","wipe_config":true,"kind":"full","size":33554432}}'
+		exit 0
+	fi
 	echo '{"running_slot":"a","running_build":"u60-11c27563567","seq":40,"version":"mu5250-openwrt-2026-11-12","mode":"auto","window":"3-5","state":"available","checked":1794463953,"available":{"seq":41,"build":"u60-7a1c93e55d0","version":"mu5250-openwrt-2026-11-13","date":"2026-11-13","kind":"delta","size":8388608,"notes":"notes"}}';;
 "u60pro.ota update"|"u60pro.ota check") echo '{"ok":true}';;
 "u60pro.ota apply") echo '{"ok":false,"error":"nothing installed waits for a reboot"}';;
@@ -132,7 +137,19 @@ EOF
 	[ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.nocell" ] && exit 4
 	# $MOCK_STATE.cellfix names a fixture: the status as the modem service answers it
 	[ -n "$MOCK_STATE" ] && [ -s "$MOCK_STATE.cellfix" ] && { cat "$(cat "$MOCK_STATE.cellfix")"; exit 0; }
-	echo '{"connected":true,"net_select":"nr","net_modes":["auto","nr","lte"],"operator":"China Mobile","mcc":460,"mnc":0,"rat":"5G","mode":"SA","bars":4,"band":"n78","imei":"860000000000000","qci":9,"sim":{"state":"pin","pin_enabled":true,"pin_retries":3,"puk_retries":10,"iccid":"89860000000000000000"},"usage":{"rx":18734212096,"tx":1288490188,"since":"2026-11-01","reset_day":1},"lte_bands":"1,3,8","lte_bands_all":"1,3,5,8,28,41","sa_bands":"1,28,41,78","nsa_bands":"41,78","sms_unread":1,"sms":[{"id":100003,"number":"10086","date":"2026-11-12 23:18:05","text":"余额 12.50","unread":true},{"id":200001,"number":"+85212345678","date":1794463953,"text":"hello","unread":false}],"ambr_dl":3000,"ambr_ul":200,"nr":{"band":"n78","rsrp":-88,"rsrq":-11,"rssi":-60,"sinr":17.5000000000000036,"pci":428,"cell_id":123456789,"arfcn":627264,"bw":"100MHz"},"lte":{"band":"B3","rsrp":-93,"rsrq":-9,"rssi":-65,"sinr":12.0,"bw":"20MHz","pci":57,"arfcn":1300,"neighbors":[{"pci":301,"band":"B3","earfcn":1300,"rsrp":-101,"rsrq":-14,"rssi":-72},{"pci":88,"band":"B8","earfcn":3725,"rsrp":-108,"rsrq":-17,"rssi":-80}]}}';;
-"u60pro.cell control") echo '{"ok":true,"result":{"mode":"sa"}}';;
+	printf '%s\n' '{"connected":true,"net_select":"nr","net_modes":["auto","nr","lte"],"operator":"China Mobile","mcc":460,"mnc":0,"rat":"5G","mode":"SA","bars":4,"band":"n78","imei":"860000000000000","qci":9,"sim":{"state":"pin","pin_enabled":true,"pin_retries":3,"puk_retries":10,"iccid":"89860000000000000000"},"usage":{"rx":18734212096,"tx":1288490188,"since":"2026-11-01","reset_day":1,"today_rx":734003200,"today_tx":52428800,"today_date":"2026-11-20"},"lte_bands":"1,3,8","lte_bands_all":"1,3,5,8,28,41","sa_bands":"1,28,41,78","nsa_bands":"41,78","sms_unread":1,"sms":[{"id":100003,"number":"10086","date":"2026-11-12 23:18:05","text":"余额 12.50","unread":true},{"id":200001,"number":"+85212345678","date":1794463953,"text":"hello\r\n----r\r\n\ud83d\ude00\b\f\"q\"\\\/\ud83d\u4f60","unread":false}],"ambr_dl":3000,"ambr_ul":200,"nr":{"band":"n78","rsrp":-88,"rsrq":-11,"rssi":-60,"sinr":17.5000000000000036,"pci":428,"cell_id":123456789,"arfcn":627264,"bw":"100MHz"},"lte":{"band":"B3","rsrp":-93,"rsrq":-9,"rssi":-65,"sinr":12.0,"bw":"20MHz","pci":57,"arfcn":1300,"neighbors":[{"pci":301,"band":"B3","earfcn":1300,"rsrp":-101,"rsrq":-14,"rssi":-72},{"pci":88,"band":"B8","earfcn":3725,"rsrp":-108,"rsrq":-17,"rssi":-80}]}}';;
+"u60pro.cell control")
+	# $MOCK_STATE.markfail holds how many sms.mark_read calls still fail ({"ok": false})
+	case "$args" in
+	*sms.mark_read*)
+		f="$MOCK_STATE.markfail"
+		if [ -n "$MOCK_STATE" ] && [ -s "$f" ] && [ "$(cat "$f")" -gt 0 ]; then
+			echo $(($(cat "$f") - 1)) > "$f"
+			echo '{"ok":false,"error":"modem busy"}'
+			exit 0
+		fi
+		echo '{"ok":true}'; exit 0;;
+	esac
+	echo '{"ok":true,"result":{"mode":"sa"}}';;
 *) exit 4;;
 esac

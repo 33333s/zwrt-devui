@@ -66,6 +66,7 @@ void backlight_toggle(void)
 }
 
 int backlight_is_on(void) { return s_is_on; }
+int backlight_hw_level(void) { return read_int(BL_BRIGHTNESS, -1); }
 
 void backlight_set(int level)
 {

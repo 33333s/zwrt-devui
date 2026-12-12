@@ -15,7 +15,7 @@ if [ ! -x "$CXX" ]; then echo "toolchain missing: $CXX"; exit 1; fi
 
 # Optional: static FreeType for CJK text (built by scripts/_build_freetype.sh).
 FT_DIR="$HOME/freetype-musl"
-LH_DIR="$HOME/litehtml-musl"
+LH_DIR="${LITEHTML_DIR:-$HOME/litehtml-musl}"
 FT_CFLAGS=""; FT_LIB=""
 if [ -f "$FT_DIR/lib/libfreetype.a" ]; then
   FT_CFLAGS="-I$FT_DIR/include"
@@ -88,4 +88,10 @@ echo ">> link OK"
 "$TC/aarch64-linux-size" zwrt-devui
 "$TC/aarch64-linux-strip" -o zwrt-devui.stripped zwrt-devui 2>/dev/null || true
 ls -lh zwrt-devui zwrt-devui.stripped 2>/dev/null
+# no build-host paths in what is shipped (a litehtml built before -ffile-prefix-map: scripts/_build_litehtml.sh again)
+if LC_ALL=C grep -aqE "/home/|claude-work|buildtrees|opencpu" zwrt-devui.stripped; then
+  echo "ERROR: build-host paths in zwrt-devui.stripped:"
+  LC_ALL=C grep -aoE "[[:print:]]*(/home/|claude-work|buildtrees|opencpu)[[:print:]]*" zwrt-devui.stripped | sort -u | head -5
+  exit 1
+fi
 echo "BUILD-OK"

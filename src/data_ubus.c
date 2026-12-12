@@ -32,6 +32,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "data.h"
+#include "psy_path.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -199,6 +200,24 @@ static const char *jpath(const char *obj, ...)
     return obj;
 }
 
+/* four hex digits at p (a \u escape) */
+static int hex4ok(const char *p)
+{
+    for (int i = 0; i < 4; i++)
+        if (!isxdigit((unsigned char)p[i])) return 0;
+    return 1;
+}
+
+static unsigned hex4(const char *p)
+{
+    unsigned v = 0;
+    for (int i = 0; i < 4; i++) {
+        unsigned char c = (unsigned char)p[i];
+        v = v * 16 + (unsigned)(c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10);
+    }
+    return v;
+}
+
 static int jstr(const char *v, char *dst, size_t n)
 {
     size_t o = 0;
@@ -215,21 +234,37 @@ static int jstr(const char *v, char *dst, size_t n)
     for (v++; *v && *v != '"' && o + 1 < n; v++) {
         if (*v == '\\' && v[1]) {
             v++;
+            /* every JSON escape: \" \\ \/ as the character, \b \f \n \r \t as control characters (a message's
+             * CR LF line ends come as \r\n: a bare 'r' on the page otherwise), \uXXXX as UTF-8 with surrogate
+             * pairs joined (an emoji); a lone surrogate or \u0000 becomes U+FFFD */
             if (*v == 'n') dst[o++] = '\n';
             else if (*v == 't') dst[o++] = '\t';
-            else if (*v == 'u' && isxdigit((unsigned char)v[1]) && isxdigit((unsigned char)v[2]) &&
-                     isxdigit((unsigned char)v[3]) && isxdigit((unsigned char)v[4])) {
-                char hex[5] = { v[1], v[2], v[3], v[4], 0 };
-                unsigned cp = (unsigned)strtoul(hex, NULL, 16);
+            else if (*v == 'r') dst[o++] = '\r';
+            else if (*v == 'b') dst[o++] = '\b';
+            else if (*v == 'f') dst[o++] = '\f';
+            else if (*v == 'u' && hex4ok(v + 1)) {
+                unsigned cp = hex4(v + 1);
                 v += 4;
+                if (cp >= 0xD800 && cp <= 0xDBFF && v[1] == '\\' && v[2] == 'u' && hex4ok(v + 3) &&
+                    hex4(v + 3) >= 0xDC00 && hex4(v + 3) <= 0xDFFF) {
+                    cp = 0x10000u + ((cp - 0xD800u) << 10) + (hex4(v + 3) - 0xDC00u);
+                    v += 6;
+                } else if ((cp >= 0xD800 && cp <= 0xDFFF) || cp == 0)
+                    cp = 0xFFFD;
                 if (cp < 0x80) dst[o++] = (char)cp;
                 else if (cp < 0x800) {
                     if (o + 2 >= n) break;
                     dst[o++] = (char)(0xC0 | (cp >> 6));
                     dst[o++] = (char)(0x80 | (cp & 0x3F));
-                } else {
+                } else if (cp < 0x10000) {
                     if (o + 3 >= n) break;
                     dst[o++] = (char)(0xE0 | (cp >> 12));
+                    dst[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                    dst[o++] = (char)(0x80 | (cp & 0x3F));
+                } else {
+                    if (o + 4 >= n) break;
+                    dst[o++] = (char)(0xF0 | (cp >> 18));
+                    dst[o++] = (char)(0x80 | ((cp >> 12) & 0x3F));
                     dst[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
                     dst[o++] = (char)(0x80 | (cp & 0x3F));
                 }
@@ -421,7 +456,7 @@ struct sampler {
     /* the updater as last asked, when, and how many times in a row it did not answer */
     char ota_state[16], ota_new[48], ota_pending[32];
     uint32_t ota_t;
-    int ota_have, ota_fails;
+    int ota_have, ota_fails, ota_wipe;
     /* the USB service as last asked */
     int usb_have, usb_busy, usb_uplink, usb_uplink_up;
     char usb_mode[8], usb_host[12], usb_dir[4], usb_uplink_ip[48];
@@ -562,16 +597,20 @@ static void sample_ota(struct sampler *s, devui_data_t *d)
             const char *av = jfind(s->buf, "available");
             s->ota_state[0] = s->ota_new[0] = s->ota_pending[0] = 0;
             s->ota_fails = 0;
+            s->ota_wipe = 0;
             jstr(jfind(s->buf, "state"), s->ota_state, sizeof s->ota_state);
             jstr(jfind(s->buf, "pending_reboot"), s->ota_pending, sizeof s->ota_pending);
             if (av) {
                 jstr(jfind(av, "version"), s->ota_new, sizeof s->ota_new);
                 if (!s->ota_new[0]) jstr(jfind(av, "build"), s->ota_new, sizeof s->ota_new);
+                s->ota_wipe = jbool(jfind(av, "wipe_config"), 0);
             }
         } else if (++s->ota_fails >= OTA_FAILS_CLEAR) {
             s->ota_state[0] = s->ota_new[0] = s->ota_pending[0] = 0;   /* no updater (any more) */
+            s->ota_wipe = 0;
         }
     }
+    d->ota_wipe = s->ota_wipe;
     snprintf(d->ota_state, sizeof d->ota_state, "%s", s->ota_state);
     snprintf(d->ota_new, sizeof d->ota_new, "%s", s->ota_new);
     snprintf(d->ota_pending, sizeof d->ota_pending, "%s", s->ota_pending);
@@ -1208,7 +1247,7 @@ static void cell_scells(const char *parent, long serving, char *dst, size_t n, i
     const char *arr = parent ? jfind(parent, "carriers") : NULL, *p, *it, *v, *bn;
     size_t o = strlen(dst);
     for (p = arr; arr && *arr == '[' && (it = jnext(&p, NULL, 0)) != NULL; ) {
-        char band[12], pci[12] = "-", rp[12] = "-", rq[12] = "-", sn[16] = "-", g[96];
+        char band[12], pci[12] = "-", rp[12] = "-", rq[12] = "-", sn[16] = "-", bw[24] = "-", g[96];
         long ch, mhz;
         int len;
         if ((v = jfind(it, "earfcn")) == NULL) v = jfind(it, "arfcn");
@@ -1216,8 +1255,9 @@ static void cell_scells(const char *parent, long serving, char *dst, size_t n, i
         if ((v = jfind(it, "primary")) ? jbool(v, 0) : ch == serving) continue;
         jstr(jfind(it, "band"), band, sizeof band);
         bn = band + strcspn(band, "0123456789");
-        mhz = jlong(jfind(it, "bw"), 0);              /* "60MHz" */
-        if (ch < 0 || mhz <= 0 || !*bn) continue;
+        mhz = jlong(jfind(it, "bw"), 0);              /* "60MHz"; none for a carrier only the band list gives (SA) */
+        if (ch < 0 || !*bn) continue;
+        if (mhz > 0) snprintf(bw, sizeof bw, "%ld", mhz);
         if ((v = jfind(it, "pci"))) snprintf(pci, sizeof pci, "%ld", jlong(v, 0));
         if ((v = jfind(it, "rsrp"))) snprintf(rp, sizeof rp, "%ld", jlong(v, 0));
         if ((v = jfind(it, "rsrq"))) snprintf(rq, sizeof rq, "%ld", jlong(v, 0));
@@ -1228,7 +1268,7 @@ static void cell_scells(const char *parent, long serving, char *dst, size_t n, i
             jstr(jfind(it, "state"), st, sizeof st);
             if (!strcmp(st, "deactivated") && !strcmp(rp, "-")) snprintf(rp, sizeof rp, "-140");
         }
-        len = snprintf(g, sizeof g, "%s%d,%s,-,%.4s,%ld,%ld,-,%s,%s,%s,-", o ? ";" : "", idx, pci, bn, ch, mhz, rp, rq, sn);
+        len = snprintf(g, sizeof g, "%s%d,%s,-,%.4s,%ld,%s,-,%s,%s,%s,-", o ? ";" : "", idx, pci, bn, ch, bw, rp, rq, sn);
         if (len <= 0 || (size_t)len >= sizeof g || o + (size_t)len >= n) break;   /* whole groups only */
         memcpy(dst + o, g, (size_t)len + 1);
         o += (size_t)len;
@@ -1309,6 +1349,8 @@ static int sample_cell(struct sampler *s, devui_data_t *d)
             int a = jnum(jfind(u, "rx"), &d->usage_rx), b = jnum(jfind(u, "tx"), &d->usage_tx);
             d->usage_ok = a || b;
             jstr(jfind(u, "since"), d->usage_since, sizeof d->usage_since);
+            a = jnum(jfind(u, "today_rx"), &d->usage_today_rx); b = jnum(jfind(u, "today_tx"), &d->usage_today_tx);
+            d->usage_today_ok = d->usage_ok && (a || b);
         }
     }
     {   /* the messages, newest first: {id, number, date, text, unread} */
@@ -1394,9 +1436,11 @@ static int sample_cell(struct sampler *s, devui_data_t *d)
             char band[12], bw[12];
             jstr(jfind(lte, "band"), band, sizeof band);
             jstr(jfind(lte, "bw"), bw, sizeof bw);
-            if (band[0] && atoi(bw) > 0)
-                snprintf(d->lteca, sizeof d->lteca, "0,%ld,0,%s,%ld,%d,0,%d,%d,%s,%d",
-                         jlong(jfind(lte, "pci"), 0), band, jlong(jfind(lte, "arfcn"), 0), atoi(bw),
+            bw[strspn(bw, "0123456789")] = 0;   /* "20MHz"; "-" without one */
+            if (atoi(bw) <= 0) snprintf(bw, sizeof bw, "-");
+            if (band[0])
+                snprintf(d->lteca, sizeof d->lteca, "0,%ld,0,%s,%ld,%s,0,%d,%d,%s,%d",
+                         jlong(jfind(lte, "pci"), 0), band, jlong(jfind(lte, "arfcn"), 0), bw,
                          d->lte_rsrp, d->lte_rsrq, d->lte_snr[0] ? d->lte_snr : "-", d->lte_rssi);
             if (d->lteca[0]) cell_scells(lte, jlong(jfind(lte, "arfcn"), -1), d->lteca, sizeof d->lteca, 1);   /* its SCells */
         }
@@ -1948,13 +1992,14 @@ int datad_control(const char *action, const char *params_json,
          * DEVUI_POWEROFF names another program (tests). */
         char *st = malloc(REPLY_MAX);
         int ext = -1;
+        char pp[256];
         FILE *fp;
         if (st && ubus_call(HW, "status", NULL, st, REPLY_MAX)) {
             const char *c = jfind(st, "charger");
             if (jbool(jfind(c, "available"), 0)) ext = jbool(jfind(c, "online"), 0);
         }
         free(st);
-        if (ext < 0 && (fp = fopen("/sys/class/power_supply/usb/online", "r"))) { ext = fgetc(fp) == '1'; fclose(fp); }
+        if (ext < 0 && (fp = fopen(psy_path(pp, sizeof pp, "usb", "online"), "r"))) { ext = fgetc(fp) == '1'; fclose(fp); }
         if (ext != 0) {
             /* with outside power: the power-off charging mode (u60pro-charge enter); a restart where that program
              * is missing.  DEVUI_CHARGE_CMD names another program (tests). */
@@ -2113,12 +2158,36 @@ int datad_job_result(char *action, size_t acap, int *ok, char *err, size_t ecap)
     return n;
 }
 
+/* Marking a message read: the answer is checked (the call failing or {"ok": false}); a failure is logged
+ * and the mark sent again after 1, 2 and 4 s (DEVUI_SMS_RETRY_MS: the first wait in milliseconds).  The page
+ * keeps the message read meanwhile; the modem service keeps its own read marks across a restart. */
+static void mark_read_job(const char *params)
+{
+    const char *e = getenv("DEVUI_SMS_RETRY_MS");
+    long wait_ms = e && atol(e) > 0 ? atol(e) : 1000;
+    for (int t = 1; ; t++) {
+        char out[512] = "", err[96] = "";
+        int ok = datad_control("sms.mark_read", params, out, sizeof out, DEVUI_UBUS_TIMEOUT_MS) && own_ok(out);
+        if (ok) {
+            if (t > 1) fprintf(stderr, "data: sms.mark_read %s done on try %d\n", params, t);
+            return;
+        }
+        jstr(jfind(out, "error"), err, sizeof err);
+        fprintf(stderr, "data: sms.mark_read %s failed (try %d of 4): %s\n", params, t, err[0] ? err : "no answer");
+        if (t >= 4) return;
+        struct timespec ts = { wait_ms / 1000, (wait_ms % 1000) * 1000000L };
+        nanosleep(&ts, NULL);
+        wait_ms *= 2;
+    }
+}
+
 static void *job_main(void *arg)
 {
     struct job *j = arg;
     char reply[512];
-    if (j->action && (!strcmp(j->action, "sms.send") || !strcmp(j->action, "sms.delete") || !strncmp(j->action, "sim.", 4) ||
-                      !strcmp(j->action, "tf.card.set"))) {
+    if (j->action && !strcmp(j->action, "sms.mark_read")) mark_read_job(j->params ? j->params : "{}");
+    else if (j->action && (!strcmp(j->action, "sms.send") || !strcmp(j->action, "sms.delete") || !strncmp(j->action, "sim.", 4) ||
+                           !strcmp(j->action, "tf.card.set"))) {
         char out[1024] = "";
         int ok = datad_control(j->action, j->params, out, sizeof out, DEVUI_UBUS_TIMEOUT_MS);
         ok = ok && own_ok(out);

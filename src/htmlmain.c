@@ -16,6 +16,8 @@
 #include "backlight.h"
 #include "devui_ext.h"
 #include "selfcheck.h"
+#include "psy_path.h"
+#include "panel_policy.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -295,6 +297,15 @@ static int  g_autooff_ms; /* auto screen-off timeout, 0 = never */
 static int  g_refresh_ms = 1000; /* state refresh interval, 0 = paused */
 static int  g_sig_read;   /* ML1/raw signaling read switch */
 static int  g_sig_parse;  /* decoded LTE/NR signaling parse switch + page visibility */
+/* The two signalling switches (高级设置: 读取信令, 解析信令) drive datad: its modem API (sigweb) or the public datad's
+ * DIAG neighbour collector.  Plain OpenWrt has neither: the modem service (u60pro-celld) keeps the neighbour list by
+ * itself and has no "neighbor.set", and nothing decodes signalling, so both switches did nothing there but empty the
+ * signalling cards.  There they stay off and out of sight: no 高级设置 card, no 信令读取 tile, no 01a-cell.html. */
+#ifdef DEVUI_PLAIN_OPENWRT
+#define SIG_SETTINGS 0
+#else
+#define SIG_SETTINGS 1
+#endif
 static int  g_neighbor_open; /* expand neighbor-cell list on the first signal page */
 static int  g_saved_bright = -1; /* persisted backlight level, -1 = none yet */
 static int  g_auto_bright;        /* TopFlow: follow the ambient light sensor */
@@ -368,6 +379,7 @@ static int  g_cl_pending;                            /* an unlock of the cell lo
 static uint32_t g_cl_until;
 static uint32_t g_ota_confirm_until;   /* "restart now" was tapped once: a second tap before this restarts */
 static uint32_t g_ota_hold_until;      /* an update was just asked for: the card says so until the updater does */
+static int g_ota_wipe;                 /* the update on offer does not keep the settings: web page only */
 static int  g_typec_attached = -1;
 static int  g_usb_net_pending = -1;
 static int  g_typec_pending = -1;
@@ -497,11 +509,11 @@ static void local_tz_refresh(time_t now)
 static int boot_has_external_power(void)
 {
     long v;
-    char st[32];
-    if (read_long_path("/sys/class/power_supply/usb/online", &v) && v != 0) return 1;
+    char st[32], pp[256];
+    if (read_long_path(psy_path(pp, sizeof pp, "usb", "online"), &v) && v != 0) return 1;
     if (read_long_path("/sys/class/power_supply/charger_zte/present_mbb", &v) && v != 0) return 1;
     if (read_long_path("/sys/class/power_supply/type-c_zte/present_mbb", &v) && v != 0) return 1;
-    if (read_line_path("/sys/class/power_supply/battery/status", st, sizeof st)) {
+    if (read_line_path(psy_path(pp, sizeof pp, "battery", "status"), st, sizeof st)) {
         if (!strcmp(st, "Charging") || !strcmp(st, "Full")) return 1;
     }
     if (read_long_path("/sys/class/power_supply/charger_zte/status_mbb", &v) && v == 1) return 1;
@@ -561,7 +573,7 @@ static void scan_pages(void)
             l > 5 && strcmp(de->d_name + l - 5, ".html") == 0 &&
             strcmp(de->d_name, "menu.html") != 0 &&
             strcmp(de->d_name, "lockscreen.html") != 0) {
-            if (!g_sig_parse && strcmp(de->d_name, "01a-cell.html") == 0)
+            if ((!SIG_SETTINGS || !g_sig_parse) && strcmp(de->d_name, "01a-cell.html") == 0)
                 continue;
             if (!page_for_model(UI_DIR, de->d_name))
                 continue;
@@ -613,6 +625,14 @@ static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v;
 static void fmt_bytes(char *o, size_t n, long b) {
     if (b >= 1024L * 1024 * 1024) snprintf(o, n, "%.2f GB", b / 1073741824.0);
     else                          snprintf(o, n, "%.1f MB", b / 1048576.0);
+}
+/* today's traffic: from a few bytes to a few GB (the month's own figure keeps its MB / GB) */
+static void fmt_day_bytes(char *o, size_t n, double b) {
+    if (b < 0) b = 0;
+    if (b >= 1073741824.0)   snprintf(o, n, "%.2f GB", b / 1073741824.0);
+    else if (b >= 1048576.0) snprintf(o, n, "%.1f MB", b / 1048576.0);
+    else if (b >= 1024.0)    snprintf(o, n, "%.0f KB", b / 1024.0);
+    else                     snprintf(o, n, "%.0f B", b);
 }
 static void fmt_uptime(char *o, size_t n, long s) {
     long d = s / 86400; s %= 86400;
@@ -1468,12 +1488,8 @@ static void clear_pin(void) { g_pin[0] = 0; remove(LOCK_PIN_FILE); }
 #define LOCK_IDLE_MS     60000
 static int g_lock_hold;      /* 0..100: progress of the unlock hold, drawn on the badge */
 
-static void enter_lock(int setup)
-{
-    g_lock_state = setup ? 2 : 1;
-    g_lock_hold = 0;
-    g_pin_entry[0] = 0; g_lock_err = 0; g_scroll = 0;
-}
+/* defined after the overlay state it clears (dialogs, sheets, armed taps) */
+static void enter_lock(int setup);
 
 /* ---- persisted UI settings (theme / speed unit / auto-off / refresh interval).
  * Stored next to the binary (devui.conf in the install directory) so they survive reinstalling the
@@ -1501,6 +1517,7 @@ static void load_conf(void)
         else if (sscanf(line, "st_dur=%d", &v) == 1)     g_st_dur = v;
     }
     fclose(fp);
+    if (!SIG_SETTINGS) g_sig_read = g_sig_parse = 0;   /* a devui.conf from elsewhere: nothing to switch on here */
 }
 static void save_conf(void)
 {
@@ -1906,7 +1923,7 @@ static int path_is_signal_page(const char *path)
 static int signal_live_enabled(void)
 {
     /* Raw reads may stay on for datad, but UI decoded cards obey parse only. */
-    return g_sig_parse;
+    return SIG_SETTINGS && g_sig_parse;
 }
 
 static int speedtest_page_index(void)
@@ -2613,13 +2630,18 @@ static int car_row(char *buf, int o, int cap, const char *band, const char *bw,
     const char *sinr_show = signal_value_present(sinr) ? sinr : "-";
     int has_rsrp;
     int has_sinr;
+    int n;
     double rp;
     double sn;
     int inactive;
     const char *rq;
     const char *sq;
     const char *tag;
-    const char *hsr = hsr_hint ? "<span class='chsr'>高铁专网</span>" : "";
+    /* the high-speed-rail tag: a bullet train seen from the side (rows of 1 px, as the renderer clamps a corner radius to
+     * half the box; windows, the cockpit, the rail below: ui/style.css .chsr-i) and the words */
+    const char *hsr = hsr_hint ? "<span class='chsr'>"
+        "<span class='chsr-i'><i class='w7'></i><i class='w9'></i><i class='w10'></i><i class='w12'></i><i class='w13'></i><i class='w14'></i><i class='w15'></i><i class='w14'></i><b class='k1'></b><b class='k2'></b><b class='k3'></b><b class='k4'></b><u></u></span>"
+        "高铁专网</span>" : "";
     int is_nr_metric = band && band[0] == 'n';
     const char *al = is_nr_metric ? "ARFCN" : "EARFCN";
     char bw_text[20];
@@ -2639,7 +2661,8 @@ static int car_row(char *buf, int o, int cap, const char *band, const char *bw,
         snprintf(bw_text, sizeof bw_text, "%sM", bw);
     else
         snprintf(bw_text, sizeof bw_text, "-");
-    return o + snprintf(buf + o, cap - o,
+    if (o < 0 || o >= cap - 1) return o < 0 ? 0 : cap - 1;   /* full: nothing more, and never past the end */
+    n = snprintf(buf + o, cap - o,
         "<div class='ccd%s%s'><span class='cb'>%s</span><span class='cbw'> %s</span>%s%s"
         "<span class='cinfo'><span class='carfcn'>%s %s</span><span class='cpci'>PCI %s</span></span>"
         "<div class='cm'><span class='ml'>RSRP</span><span class='%s'>%s</span>"
@@ -2649,6 +2672,7 @@ static int car_row(char *buf, int o, int cap, const char *band, const char *bw,
         al, (arfcn && arfcn[0]) ? arfcn : "-", (pci && pci[0]) ? pci : "-",
         rq, rsrp_show, sq, sinr_show,
         extra);
+    return n < 0 ? o : n >= cap - o ? cap - 1 : o + n;
 }
 
 static int carrier_is_inactive(const char *rsrp)
@@ -2810,12 +2834,12 @@ static uint32_t g_sms_read_until[8];
 static void sms_mark_local_read(long id, uint32_t now)
 {
     for (int i = 0; i < 8; i++)
-        if (g_sms_read[i] == id) { g_sms_read_until[i] = now + 15000; return; }
+        if (g_sms_read[i] == id) { g_sms_read_until[i] = now + 30000; return; }
     int slot = 0;
     for (int i = 0; i < 8; i++)
         if (!g_sms_read[i] || now >= g_sms_read_until[i]) { slot = i; break; }
     g_sms_read[slot] = id;
-    g_sms_read_until[slot] = now + 15000;
+    g_sms_read_until[slot] = now + 30000;   /* covers the mark's retries (data_ubus.c mark_read_job) */
 }
 static int sms_local_read(long id, uint32_t now)
 {
@@ -3242,7 +3266,7 @@ struct charge_boot_state {
 static void charge_boot_refresh(struct charge_boot_state *s)
 {
     static devui_data_t d;
-    char st[32];
+    char st[32], pp[256];
     long v;
     memset(s, 0, sizeof *s);
     s->pct = -1;
@@ -3254,20 +3278,20 @@ static void charge_boot_refresh(struct charge_boot_state *s)
         s->chg_uv = d.chg_uv;
         s->chg_ua = d.chg_ua;
     }
-    if (s->pct < 0 && read_long_path("/sys/class/power_supply/battery/capacity", &v))
+    if (s->pct < 0 && read_long_path(psy_path(pp, sizeof pp, "battery", "capacity"), &v))
         s->pct = (int)v;
-    if (read_line_path("/sys/class/power_supply/battery/status", st, sizeof st)) {
+    if (read_line_path(psy_path(pp, sizeof pp, "battery", "status"), st, sizeof st)) {
         if (!strcmp(st, "Full")) s->full = 1;
         if (!strcmp(st, "Charging")) s->charging = 1;
     }
-    if (!s->charger && read_long_path("/sys/class/power_supply/usb/online", &v))
+    if (!s->charger && read_long_path(psy_path(pp, sizeof pp, "usb", "online"), &v))
         s->charger = v != 0;
-    if (!s->charger && read_long_path("/sys/class/power_supply/usb/present", &v))
+    if (!s->charger && read_long_path(psy_path(pp, sizeof pp, "usb", "present"), &v))
         s->charger = v != 0;
     if (!s->charger && (s->charging || s->full)) s->charger = 1;
-    if (s->chg_uv <= 0 && read_long_path("/sys/class/power_supply/usb/voltage_now", &v) && v > 0)
+    if (s->chg_uv <= 0 && read_long_path(psy_path(pp, sizeof pp, "usb", "voltage_now"), &v) && v > 0)
         s->chg_uv = v;
-    if (s->chg_ua <= 0 && read_long_path("/sys/class/power_supply/usb/current_now", &v))
+    if (s->chg_ua <= 0 && read_long_path(psy_path(pp, sizeof pp, "usb", "current_now"), &v))
         s->chg_ua = v < 0 ? -v : v;
     if (s->pct < 0) s->pct = 0;
     if (s->pct > 100) s->pct = 100;
@@ -3395,10 +3419,16 @@ static void build_chips_cls(char *buf, size_t cap, const char *uni, const char *
                             const char *act, const char *pfx, const char *on, const char *off)
 {
     char u[256]; snprintf(u, sizeof u, "%s", uni);
-    int o = 0;
+    size_t o = 0;
+    if (cap == 0) return;
+    buf[0] = 0;
     for (char *tk = strtok(u, ","); tk; tk = strtok(NULL, ",")) {
-        o += snprintf(buf + o, cap - o, "<a href='act:%s:%s' class='%s'>%s%s</a>",
-                      act, tk, band_in(sel, tk) ? on : off, pfx, tk);
+        if (o >= cap) break;   /* full: cap - o must never wrap */
+        int n = snprintf(buf + o, cap - o, "<a href='act:%s:%s' class='%s'>%s%s</a>",
+                         act, tk, band_in(sel, tk) ? on : off, pfx, tk);
+        if (n < 0) break;
+        o += (size_t)n;
+        if (o >= cap) { o = cap - 1; break; }   /* truncated */
     }
     if (o == 0) snprintf(buf, cap, "<span class='muted'>暂无可选频段</span>");
 }
@@ -3409,9 +3439,12 @@ static void band_summary(char *buf, size_t cap, const char *uni, const char *sel
     if (!sel[0]) { snprintf(buf, cap, "未选择频段"); return; }
     if (!strcmp(uni, sel)) { snprintf(buf, cap, "全部频段（未锁定）"); return; }
     char s[256]; snprintf(s, sizeof s, "%s", sel);
-    int o = 0;
-    for (char *tk = strtok(s, ","); tk; tk = strtok(NULL, ","))
-        o += snprintf(buf + o, cap - o, "%s%s%s", o ? " " : "已锁 ", pfx, tk);
+    size_t o = 0;
+    for (char *tk = strtok(s, ","); tk && o < cap; tk = strtok(NULL, ",")) {
+        int n = snprintf(buf + o, cap - o, "%s%s%s", o ? " " : "已锁 ", pfx, tk);
+        if (n < 0) break;
+        o += (size_t)n;
+    }
 }
 
 static void net_mode_apply(const char *mode)
@@ -3522,6 +3555,7 @@ static int datad_set_signal_read(int on)
         datad_modem_control(q);
         return 0;
     }
+    if (!SIG_SETTINGS) return 0;   /* the modem service has no neighbor.set ("not supported") */
     /* Public datad: "read signaling" drives the DIAG neighbor collector. */
     datad_control_async("neighbor.set", on ? "{\"enabled\":true}" : "{\"enabled\":false}", NULL);
     return 0;
@@ -4619,6 +4653,25 @@ static int fetch_signal_raw_vendor(const char *kind, char *dst, size_t cap)
     return signal_detect_vendor_from_text(data, dst, cap);
 }
 
+/* 06-system.html: the 高级设置 card (opens the signal settings dialog) and 02-functions.html: the 信令读取 tile (the
+ * decoded signalling cache, cell.html); neither on plain OpenWrt (SIG_SETTINGS) */
+static const char *sig_settings_card_html(const char *state)
+{
+    static char buf[256];
+    if (!SIG_SETTINGS) return "";
+    snprintf(buf, sizeof buf, "<a href=\"act:openmodal:sig\" class=\"card lockcard\">"
+             "<div class=\"title\">高级设置</div><div class=\"sec\">%s</div></a>", state);
+    return buf;
+}
+
+static const char *sig_function_tile_html(void)
+{
+    if (!SIG_SETTINGS) return "";
+    return "<a href=\"act:sub:cell.html\" class=\"func-tile ft-signal\">"
+           "<span class=\"func-ic\" id=\"fic-cell\"></span><span class=\"func-go\">&gt;</span>"
+           "<span class=\"func-name\">信令读取</span><span class=\"func-desc\">查看机内解析缓存</span></a>";
+}
+
 static void signal_settings_summary(char *dst, size_t cap)
 {
     if (!dst || cap == 0) return;
@@ -4641,17 +4694,23 @@ static void html_esc(char *dst, size_t cap, const char *src)
     dst[o] = 0;
 }
 
-/* SMS bodies are text nodes too, but preserve their original line breaks. */
+/* SMS bodies are text nodes too, but keep their line breaks: each line end (CR LF, LF or a bare CR, as messages
+ * come) is one <br>, so no CR reaches the page; a run of more than 20 characters without a space (a link, a code)
+ * gets a break chance (<wbr>) every 20, so the view wraps it instead of cutting it at its right edge. */
 static void html_esc_breaks(char *dst, size_t cap, const char *src)
 {
     size_t o = 0;
-    for (const char *s = src; *s && o + 7 < cap; s++) {
+    int run = 0;
+    for (const char *s = src; *s && o + 12 < cap; s++) {
         const char *r = NULL;
-        if      (*s == '&')  r = "&amp;";
-        else if (*s == '<')  r = "&lt;";
-        else if (*s == '>')  r = "&gt;";
-        else if (*s == '\n') r = "<br>";
-        else if (*s == '\r') continue;
+        unsigned char c = (unsigned char)*s;
+        if (c == '\r' && s[1] == '\n') s++;   /* CR LF: one line end */
+        if      (c == '&')  r = "&amp;";
+        else if (c == '<')  r = "&lt;";
+        else if (c == '>')  r = "&gt;";
+        else if (c == '\n' || c == '\r') r = "<br>";
+        if (c == '\n' || c == '\r' || c == ' ' || c == '\t' || c >= 0x80) run = 0;   /* CJK wraps anywhere already */
+        else if (++run > 20) { memcpy(dst + o, "<wbr>", 5); o += 5; run = 1; }
         if (r) { size_t L = strlen(r); memcpy(dst + o, r, L); o += L; }
         else dst[o++] = *s;
     }
@@ -4761,6 +4820,13 @@ static const char *sms_modal_html(void)
 }
 
 /* Build the second-level band-lock dialog (overlaid on the dimmed page). */
+/* act:openmodal:<r> -> the dialog: sa 1, nsa 2, lte (anything else) 3, sig 4 (none on plain OpenWrt) */
+static int modal_for(const char *r)
+{
+    if (!strcmp(r, "sig")) return SIG_SETTINGS ? 4 : 0;
+    return !strcmp(r, "sa") ? 1 : !strcmp(r, "nsa") ? 2 : 3;
+}
+
 static const char *modal_html(void)
 {
     static char out[3200];
@@ -5582,35 +5648,38 @@ static int build_kv(struct kv *t, const char *path)
 
     /* NR carriers: PCell from main fields + nrca SCells */
     s_nrrows[0] = 0;
-    if (show_nr && nr_band[0] && d.nr_bw[0]) {
+    if (show_nr && nr_band[0]) {   /* also without a bandwidth (SA: QMI may give none): "-" then */
         struct signal_carrier_metric *metric;
+        int pbw = atoi(d.nr_bw) > 0 ? atoi(d.nr_bw) : 0;
         snprintf(rp, sizeof rp, "%d", d.nr_rsrp); snprintf(pc, sizeof pc, "%d", d.nr_pci);
         snprintf(ac, sizeof ac, "%ld", d.nr_channel);
         metric = signal_pick_carrier_metric(sig.nr_carriers, sig.nr_carrier_n, pc, ac, 1);
-        no = car_row(s_nrrows, no, sizeof s_nrrows, nr_band, d.nr_bw, ac, pc, rp, d.nr_snr,
+        no = car_row(s_nrrows, no, sizeof s_nrrows, nr_band, pbw ? d.nr_bw : "-", ac, pc, rp, d.nr_snr,
                      hsr_freq_hint(d.mcc, ac), metric);
-        nr_show_cc = 1; nr_show_bw = atoi(d.nr_bw);
-        if (!carrier_is_inactive(rp)) { nr_cc = 1; nr_bw = atoi(d.nr_bw); }
+        nr_show_cc = 1; nr_show_bw = pbw;
+        if (!carrier_is_inactive(rp)) { nr_cc = 1; nr_bw = pbw; }
     }
     if (show_nr) {
         char nrca[256]; strncpy(nrca, d.nrca, sizeof nrca - 1); nrca[sizeof nrca - 1] = 0;
         for (char *grp = strtok(nrca, ";"); grp; grp = strtok(NULL, ";")) {
             char g[96]; strncpy(g, grp, sizeof g - 1); g[sizeof g - 1] = 0;
             char *f[12]; int nf = ca_split(g, f, 12);
-            if (nf > 5 && atoi(f[5]) > 0) {
-                double rpv = (nf > 7 && f[7] && f[7][0]) ? atof(f[7]) : 0.0;
+            /* every SCell with a band, active or not, with or without a bandwidth ("-") */
+            if (nf > 5 && f[3] && f[3][0] && strcmp(f[3], "-")) {
+                int sbw = atoi(f[5]) > 0 ? atoi(f[5]) : 0;
+                double rpv = (nf > 7 && f[7] && f[7][0] && strcmp(f[7], "-")) ? atof(f[7]) : 0.0;
                 char bn[12]; snprintf(bn, sizeof bn, "n%s", f[3]);
                 const char *nr_ac = nf > 4 ? f[4] : "-";
                 const char *nr_pci = nf > 1 ? f[1] : "-";
                 struct signal_carrier_metric *metric =
                     signal_pick_carrier_metric(sig.nr_carriers, sig.nr_carrier_n,
                                                nr_pci, nr_ac, 0);
-                no = car_row(s_nrrows, no, sizeof s_nrrows, bn, f[5], nr_ac,
+                no = car_row(s_nrrows, no, sizeof s_nrrows, bn, sbw ? f[5] : "-", nr_ac,
                              nr_pci, nf > 7 ? f[7] : "-", nf > 9 ? f[9] : "-",
                              hsr_freq_hint(d.mcc, nr_ac), metric);
                 nr_show_cc++;
-                nr_show_bw += atoi(f[5]);
-                if (rpv > -140.0) { nr_cc++; nr_bw += atoi(f[5]); }
+                nr_show_bw += sbw;
+                if (rpv > -140.0) { nr_cc++; nr_bw += sbw; }
             }
         }
     }
@@ -5648,7 +5717,9 @@ static int build_kv(struct kv *t, const char *path)
             }
             if ((!f_rp || !f_rp[0]) && sig_rp_buf[0]) f_rp = sig_rp_buf;
             if ((!f_sn || !f_sn[0]) && sig_sn_buf[0]) f_sn = sig_sn_buf;
-            if (f_bw && atoi(f_bw) > 0) {
+            /* with a band; the bandwidth may be "-" (the serving cell without one from the service) */
+            if (f_band && f_band[0] && strcmp(f_band, "-") && f_bw && (atoi(f_bw) > 0 || !strcmp(f_bw, "-"))) {
+                int lbw = atoi(f_bw) > 0 ? atoi(f_bw) : 0;
                 char bn[12];
                 if (f_band && (f_band[0] == 'B' || f_band[0] == 'b')) snprintf(bn, sizeof bn, "%s", f_band);
                 else snprintf(bn, sizeof bn, "B%s", (f_band && f_band[0]) ? f_band : "-");
@@ -5667,8 +5738,8 @@ static int build_kv(struct kv *t, const char *path)
                              f_pci ? f_pci : "-", lr, ls, hsr_freq_hint(d.mcc, f_arfcn),
                              metric);
                 lte_show_cc++;
-                lte_show_bw += atoi(f_bw);
-                if (!carrier_is_inactive(lr)) { lte_cc++; lte_bw += atoi(f_bw); }
+                lte_show_bw += lbw;
+                if (!carrier_is_inactive(lr)) { lte_cc++; lte_bw += lbw; }
             }
         }
     }
@@ -5682,13 +5753,17 @@ static int build_kv(struct kv *t, const char *path)
     else if (is_sa)  { total_bw = nr_bw;          total_show_bw = nr_show_bw;               cmode = "5G SA"; }
     else if (is_lte) { total_bw = lte_bw;         total_show_bw = lte_show_bw;              cmode = "4G LTE"; }
     else             { total_bw = 0;              total_show_bw = 0;                         cmode = d.net_type[0] ? d.net_type : "No Service"; }
+    /* " · N MHz" only when a bandwidth is known (SA carriers from the band list have none) */
+    char mhz_all[24] = "", mhz_lte[24] = "";
+    if (total_show_bw > 0) snprintf(mhz_all, sizeof mhz_all, " · %d MHz", total_show_bw);
+    if (lte_show_bw > 0) snprintf(mhz_lte, sizeof mhz_lte, " · %d MHz", lte_show_bw);
     { char cnt[48];
       if (lte_show_cc && nr_show_cc) snprintf(cnt, sizeof cnt, "%d LTE + %d NR 载波", lte_show_cc, nr_show_cc);
       else if (nr_show_cc)           snprintf(cnt, sizeof cnt, "%d NR 载波", nr_show_cc);
       else if (lte_show_cc)          snprintf(cnt, sizeof cnt, "%d LTE 载波", lte_show_cc);
       else                 snprintf(cnt, sizeof cnt, "无载波");
-      snprintf(s_carriers, sizeof s_carriers, "<div class='sec'>%s · %s · %d MHz</div>%s%s",
-               cmode, cnt, total_show_bw, s_nrrows, s_lterows); }
+      snprintf(s_carriers, sizeof s_carriers, "<div class='sec'>%s · %s%s</div>%s%s",
+               cmode, cnt, mhz_all, s_nrrows, s_lterows); }
     const char *hsr_card_cls = d.hsr ? " hsrmode" : "";
     const char *hsr_mode_note = d.hsr ? "<div class='hsrmode-note'>高铁模式</div>" : "";
     if ((is_endc || is_nsa) && s_nrrows[0] && s_lterows[0]) {
@@ -5697,15 +5772,15 @@ static int build_kv(struct kv *t, const char *path)
                  "<div class='title'>%s <span class='sub'>%s</span>"
                  "<span class='qa'><b>QCI %s</b><br>AMBR %s</span></div>"
                  "%s"
-                 "<div class='sec'>%s · %d LTE + %d NR 载波 · %d MHz</div>"
+                 "<div class='sec'>%s · %d LTE + %d NR 载波%s</div>"
                  "<div class='ctitle'>NR</div>%s"
                  "</div>",
                  hsr_card_cls, s_oper, d.net_type, s_qci, s_ambr, hsr_mode_note,
-                 cmode, lte_show_cc, nr_show_cc, total_show_bw, s_nrrows);
+                 cmode, lte_show_cc, nr_show_cc, mhz_all, s_nrrows);
         snprintf(s_lte_block, sizeof s_lte_block,
                  "<div class='card'><div class='ctitle'>LTE</div>"
-                 "<div class='sec'>%d LTE 载波 · %d MHz</div>%s</div>",
-                 lte_show_cc, lte_show_bw, s_lterows);
+                 "<div class='sec'>%d LTE 载波%s</div>%s</div>",
+                 lte_show_cc, mhz_lte, s_lterows);
         snprintf(s_sigcards, sizeof s_sigcards, "%s%s", s_nr_block, s_lte_block);
     } else {
         snprintf(s_sigcards, sizeof s_sigcards,
@@ -6206,6 +6281,7 @@ static int build_kv(struct kv *t, const char *path)
                               "<div class='tfline'><div class='srow'><span><span class='chip %s'>%s</span>"
                               "<span class='tfu'>%s</span></span><span class='sval'>%s</span></div>",
                               chip, ln_id[line], used, sval);
+                if (o >= (int)sizeof s_tfcards) break;
                 if (line == 0 && !d.sim_dual) {       /* one SIM slot: nothing to switch */
                     o += snprintf(s_tfcards + o, sizeof s_tfcards - o, "</div>");
                     continue;
@@ -6220,6 +6296,7 @@ static int build_kv(struct kv *t, const char *path)
                     if (!strcmp(g_tfcard_arm, key0)) { snprintf(lab0, sizeof lab0, "再点一次"); snprintf(cls0, sizeof cls0, " seg-arm"); }
                     if (!strcmp(g_tfcard_arm, key1)) { snprintf(lab1, sizeof lab1, "再点一次"); snprintf(cls1, sizeof cls1, " seg-arm"); }
                 }
+                if (o >= (int)sizeof s_tfcards) break;
                 if (g_tfcard_dis[line])
                     o += snprintf(s_tfcards + o, sizeof s_tfcards - o,
                                   "<div class='seg seg2 seg-dis'><span class='segc%s'>%s</span><span class='segc%s'>%s</span></div></div>",
@@ -6399,6 +6476,12 @@ static int build_kv(struct kv *t, const char *path)
         otahint = "<span class=\"hf\">正在更新</span>";
         snprintf(s_otacard, sizeof s_otacard, "<div class=\"card resetbtn2\">%s</div>",
                  !strcmp(d.ota_state, "installing") ? "正在安装新固件" : "正在下载新固件");
+    } else if (!strcmp(d.ota_state, "available") && d.ota_wipe) {
+        /* another channel / kernel line: the settings are not kept, and the updater installs it only when that is
+         * confirmed on the web page (rpcd update refuses it without confirm_wipe) - no button here */
+        otahint = "<span class=\"hf\">有新固件</span>";
+        snprintf(s_otacard, sizeof s_otacard, "<div class=\"card resetbtn2\">新固件 %.24s<br>请前往网页端确认更新</div>",
+                 !strncmp(d.ota_new, "mu5250-openwrt-", 15) ? d.ota_new + 15 : d.ota_new);
     } else if (!strcmp(d.ota_state, "available")) {
         otahint = "<span class=\"hf\">有新固件</span>";
         if (now_ms < g_ota_confirm_until)
@@ -6407,6 +6490,7 @@ static int build_kv(struct kv *t, const char *path)
             snprintf(s_otacard, sizeof s_otacard, "<a href=\"act:otaupdate\" class=\"card resetbtn2\">新固件 %.24s · 点按更新</a>",
                      !strncmp(d.ota_new, "mu5250-openwrt-", 15) ? d.ota_new + 15 : d.ota_new);
     }
+    g_ota_wipe = d.ota_wipe;
 #endif
     t[i++] = (struct kv){ "OTAHINT", otahint };
     t[i++] = (struct kv){ "OTACARD", s_otacard };
@@ -6414,7 +6498,10 @@ static int build_kv(struct kv *t, const char *path)
     /* plain OpenWrt: this month's traffic on the home page, the SIM page, writing a message */
     static char s_usedlab[16], s_simhint[96], s_simtitle[48], s_simdots[640], s_simmsg[96], s_simpad[2400];
     static char s_cmpnum[64], s_cmptext[1100], s_kbd[4200], s_smsnew[160];
+    /* today's traffic beside this month's, in the same card (u60pro-cell r38); a service without it: the card as before */
+    static char s_factcls[8], s_todayfact[160];
     snprintf(s_usedlab, sizeof s_usedlab, "本次已用");
+    s_factcls[0] = s_todayfact[0] = 0;
     s_simhint[0] = s_simtitle[0] = s_simdots[0] = s_simmsg[0] = s_simpad[0] = 0;
     s_cmpnum[0] = s_cmptext[0] = s_kbd[0] = s_smsnew[0] = 0;
 #ifdef DEVUI_PLAIN_OPENWRT
@@ -6426,6 +6513,13 @@ static int build_kv(struct kv *t, const char *path)
         for (int k = 0; k < 3; k++) {
             if (b[k] >= 1073741824.0) snprintf(o[k], 16, "%.2f GB", b[k] / 1073741824.0);
             else                      snprintf(o[k], 16, "%.1f MB", b[k] / 1048576.0);
+        }
+        if (d.usage_today_ok) {
+            char tb[16];
+            fmt_day_bytes(tb, sizeof tb, d.usage_today_rx + d.usage_today_tx);
+            snprintf(s_factcls, sizeof s_factcls, " f2");
+            snprintf(s_todayfact, sizeof s_todayfact,
+                     "<td class='fcol fday'><span class='fk'>本日已用</span><span class='fv'>%s</span></td>", tb);
         }
     }
     snprintf(s_smsnew, sizeof s_smsnew, "<a href='act:smsnew' class='card cmpbtn'><span class='acc'>写短信</span></a>");
@@ -6566,6 +6660,8 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "HOMESIM", s_homesim };
     t[i++] = (struct kv){ "CCSIM", s_ccsim };
     t[i++] = (struct kv){ "USEDLABEL", s_usedlab };
+    t[i++] = (struct kv){ "FACTCLS", s_factcls };
+    t[i++] = (struct kv){ "TODAYFACT", s_todayfact };
     t[i++] = (struct kv){ "SIMHINT", s_simhint };
     t[i++] = (struct kv){ "SIMTITLE", s_simtitle };
     t[i++] = (struct kv){ "SIMDOTS", s_simdots };
@@ -6631,6 +6727,8 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "STFUNCTIONTILE", speedtest_function_tile_html() };
     t[i++] = (struct kv){ "CUSTOMFUNCTIONTILES", custom_function_tiles_html() };
     t[i++] = (struct kv){ "SIGADVSTATE", s_sigadvstate };
+    t[i++] = (struct kv){ "SIGADVCARD", sig_settings_card_html(s_sigadvstate) };
+    t[i++] = (struct kv){ "SIGFUNCTIONTILE", sig_function_tile_html() };
     t[i++] = (struct kv){ "MEMDETAIL", s_memdet }; t[i++] = (struct kv){ "UPSHORT", s_upshort };
     t[i++] = (struct kv){ "CHGV", s_chgv };       t[i++] = (struct kv){ "CHGI", s_chgi };
     t[i++] = (struct kv){ "BATV", s_batv };       t[i++] = (struct kv){ "BATI", s_bati };
@@ -7286,6 +7384,29 @@ static void live_stop(void)
  * the top (from_top) or the bottom edge, `under` stays put beneath it. */
 #define SHEET_SLIDE_MS 220
 
+/* One frame of a sheet over the page, into g_next: the status bar (rows
+ * 0..DEVUI_EXT_STATUSBAR_H) stays put, taken from `bar` (the frame on screen
+ * when the slide began), and only the rows under it move, as in a page swipe
+ * (compose_frame) and the edge swipe back (back_draw).  vis (0..H) is how far
+ * the sheet is in, scaled to the content rows.  The control center (from_top)
+ * comes down from under the status bar, the SMS list up from the bottom edge;
+ * the sheet's own status bar never moves with it (it showed as a second status
+ * bar inside the screen while the SMS list was pulled up). */
+static void sheet_compose(drm_disp_t *d, const uint16_t *over, const uint16_t *under, const uint16_t *bar,
+                          int from_top, int vis)
+{
+    const int H = d->height, S = DEVUI_EXT_STATUSBAR_H, C = H - S;
+    if (vis < 0) vis = 0;
+    if (vis > H) vis = H;
+    int cv = (vis * C + H / 2) / H;                       /* content rows of the sheet on screen */
+    for (int r = 0; r < H; r++) {
+        uint16_t *row = &g_next[(size_t)r * d->width];
+        if (r < S)                                    slide_row(d, bar, r, r, row);
+        else if (from_top ? r < S + cv : r >= H - cv) slide_row(d, over, from_top ? r + C - cv : r - (H - cv) + S, r, row);
+        else                                          slide_row(d, under, r, r, row);
+    }
+}
+
 static void sheet_slide(drm_disp_t *d, const uint16_t *over, const uint16_t *under, int from_top, int opening)
 {
     const int H = d->height;
@@ -7297,12 +7418,9 @@ static void sheet_slide(drm_disp_t *d, const uint16_t *over, const uint16_t *und
         if (t > 1.f) t = 1.f;
         int vis = (int)(H * (1.f - (1.f - t) * (1.f - t) * (1.f - t)) + .5f);
         if (!opening) vis = H - vis;                          /* visible rows of `over` */
-        for (int r = 0; r < H; r++) {
-            int in_over = from_top ? r < vis : r >= H - vis;
-            uint16_t *row = &g_next[(size_t)r * d->width];
-            if (in_over) slide_row(d, over, from_top ? r + H - vis : r - (H - vis), r, row);
-            else         slide_row(d, under, r, r, row);
-        }
+        /* the status bar of the frame it began on, and on the last frame the one it ends on (the slide ends on
+         * the rendered frame, nothing draws it again) */
+        sheet_compose(d, over, under, (t >= 1.f) == opening ? over : under, from_top, vis);
         next_show(d, 0, H - 1);
         if (t >= 1.f) break;
     }
@@ -7391,12 +7509,7 @@ static void sheet_pull_draw(drm_disp_t *d, int vis)
     const uint16_t *over = g_pull.closing ? g_slide_a : g_slide_b;
     const uint16_t *under = g_pull.closing ? g_slide_b : g_slide_a;
     if (d->width * H > 320 * 480) return;
-    for (int r = 0; r < H; r++) {
-        int in_over = g_pull.from_top ? r < vis : r >= H - vis;
-        uint16_t *row = &g_next[(size_t)r * d->width];
-        if (in_over) slide_row(d, over, g_pull.from_top ? r + H - vis : r - (H - vis), r, row);
-        else         slide_row(d, under, r, r, row);
-    }
+    sheet_compose(d, over, under, g_slide_a, g_pull.from_top, vis);   /* the status bar of the frame the pull began on */
     next_show(d, 0, H - 1);
     g_pull.vis = vis;
 }
@@ -7585,6 +7698,42 @@ static void back_pull_end(drm_disp_t *d, int dx, int quick)
 static void capture_fb(drm_disp_t *d);   /* fwd: fb snapshot for modal overlay */
 static void render_sms_overlay(drm_disp_t *d, int restore_background);
 
+/* Locking (screen off, the idle minute, the power key, start) leaves nothing
+ * half open: a message dialog, a band / signal dialog, a pulled sheet, the home
+ * speed test, an armed delete / power / restart tap.  An overlay replaces the
+ * document taps go to (html_view_render_overlay), so one left open over the
+ * locked preview or the PIN pad hid "长按解锁" and took the pad's taps: the
+ * screen looked frozen.  An ordinary subpage stays and comes back on unlock. */
+static void enter_lock(int setup)
+{
+    g_lock_state = setup ? 2 : 1;
+    g_lock_hold = 0;
+    g_pin_entry[0] = 0; g_lock_err = 0; g_scroll = 0;
+    g_modal = 0;
+    g_sms_open = -1;
+    g_sms_scroll = g_sms_scroll_max = 0;
+#ifdef DEVUI_PLAIN_OPENWRT
+    g_sms_del_armed = -1;
+    g_sms_del_until = 0;
+#endif
+    g_pwr_confirm = 0;
+    g_ota_confirm_until = 0;
+    g_st_home_open = 0;
+#ifdef DEVUI_PLAIN_OPENWRT
+    g_tfcard_arm[0] = 0;            /* TOPFLOW: an armed card switch / aggregation tap */
+    g_tfcard_arm_until = 0;
+#endif
+    g_agg_armed_until = 0;
+    if (g_sheet) subpage_close();   /* a pulled sheet goes back where it came from */
+    g_pull.active = 0;
+    g_back.active = 0;
+    invalidate_render_html_cache();
+}
+
+/* No dialog is ever drawn over, or takes the taps of, the lock screen. */
+static int modal_visible(void)      { return !g_lock_state && g_modal && (SIG_SETTINGS || g_modal != 4); }
+static int sms_dialog_visible(void) { return !g_lock_state && g_sms_open >= 0; }
+
 static void maybe_dump_fb(drm_disp_t *d)
 {
     if (access("/tmp/u60-dumpfb", F_OK) != 0) return;
@@ -7604,7 +7753,7 @@ static void live_render(const char *path);
 
 static void render(drm_disp_t *disp, const char *path)
 {
-    if (g_live_run && !g_render_quiet && !g_modal && g_sms_open < 0) { live_render(path); return; }
+    if (g_live_run && !g_render_quiet && !modal_visible() && !sms_dialog_visible()) { live_render(path); return; }
     tx_wait();
     g_scrollbuf_ok = 0;   /* the page may have changed: scroll from a fresh buffer */
     const char *html = page_html(path);
@@ -7664,11 +7813,11 @@ static void render(drm_disp_t *disp, const char *path)
     if (g_lock_state == 1) draw_lock_icon();   /* locked preview: lock glyph */
     int H = disp->height, maxs = g_page_h - H;
     (void)maxs;
-    if (g_modal) {                                    /* dim page + second-level dialog */
+    if (modal_visible()) {                            /* dim page + second-level dialog */
         html_view_fill_rect(0, 28, disp->width, H - 28, 0, 0, 0, 150);
         capture_fb(disp);                             /* snapshot page+dim for fast modal refresh */
         html_view_render_overlay(modal_html());
-    } else if (g_sms_open >= 0) {                     /* dim page + SMS detail dialog */
+    } else if (sms_dialog_visible()) {                /* dim page + SMS detail dialog */
         html_view_fill_rect(0, 28, disp->width, H - 28, 0, 0, 0, 150);
         capture_fb(disp);
         render_sms_overlay(disp, 0);
@@ -7806,7 +7955,7 @@ static void live_render(const char *path)
 static void prep_current(const drm_disp_t *d, uint16_t *buf)
 {
     const int W = d->width, H = d->height;
-    if (g_modal || g_sms_open >= 0 || g_toast[0] || W * H > 320 * 480) {
+    if (modal_visible() || sms_dialog_visible() || g_toast[0] || W * H > 320 * 480) {
         html_view_set_scroll(g_scroll);
         render_page_to_pair_buf(buf, g_pages[g_cur], page_html(g_pages[g_cur]), g_scroll);
         return;
@@ -8053,7 +8202,10 @@ static void handle_modal_tap(drm_disp_t *disp, int x, int y, uint32_t now,
     if (g_modal == 4) {
         if (strncmp(act, "act:", 4)) return;
         const char *a = act + 4;
-        if (!strcmp(a, "sigread")) {
+        if (!SIG_SETTINGS && (!strcmp(a, "sigread") || !strcmp(a, "sigparse"))) {
+            g_modal = 0;                 /* never opened there (modal_for); nothing to switch */
+            *need_render = 1;
+        } else if (!strcmp(a, "sigread")) {
             g_sig_read = !g_sig_read;
             (void)datad_set_signal_read(g_sig_read);
             signal_async_publish(NULL, 0);
@@ -8260,23 +8412,38 @@ static void als_poll(uint32_t now)
  * then the backlight).  DEVUI_PANEL_SLEEP: 0 the old way (backlight off, a black
  * frame, panel and touch awake); 1 (the default) the touch controller asleep and
  * the panel awake (lights as fast as before: DPMS on alone takes ~0.67 s in the
- * panel driver, 12-01); 2 the panel asleep as well.  Without ts_suspend the
- * panel stays awake. */
+ * panel driver, 12-01); 2 the panel asleep as well.  Without ts_suspend (6.12:
+ * no sitronix driver) the touch screen's own input device is inhibited instead,
+ * the panel awake as on 5.15 (DEVUI_PANEL_DPMS=1 or DEVUI_PANEL_SLEEP=2 for DPMS
+ * off)
+ * (/sys/class/input/eventN/device/inhibited of the device touch_input opened: 1
+ * dark, 0 lit - only that device, never the keys); with neither the panel stays
+ * awake. */
 static int  g_panel_sleep = -1;       /* -1: not decided yet; 0 none, 1 touch, 2 touch + panel */
 static int  g_panel_asleep;
 static char g_ts_suspend[192];
+static char g_touch_inhibit[96];      /* the touch device's inhibited (touch_input, main loop) */
+static int  g_panel_dpms_auto;        /* 2 asked by DEVUI_PANEL_DPMS=1 without the sitronix driver (not DEVUI_PANEL_SLEEP) */
 static void panel_sleep_init(void)
 {
     const char *e = getenv("DEVUI_PANEL_SLEEP");
+    int have_ts = 0;
     glob_t g;
-    g_panel_sleep = (e && e[0] >= '0' && e[0] <= '2') ? e[0] - '0' : 1;
     g_ts_suspend[0] = 0;
     if (glob("/sys/bus/i2c/devices/*/sitronix_ts_i2c.*/ts_suspend", 0, NULL, &g) == 0) {
-        if (g.gl_pathc > 0) snprintf(g_ts_suspend, sizeof g_ts_suspend, "%s", g.gl_pathv[0]);
+        if (g.gl_pathc > 0) { snprintf(g_ts_suspend, sizeof g_ts_suspend, "%s", g.gl_pathv[0]); have_ts = 1; }
         globfree(&g);
     }
-    if (g_panel_sleep && !g_ts_suspend[0]) {
-        fprintf(stderr, "panel: no touch ts_suspend, the panel stays awake while dark\n");
+    /* panel_policy.h: 1 with the sitronix driver (5.15) and without it (6.12: inhibited, the panel awake) */
+    g_panel_sleep = panel_sleep_mode(e, getenv("DEVUI_PANEL_DPMS"), have_ts, g_touch_inhibit[0] != 0);
+    g_panel_dpms_auto = !have_ts && g_panel_sleep == 2 && !(e && e[0] >= '0' && e[0] <= '2');
+    if (!have_ts && g_touch_inhibit[0]) {
+        snprintf(g_ts_suspend, sizeof g_ts_suspend, "%s", g_touch_inhibit);
+        fprintf(stderr, "panel: no touch ts_suspend, the touch input %s is inhibited while dark%s\n", g_ts_suspend,
+                g_panel_sleep == 2 ? ", the panel DPMS off" : "");
+    }
+    if (!g_ts_suspend[0]) {
+        if (g_panel_sleep) fprintf(stderr, "panel: no touch ts_suspend, the panel stays awake while dark\n");
         g_panel_sleep = 0;
     }
 }
@@ -8311,7 +8478,17 @@ static void panel_power(drm_disp_t *d, int on)
     if (!on && !g_panel_asleep) {
         ts_wake_join();
         if (ts_suspend_write(1) != 0) { fprintf(stderr, "panel: ts_suspend 1 failed, the panel stays awake\n"); return; }
-        if (g_panel_sleep == 2 && drm_disp_dpms(d, 0) != 0) { (void)ts_suspend_write(0); return; }
+        if (g_panel_sleep == 2 && drm_disp_dpms(d, 0) != 0) {
+            if (g_panel_dpms_auto) {
+                /* DEVUI_PANEL_DPMS=1 and the panel refuses DPMS off: touch only from now on */
+                fprintf(stderr, "panel: DPMS off refused, the panel stays awake while dark (touch input inhibited)\n");
+                g_panel_sleep = 1;
+                g_panel_dpms_auto = 0;
+            } else {
+                (void)ts_suspend_write(0);
+                return;
+            }
+        }
         g_panel_asleep = 1;
     } else if (on && g_panel_asleep) {
         if (g_panel_sleep == 2) (void)drm_disp_dpms(d, 1);
@@ -8340,6 +8517,7 @@ static void screen_off(drm_disp_t *d)
  * (inotify on /tmp), the external display socket, or the timeout, instead of
  * waking every 30 ms. */
 static int g_wake_ifd = -2;
+static int g_wake_event;   /* something was written in /tmp while dark: the wake file is looked at at once */
 static void dark_wait(key_input_t *k, int ext_fd, int timeout_ms)
 {
     struct pollfd p[3];
@@ -8358,7 +8536,7 @@ static void dark_wait(key_input_t *k, int ext_fd, int timeout_ms)
     if (g_wake_ifd < 0 && timeout_ms > 150) timeout_ms = 150;   /* the wake file is looked at by the loop */
     if (poll(p, (nfds_t)n, timeout_ms) > 0 && g_wake_ifd >= 0) {
         char buf[1024];
-        while (read(g_wake_ifd, buf, sizeof buf) > 0) {}
+        while (read(g_wake_ifd, buf, sizeof buf) > 0) g_wake_event = 1;
     }
 }
 /* Screen on: render, then "warm up" the command-mode panel with a few more
@@ -8368,9 +8546,17 @@ static void dark_wait(key_input_t *k, int ext_fd, int timeout_ms)
 #define SCREEN_ON_WARM_PUSHES 2
 static void screen_warm_up(drm_disp_t *d)
 {
+    int rc = 0;
     panel_power(d, 1);
     for (int k = 0; k < SCREEN_ON_WARM_PUSHES; k++)
-        drm_disp_dirty(d, 0, 0, d->width - 1, d->height - 1);
+        rc = drm_disp_dirty(d, 0, 0, d->width - 1, d->height - 1);
+    /* the last push refused or as slow as the QPIC's BAM timeout (r103 dmesg: qpic_lcdc_send_pkt_bam timeout 0): the
+     * panel may still hold the black frame of going dark, so once more before the backlight comes up */
+    if (rc != 0) {
+        fprintf(stderr, "screen on: frame push %s, sent again\n", rc < 0 ? "refused" : "timed out");
+        if (drm_disp_dirty(d, 0, 0, d->width - 1, d->height - 1) != 0)
+            fprintf(stderr, "screen on: frame push failed again\n");
+    }
 }
 
 static void screen_on(drm_disp_t *d, const char *path)
@@ -8415,6 +8601,7 @@ int main(void)
     touch_input_t touch;
     long long touch_dir_stamp = file_mtime_ns("/dev/input");   /* taken first: a device added from here on changes it */
     int touch_ok = touch_input_init(&touch, disp.width, disp.height) == 0;
+    if (touch_ok) snprintf(g_touch_inhibit, sizeof g_touch_inhibit, "%s", touch.inhibit_path);
     key_input_t key;     key_input_init(&key);
     backlight_init();
     (void)data_backend_init();
@@ -8524,6 +8711,9 @@ int main(void)
                     if (touch_input_init(&touch, W, H) == 0) {
                         touch.rot180 = g_panel_rot;
                         fprintf(stderr, "touch: found after start\n");
+                        /* the dark-screen touch handling decided without it: decided again (not while asleep) */
+                        snprintf(g_touch_inhibit, sizeof g_touch_inhibit, "%s", touch.inhibit_path);
+                        if (!g_panel_asleep && !g_ts_wake_running && g_panel_sleep == 0 && g_touch_inhibit[0]) g_panel_sleep = -1;
                     }
                 }
             }
@@ -8589,6 +8779,7 @@ int main(void)
                 screen_off(&disp);
                 if (!g_charge_boot) {
                     if (ext_ok) devui_ext_deactivate(&ext);
+                    menu = 0;
                     enter_lock(0);   /* power key locks the screen */
                 }
             } else {
@@ -8677,8 +8868,11 @@ int main(void)
              * shell without touching the power key: /tmp/u60-wake lights the screen as a short press does and
              * draws the page again; with "unlock" in it a screen locked without a PIN is unlocked as well. */
             static uint32_t wake_chk;
-            if (now - wake_chk >= 150) {
+            /* a write in /tmp seen while dark is looked at at once: the 150 ms step skipped a wake file written right
+             * after another file and left it for the next dark wait (up to 5 s) */
+            if (g_wake_event || now - wake_chk >= 150) {
                 FILE *wf;
+                g_wake_event = 0;
                 wake_chk = now;
                 if ((wf = fopen("/tmp/u60-wake", "r")) != NULL) {
                     char buf[128] = "";
@@ -8715,6 +8909,7 @@ int main(void)
                             screen_off(&disp);
                             if (!g_charge_boot) {
                                 if (ext_ok) devui_ext_deactivate(&ext);
+                                menu = 0;
                                 enter_lock(0);
                             }
                         }
@@ -8726,6 +8921,21 @@ int main(void)
                             else screen_on(&disp, g_charge_boot ? NULL : CUR_PATH);
                         } else need_render = 1;
                     }
+                }
+            }
+        }
+        {   /* The backlight lit by someone else while this program is dark (u60pro-hw r23 and older with screen.manager hwd,
+             * a shell): the panel holds the black frame left going dark (5.15 r103: lit, grey and empty for 69 s), so the
+             * page is drawn and the screen taken as lit.  Looked at on dark wake-ups, at most once a second (the dark
+             * wait is 5 s at most, 0.5 s in power-off charging). */
+            static uint32_t bl_chk;
+            if (!backlight_is_on() && now - bl_chk >= 1000) {
+                bl_chk = now;
+                if (backlight_hw_level() > 0) {
+                    fprintf(stderr, "backlight lit from outside while dark (%d): drawing the page\n", backlight_hw_level());
+                    last_act = now;
+                    if (!g_charge_boot && ext_ok && devui_ext_active(&ext) && !g_lock_state) screen_on_ext(&disp, &ext);
+                    else screen_on(&disp, g_charge_boot ? NULL : CUR_PATH);
                 }
             }
         }
@@ -8878,7 +9088,7 @@ int main(void)
             }
             dragging = 0; drag_dir = 0; scroll_dir = 0; sliding = 0; segging = 0;
             scroll_inertia = 0; scroll_track_valid = 0; scroll_v = 0.0f;
-        } else if (g_sms_open >= 0) {
+        } else if (sms_dialog_visible()) {
             if (pressed && !prev_press) {
                 down_x = x;
                 down_y = y;
@@ -8944,7 +9154,7 @@ int main(void)
                     }
                 }
             }
-        } else if (g_modal) {
+        } else if (modal_visible()) {
             /* second-level band-lock dialog: tap only (level-1 is disabled) */
             if (pressed && !prev_press) {
                 down_x = x;
@@ -9310,7 +9520,11 @@ int main(void)
                             goto action_done;
                         }
                         if (!strcmp(a, "otaupdate")) {    /* installs and restarts at once: asked twice */
-                            if (now < g_ota_confirm_until) {
+                            if (g_ota_wipe) {             /* a page drawn before the offer changed: web page only */
+                                snprintf(g_toast, sizeof g_toast, "请前往网页端确认更新");
+                                g_toast_until = now + 4000;
+                                g_ota_confirm_until = 0;
+                            } else if (now < g_ota_confirm_until) {
                                 datad_control_async("ota.update", NULL, NULL);
                                 g_ota_confirm_until = 0;
                                 g_ota_hold_until = now + 8000;
@@ -9914,9 +10128,7 @@ int main(void)
                             snprintf(g_toast, sizeof g_toast, "网络模式已切换"); g_toast_until = now + 1600;
                         }
                         else if (!strncmp(a, "openmodal:", 10)) {   /* open band-lock dialog */
-                            const char *r = a + 10;
-                            if (!strcmp(r, "sig")) g_modal = 4;
-                            else g_modal = !strcmp(r, "sa") ? 1 : !strcmp(r, "nsa") ? 2 : 3;
+                            g_modal = modal_for(a + 10);
                             need_render = 1;
                         }
                         else if (!strncmp(a, "sms:", 4)) {   /* open SMS detail + mark read */
@@ -10005,6 +10217,7 @@ action_done:
         if (g_autooff_ms > 0 && backlight_is_on() && now - last_act >= (uint32_t)g_autooff_ms) {
             screen_off(&disp);
             if (ext_ok) devui_ext_deactivate(&ext);
+            menu = 0;
             enter_lock(0);
         }
         /* never sleeping: still lock after a minute untouched */
@@ -10100,7 +10313,7 @@ action_done:
         int live_ok = g_wp_live && html_view_live_frames() > 0 && backlight_is_on() && !pressed &&
                       !dragging && !scroll_inertia && !sliding && !segging && !edge_pull && !back_pull &&
                       !g_pull.active && now - last_act >= TOUCH_QUIET_MS && !(ext_ok && devui_ext_active(&ext)) &&
-                      !menu && !g_modal && g_sms_open < 0 && !g_scroll &&
+                      !menu && !modal_visible() && !sms_dialog_visible() && !g_scroll &&
                       (g_lock_state == 1 || (g_wp_live == 2 && !g_lock_state && !g_subpage[0] && g_cur == 0));
         selfcheck_stage("live");
         if (!live_ok) live_stop();

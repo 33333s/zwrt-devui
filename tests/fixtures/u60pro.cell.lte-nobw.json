@@ -1,0 +1,2 @@
+{"connected":false,"registration":"registered","operator":"CMHK","mcc":454,"mnc":12,"rat":"4G","mode":"LTE","bars":3,"band":"B3","ca":["B3"],
+ "lte":{"band":"B3","rsrp":-88,"rsrq":-9,"rssi":-60,"sinr":12.5,"pci":211,"arfcn":1300}}

@@ -31,8 +31,12 @@ typedef struct {
 /* Returns 0 on success, negative errno-style code on failure. */
 int  drm_disp_init(drm_disp_t *d);
 
-/* Push the given rectangle (inclusive coords, framebuffer space) to the panel. */
-void drm_disp_dirty(drm_disp_t *d, int x1, int y1, int x2, int y2);
+/* Push the given rectangle (inclusive coords, framebuffer space) to the panel.
+ * 0: sent; -1: DIRTYFB refused (other than not implemented); 1: it took 300 ms
+ * or more - the U60's QPIC driver logs "qpic_lcdc_send_pkt_bam timeout" after
+ * 400 ms and still answers 0 (its send result is dropped), so the time is the
+ * only sign that the frame may not have reached the panel. */
+int  drm_disp_dirty(drm_disp_t *d, int x1, int y1, int x2, int y2);
 
 /* Push the rows within [y1, y2] that differ from what the panel shows, and
  * nothing at all when the frame is unchanged (on the U60 each DIRTYFB costs a

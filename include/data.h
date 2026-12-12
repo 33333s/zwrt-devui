@@ -184,8 +184,11 @@ typedef struct {
 
     /* plain OpenWrt: the firmware updater (u60pro.ota). ota_state is "" where there is none, else idle, checking,
      * available, downloading, installing, installed, rebooting or error; ota_new names the update on offer and
-     * ota_pending the build that is installed and waits for a restart ("" for none). */
+     * ota_pending the build that is installed and waits for a restart ("" for none). ota_wipe: the update on offer
+     * does not keep the settings (available.wipe_config: another channel / kernel line) - the updater installs it
+     * only when confirmed on the web page, so the screen does not offer it. */
     char ota_state[16], ota_new[48], ota_pending[32];
+    int ota_wipe;
 
     /* plain OpenWrt, the modem service: the SIM ("" where unknown, else ready, pin, puk, blocked, absent, error,
      * illegal or busy) with its tries left (-1: unknown), and this month's traffic in bytes (usage_ok 0: none) */
@@ -195,6 +198,9 @@ typedef struct {
     int  usage_ok;
     double usage_rx, usage_tx;
     char usage_since[12];
+    /* today's traffic in bytes (u60pro-cell r38: usage.today_rx / today_tx); usage_today_ok 0: the service has none */
+    int  usage_today_ok;
+    double usage_today_rx, usage_today_tx;
 } devui_data_t;
 
 /* Start the backend transport and seed the first visible snapshot if available. */

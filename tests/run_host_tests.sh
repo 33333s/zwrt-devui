@@ -18,6 +18,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# the supply names (5.15 battery / usb, 6.12 qcom-battmgr-*) and what sleeps while dark
+${CC:-cc} -std=c11 -O1 -Wall -Wextra -Wno-unused-parameter -Werror -D_GNU_SOURCE -I"$ROOT/include" \
+    "$ROOT/tests/psy_panel_test.c" -o "$WORK/psy_panel_test"
+"$WORK/psy_panel_test"
+
 ${CC:-cc} -std=c11 -O1 -Wall -Wextra -Wno-unused-parameter -Werror -D_GNU_SOURCE \
     -DDEVUI_BACKEND_PORT="$PORT" -I"$ROOT/include" -pthread \
     "$ROOT/src/data.c" "$ROOT/src/json.c" "$ROOT/tests/datad_client_test.c" \
@@ -56,7 +61,7 @@ ${CC:-cc} -std=c11 -O1 -Wall -Wextra -Wno-unused-parameter -Werror -D_GNU_SOURCE
 printf '%s
 ' "$(($(date +%s) + 3600)) 02:11:22:33:44:55 192.168.25.120 phone *"     "$(($(date +%s) + 3600)) 02:11:22:33:44:56 192.168.25.121 laptop 01:02:11:22:33:44:56"     "$(($(date +%s) + 3600)) 02:11:22:33:44:57 192.168.25.122 * *" > "$WORK/dhcp.leases"
 : > "$WORK/ubus.log"
-(cd "$WORK" && DEVUI_UBUS="$ROOT/tests/mock_ubus.sh" DEVUI_UCI="$ROOT/tests/mock_uci.sh"     DEVUI_DHCP_LEASES="$WORK/dhcp.leases" MOCK_LOG="$WORK/ubus.log" MOCK_STATE="$WORK/ubus.state" TEST_DIR="$ROOT/tests"     MOCK_UCI="$WORK/uci.set" DEVUI_UBUS_WIFI_MS=300 DEVUI_POWEROFF=true ./ubus_backend_test)
+(cd "$WORK" && DEVUI_UBUS="$ROOT/tests/mock_ubus.sh" DEVUI_UCI="$ROOT/tests/mock_uci.sh"     DEVUI_DHCP_LEASES="$WORK/dhcp.leases" MOCK_LOG="$WORK/ubus.log" MOCK_STATE="$WORK/ubus.state" TEST_DIR="$ROOT/tests"     MOCK_UCI="$WORK/uci.set" DEVUI_UBUS_WIFI_MS=300 DEVUI_POWEROFF=true DEVUI_SMS_RETRY_MS=50 ./ubus_backend_test)
 
 # The ubus backend on a TOPFLOW (MU5252): the model file, the topflow object, its commands.
 ${CC:-cc} -std=c11 -O1 -Wall -Wextra -Wno-unused-parameter -Werror -D_GNU_SOURCE -I"$ROOT/include" -pthread \

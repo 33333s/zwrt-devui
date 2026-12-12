@@ -1,0 +1,3 @@
+{"connected":false,"registration":"registered","operator":"CMHK","mcc":454,"mnc":12,"rat":"5G","mode":"SA","bars":3,"band":"n78","ca":["n78"],
+ "nr":{"band":"n78","rsrp":-92,"rsrq":-11,"sinr":10.0,"pci":428,"arfcn":627264,
+  "carriers":[{"band":"n78","arfcn":627264,"primary":true,"pci":428,"rsrp":-92,"sinr":10.0}]}}
