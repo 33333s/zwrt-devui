@@ -373,11 +373,14 @@ static char g_dhcp_pool[80];
  * linger after a device leaves, so the device list filters against this (live
  * station dump) to match the vendor's "only connected" behavior. */
 static char g_assoc_macs[640];
+static int  g_assoc_known;
 
-/* Is this MAC currently associated to a radio? (case-insensitive substring) */
+/* Is this MAC currently connected (Wi-Fi STA or active wired/USB bridge port)? */
 static int mac_assoc(const char *mac)
 {
-    if (!g_assoc_macs[0] || !mac || !mac[0]) return 1;   /* unknown -> don't hide */
+    if (!mac || !mac[0]) return 0;
+    if (!g_assoc_known) return 1;     /* first sample not yet collected */
+    if (!g_assoc_macs[0]) return 0;   /* known empty: 0 connected devices */
     char lc[24]; int j = 0;
     for (const char *p = mac; *p && j < 23; p++) {
         char c = *p; if (c >= 'A' && c <= 'Z') c += 32; lc[j++] = c;
@@ -447,9 +450,10 @@ static int boot_is_charge_mode(void)
 {
     char mode[64];
 #ifdef DEVUI_PLAIN_OPENWRT
-    /* This system has no power-off charging: it only runs when the device is switched on (the vendor's mode
-     * controller and its state file are not here, and its boot flag is not on the command line). */
-    return 0;
+    {
+        const char *cf = getenv("DEVUI_CHARGE_FILE");
+        return access(cf && cf[0] ? cf : "/var/run/u60pro-charge-mode", F_OK) == 0;
+    }
 #endif
     if (read_mode_main_state(mode, sizeof mode)) {
         if (!strncmp(mode, "mode_power_off_", 15)) return 1;
@@ -623,16 +627,38 @@ static void fmt_speed_c(char *o, size_t n, long bps) {
     else                    snprintf(o, n, "%ldB", bps);
 }
 /* Single speed value with unit, honoring the bit/byte-rate setting (matches the
- * status-bar units): bits=1 -> Mbps/Kbps/bps, bits=0 -> MB/s/KB/s/B/s. */
+ * status-bar units): bits=1 -> bps/Kbps/Mbps/Gbps (SI 1000),
+ * bits=0 -> B/s/KB/s/MB/s/GB/s (binary 1024, matching fmt_bytes). */
 static void fmt_speed_u(char *o, size_t n, long bps, int bits)
 {
-    double v = bps * (bits ? 8.0 : 1.0);
-    const char *unit; double div;
-    if (bits) { if (v >= 1e6) { unit = "Mbps"; div = 1e6; } else if (v >= 1e3) { unit = "Kbps"; div = 1e3; } else { unit = "bps"; div = 1; } }
-    else      { if (v >= 1e6) { unit = "MB/s"; div = 1e6; } else if (v >= 1e3) { unit = "KB/s"; div = 1e3; } else { unit = "B/s"; div = 1; } }
-    double val = v / div;
-    if (val >= 10) snprintf(o, n, "%.0f %s", val, unit);
-    else           snprintf(o, n, "%.1f %s", val, unit);
+    if (bps < 0) bps = 0;
+    if (bits) {
+        double v = bps * 8.0;
+        if (v < 999.5) snprintf(o, n, "%.0f bps", v);
+        else if (v < 999.5e3) {
+            double k = v / 1e3;
+            snprintf(o, n, k >= 10.0 ? "%.0f Kbps" : "%.1f Kbps", k);
+        } else if (v < 999.5e6) {
+            double m = v / 1e6;
+            snprintf(o, n, m >= 10.0 ? "%.0f Mbps" : "%.1f Mbps", m);
+        } else {
+            double g = v / 1e9;
+            snprintf(o, n, g >= 10.0 ? "%.1f Gbps" : "%.2f Gbps", g);
+        }
+    } else {
+        double v = (double)bps;
+        if (v < 1023.5) snprintf(o, n, "%.0f B/s", v);
+        else if (v < 1023.5 * 1024.0) {
+            double k = v / 1024.0;
+            snprintf(o, n, k >= 10.0 ? "%.0f KB/s" : "%.1f KB/s", k);
+        } else if (v < 1023.5 * 1048576.0) {
+            double m = v / 1048576.0;
+            snprintf(o, n, m >= 10.0 ? "%.0f MB/s" : "%.1f MB/s", m);
+        } else {
+            double g = v / 1073741824.0;
+            snprintf(o, n, g >= 10.0 ? "%.1f GB/s" : "%.2f GB/s", g);
+        }
+    }
 }
 
 /* ---- {{key}} template substitution ---- */
@@ -1129,11 +1155,11 @@ static const char *wifi_key_for(const char *ssid)
  * datad ~100 ms and iw / uci / ubus process spawns, so a worker thread collects
  * them every AUX_PERIOD_MS while the screen is on and the UI thread only takes
  * the latest sample. ---- */
-#define AUX_PERIOD_MS 4000
+#define AUX_PERIOD_MS 1500
 #define AUX_CFG_MS    30000
 #define AUX_UCI_MS    60000
 typedef struct {
-    int w0_up, w2_up, psm, usbnet, typec_src, typec_attached;
+    int w0_up, w2_up, psm, usbnet, typec_src, typec_attached, macs_known;
     char pool[80];
     char macs[sizeof g_assoc_macs];
     int state_ok, cfg_ok;           /* replies fetched in this sample */
@@ -1189,15 +1215,35 @@ static void aux_collect(aux_sample_t *a, uint32_t now)
     o += snprintf(cmd + o, sizeof cmd - o,
                   "echo @PS; iw dev wlan0 get power_save 2>/dev/null || iw dev wlan2 get power_save 2>/dev/null;"
                   "echo @ST;");
-    int want_st = 1;
 #ifdef DEVUI_PLAIN_OPENWRT
-    {   /* the driver of this device logs an error for every station dump of an access point without stations:
-         * asked only while the wireless service counts some */
+    /* Query hostapd directly via ctrl sockets: instant, zero kernel dmesg spam, works in MLO & non-MLO */
+    if (access("/var/run/u60wifi/ctrl", X_OK) == 0) {
+        if (access("/var/run/u60wifi/mlo.active", F_OK) == 0 &&
+            access("/usr/libexec/u60pro-wifi/hostapd_cli-mlo", X_OK) == 0) {
+            o += snprintf(cmd + o, sizeof cmd - o,
+                          "/usr/libexec/u60pro-wifi/hostapd_cli-mlo -p /var/run/u60wifi/ctrl -i wlan0 -l 0 list_sta 2>/dev/null;"
+                          "/usr/libexec/u60pro-wifi/hostapd_cli-mlo -p /var/run/u60wifi/ctrl -i wlan0 -l 1 list_sta 2>/dev/null;");
+        } else {
+            for (int i = 0; i < 4; i++) {
+                char sp[64];
+                snprintf(sp, sizeof sp, "/var/run/u60wifi/ctrl/wlan%d", i);
+                if (access(sp, F_OK) == 0)
+                    o += snprintf(cmd + o, sizeof cmd - o,
+                                  "LD_LIBRARY_PATH=/opt/qca/lib /opt/qca/sbin/hostapd_cli -p /var/run/u60wifi/ctrl -i wlan%d list_sta 2>/dev/null;", i);
+            }
+        }
+    } else {
         static devui_data_t live;
-        want_st = data_refresh_live(&live) && live.clients_wifi > 0;
+        int want_st = data_refresh_live(&live) && live.clients_wifi > 0;
+        for (int i = 0; want_st && i < 4; i++) {
+            char path[48];
+            snprintf(path, sizeof path, "/sys/class/net/wlan%d", i);
+            if (access(path, F_OK) == 0)
+                o += snprintf(cmd + o, sizeof cmd - o, "iw dev wlan%d station dump 2>/dev/null;", i);
+        }
     }
-#endif
-    for (int i = 0; want_st && i < 4; i++) {
+#else
+    for (int i = 0; i < 4; i++) {
         char path[48];
         snprintf(path, sizeof path, "/sys/class/net/wlan%d", i);
         if (access(path, F_OK) == 0)
@@ -1205,6 +1251,7 @@ static void aux_collect(aux_sample_t *a, uint32_t now)
     }
     if (!dev_is_tf())   /* the TopFlow has no reverse charging */
         o += snprintf(cmd + o, sizeof cmd - o, "echo @TC; ubus call zwrt_bsp.typec list 2>/dev/null;");
+#endif
     int want_uci = !uci_at || now - uci_at >= AUX_UCI_MS;
     if (want_uci)
         snprintf(cmd + o, sizeof cmd - o,
@@ -1218,7 +1265,11 @@ static void aux_collect(aux_sample_t *a, uint32_t now)
         while (fgets(line, sizeof line, fp)) {
             if (line[0] == '@') { sec = line[1]; continue; }
             if (sec == 'P' && strstr(line, "Power save:")) a->psm = strstr(line, ": on") != NULL;
-            else if (sec == 'S' && !strncmp(line, "Station ", 8)) macs_add(a->macs, sizeof a->macs, line + 8);
+            else if (sec == 'S') {
+                if (!strncmp(line, "Station ", 8)) macs_add(a->macs, sizeof a->macs, line + 8);
+                else if (strlen(line) >= 17 && line[2] == ':' && line[5] == ':' && line[8] == ':' && line[11] == ':' && line[14] == ':')
+                    macs_add(a->macs, sizeof a->macs, line);
+            }
             else if (sec == 'T' && a->typec_src < 0 && strstr(line, "power_role")) {
                 if (strstr(line, "source")) a->typec_src = 1;
                 else if (strstr(line, "sink")) a->typec_src = 0;
@@ -1248,18 +1299,60 @@ static void aux_collect(aux_sample_t *a, uint32_t now)
     }
     snprintf(a->pool, sizeof a->pool, "%s", pool);
 
-    /* ARP-complete entries cover LAN/USB clients (leases alone linger 24h) */
-    FILE *arp = fopen("/proc/net/arp", "r");
-    if (arp) {
-        char line[256], ipa[64], hw[32], flags[16], mac[32];
-        int first = 1;
-        while (fgets(line, sizeof line, arp)) {
-            if (first) { first = 0; continue; }
-            if (sscanf(line, "%63s %31s %15s %31s", ipa, hw, flags, mac) == 4 && strcmp(flags, "0x0"))
-                macs_add(a->macs, sizeof a->macs, mac);
+    /* Wired / USB clients: read br-lan FDB directly and include ONLY non-local MACs on
+     * active (carrier=1) non-wireless bridge ports. Disconnected Wi-Fi clients linger in
+     * /proc/net/arp as 0x2 (STALE) for minutes, so we never pull Wi-Fi ports from ARP/FDB. */
+    int used_fdb = 0;
+    FILE *fdb = fopen("/sys/class/net/br-lan/brforward", "rb");
+    if (fdb) {
+        unsigned char wired_port[256];
+        memset(wired_port, 0, sizeof wired_port);
+        DIR *bd = opendir("/sys/class/net/br-lan/brif");
+        if (bd) {
+            struct dirent *de;
+            while ((de = readdir(bd)) != NULL) {
+                if (de->d_name[0] == '.') continue;
+                char p[160], pb[32];
+                snprintf(p, sizeof p, "/sys/class/net/%s/wireless", de->d_name);
+                if (access(p, F_OK) == 0) continue;   /* wireless port: tracked by hostapd/iw only */
+                snprintf(p, sizeof p, "/sys/class/net/%s/carrier", de->d_name);
+                if (!read_line_file(p, pb, sizeof pb) || pb[0] != '1') continue;
+                snprintf(p, sizeof p, "/sys/class/net/br-lan/brif/%s/port_no", de->d_name);
+                if (read_line_file(p, pb, sizeof pb)) {
+                    unsigned long pn = strtoul(pb, NULL, 0);
+                    if (pn > 0 && pn < 256) wired_port[pn] = 1;
+                }
+            }
+            closedir(bd);
         }
-        fclose(arp);
+        unsigned char ent[16];
+        while (fread(ent, 1, sizeof ent, fdb) == sizeof ent) {
+            int pno = ent[6] | ((int)ent[12] << 8);
+            int is_local = ent[7];
+            if (!is_local && pno > 0 && pno < 256 && wired_port[pno]) {
+                char mac[20];
+                snprintf(mac, sizeof mac, "%02x:%02x:%02x:%02x:%02x:%02x",
+                         ent[0], ent[1], ent[2], ent[3], ent[4], ent[5]);
+                macs_add(a->macs, sizeof a->macs, mac);
+            }
+        }
+        fclose(fdb);
+        used_fdb = 1;
     }
+    if (!used_fdb) {
+        FILE *arp = fopen("/proc/net/arp", "r");
+        if (arp) {
+            char line[256], ipa[64], hw[32], flags[16], mac[32];
+            int first = 1;
+            while (fgets(line, sizeof line, arp)) {
+                if (first) { first = 0; continue; }
+                if (sscanf(line, "%63s %31s %15s %31s", ipa, hw, flags, mac) == 4 && strcmp(flags, "0x0"))
+                    macs_add(a->macs, sizeof a->macs, mac);
+            }
+            fclose(arp);
+        }
+    }
+    a->macs_known = 1;
 }
 
 static void *aux_worker(void *arg)
@@ -1328,6 +1421,7 @@ static void aux_apply(void)
     g_wpsm = a.psm;
     if (a.pool[0]) snprintf(g_dhcp_pool, sizeof g_dhcp_pool, "%s", a.pool);
     snprintf(g_assoc_macs, sizeof g_assoc_macs, "%s", a.macs);
+    if (a.macs_known) g_assoc_known = 1;
     g_usb_net = a.usbnet;
     if (a.typec_src >= 0) g_typec_source = a.typec_src;
     g_typec_attached = a.typec_attached;
@@ -1866,12 +1960,17 @@ static int function_page_open(const char *name)
     return 1;
 }
 
+static char g_toast[48];
+static uint32_t g_toast_until;
+
 static void subpage_close(void)
 {
     g_sheet = 0;
     g_subpage[0] = 0;
     g_subpage_path[0] = 0;
     g_scroll = 0;
+    g_toast[0] = 0;
+    g_toast_until = 0;
 }
 
 static const char *active_page_path(void)
@@ -2690,6 +2789,24 @@ static long     g_sms_del_armed = -1;
 static uint32_t g_sms_del_until;
 static long     g_sms_gone[4];
 static uint32_t g_sms_gone_until[4];
+static long     g_sms_read[8];
+static uint32_t g_sms_read_until[8];
+static void sms_mark_local_read(long id, uint32_t now)
+{
+    for (int i = 0; i < 8; i++)
+        if (g_sms_read[i] == id) { g_sms_read_until[i] = now + 15000; return; }
+    int slot = 0;
+    for (int i = 0; i < 8; i++)
+        if (!g_sms_read[i] || now >= g_sms_read_until[i]) { slot = i; break; }
+    g_sms_read[slot] = id;
+    g_sms_read_until[slot] = now + 15000;
+}
+static int sms_local_read(long id, uint32_t now)
+{
+    for (int i = 0; i < 8; i++)
+        if (g_sms_read[i] == id && now < g_sms_read_until[i]) return 1;
+    return 0;
+}
 static void sms_gone_add(long id, uint32_t now)
 {
     int k = 0;
@@ -2712,6 +2829,8 @@ static uint32_t g_cmp_sending_until;
 static char     g_sim_entry[12], g_sim_puk[12], g_sim_seen[12];
 static int      g_sim_stage;
 static uint32_t g_sim_busy_until;
+static int      g_sim_dual, g_sim_slot, g_simslot_pending;
+static uint32_t g_simslot_until;
 static void sim_entry_clear(void)
 {
     memset(g_sim_entry, 0, sizeof g_sim_entry);
@@ -2841,7 +2960,7 @@ static void draw_native_statusbar(void)
                 for (char *v = dn; v; v = v == dn ? up : NULL)
                     if ((u = strchr(v, ' '))) {
                         if (strchr(u, '/')) { memmove(u, u + 1, strlen(u)); *strchr(u, '/') = 0; }
-                        else { u[0] = u[1] == 'M' || u[1] == 'K' ? u[1] : 0; u[1] = 0; }
+                        else { u[0] = (u[1] == 'G' || u[1] == 'M' || u[1] == 'K' || u[1] == 'b') ? u[1] : 0; u[1] = 0; }
                     }
             }
             snprintf(t, sizeof t, "↓ %s  ↑ %s", dn, up);
@@ -3113,6 +3232,10 @@ static void charge_boot_refresh(struct charge_boot_state *s)
     if (!s->charger && read_long_path("/sys/class/power_supply/usb/present", &v))
         s->charger = v != 0;
     if (!s->charger && (s->charging || s->full)) s->charger = 1;
+    if (s->chg_uv <= 0 && read_long_path("/sys/class/power_supply/usb/voltage_now", &v) && v > 0)
+        s->chg_uv = v;
+    if (s->chg_ua <= 0 && read_long_path("/sys/class/power_supply/usb/current_now", &v))
+        s->chg_ua = v < 0 ? -v : v;
     if (s->pct < 0) s->pct = 0;
     if (s->pct > 100) s->pct = 100;
 }
@@ -3188,6 +3311,7 @@ static void render_charge_boot(drm_disp_t *disp)
     else
         snprintf(line2, sizeof line2, "按电源键可熄屏/亮屏");
     draw_center_text_px(W / 2, 364, line2, 14, 0, 0x8e, 0x98, 0xa6, 255);
+    draw_center_text_px(W / 2, 436, "短按亮/熄屏 · 长按电源键开机", 13, 0, 0x68, 0x74, 0x84, 255);
 
     drm_disp_dirty(disp, 0, 0, W - 1, H - 1);
     maybe_dump_fb(disp);
@@ -4966,7 +5090,7 @@ static int build_kv(struct kv *t, const char *path)
     static char s_cellid[20], s_pci[12], s_clients[8], s_up[24], s_rxs[20], s_txs[20];
     static char s_rxb[16], s_txb[16], s_cpu[8], s_mem[8], w_rsrp[6], w_rsrq[6], w_sinr[6], w_bw[6];
     static char s_oper[48], s_ssid[64], s_key[64], s_page[8], s_np[8], s_model[64], s_fw[80];
-    static char s_qci[8], s_ambr[24], s_sbar[640], s_dots[320], s_ta[16], s_tadist[24];
+    static char s_qci[8], s_ambr[32], s_sbar[640], s_dots[320], s_ta[16], s_tadist[24];
     static char s_nrports[64], s_nrbeam[128], s_nrvendor[64], s_sigadvstate[64], s_sigrefresh[16], s_signalcards[10000], s_neighborcards[7000];
     static char s_last_lte_nas[128] = "-";
         static char s_last_nr_nas[128] = "-";
@@ -5560,17 +5684,20 @@ static int build_kv(struct kv *t, const char *path)
                  hsr_card_cls, s_oper, d.net_type, s_qci, s_ambr, hsr_mode_note, s_carriers);
     }
 
-    /* generation badge: 5GA / 5G+ / 5G / 4G / LTE / 3G */
+    /* generation badge: 5GA / 5G+ / 5G / 4G+ / 4G / LTE-A / LTE / 3G */
     int gen_nr_cc = nr_show_cc;
     int gen_nr_bw = nr_show_bw;
-    int op = 0;   /* 1 mobile, 2 unicom, 3 telecom, 4 broadnet, 5 other-mainland */
+    int gen_lte_cc = lte_show_cc;
+    int op = 0;   /* 1 mobile, 2 unicom, 3 telecom, 4 broadnet, 5 other-mainland, 6 CMHK */
     if (d.mcc == 460) {
         int m = d.mnc;
-        if (m == 0 || m == 2 || m == 4 || m == 7 || m == 8) op = 1;
+        if (m == 0 || m == 2 || m == 4 || m == 7 || m == 8 || m == 13 || m == 20) op = 1;
         else if (m == 1 || m == 6 || m == 9) op = 2;
-        else if (m == 3 || m == 5 || m == 11) op = 3;
+        else if (m == 3 || m == 5 || m == 11 || m == 12) op = 3;
         else if (m == 15) op = 4;
         else op = 5;
+    } else if (d.mcc == 454) {
+        if (d.mnc == 12 || d.mnc == 13) op = 6;
     }
     if (d.mcc == 460) {
         const char *cn = op == 1 ? "中国移动" : op == 2 ? "中国联通" :
@@ -5578,21 +5705,35 @@ static int build_kv(struct kv *t, const char *path)
         if (cn) snprintf(s_oper, sizeof s_oper, "%s", cn);
     }
     const char *gen = "--";
-    if (is_sa) {
-        if ((op == 1 || op == 4) && gen_nr_cc >= 3) gen = "5GA";
-        else if ((op == 2 || op == 3) && gen_nr_bw >= 200) gen = "5GA";
-        else if (gen_nr_bw > 100) gen = "5G+";
-        else gen = "5G";
-    } else if (is_nsa || is_endc) gen = "5G";
-    else if (is_lte) gen = (d.mcc == 460) ? "4G" : "LTE";
-    else if (d.net_type[0]) gen = "3G";
+    if (d.rat_badge[0]) {
+        gen = d.rat_badge;
+    } else if (is_sa) {
+        if (op == 1 || op == 4 || op == 6) {
+            if (gen_nr_cc >= 3) gen = "5GA";
+            else if (gen_nr_cc >= 2) gen = "5G+";
+            else gen = "5G";
+        } else if (op == 2 || op == 3) {
+            if (gen_nr_bw >= 200) gen = "5GA";
+            else if (gen_nr_bw > 100) gen = "5G+";
+            else gen = "5G";
+        } else {
+            gen = (gen_nr_cc >= 2) ? "5G+" : "5G";
+        }
+    } else if (is_nsa || is_endc) {
+        gen = "5G";
+    } else if (is_lte) {
+        if (d.mcc == 460) gen = (gen_lte_cc >= 2) ? "4G+" : "4G";
+        else              gen = (gen_lte_cc >= 2) ? "LTE-A" : "LTE";
+    } else if (d.net_type[0]) {
+        gen = "3G";
+    }
     snprintf(s_gen, sizeof s_gen, "%s", gen);
     const char *genc = "g3";
     if      (!strcmp(gen, "5GA")) genc = "g5ga";
     else if (!strcmp(gen, "5G+")) genc = "g5p";
     else if (!strcmp(gen, "5G"))  genc = "g5";
-    else if (!strcmp(gen, "4G"))  genc = "g4";
-    else if (!strcmp(gen, "LTE")) genc = "glte";
+    else if (!strcmp(gen, "4G") || !strcmp(gen, "4G+"))    genc = "g4";
+    else if (!strcmp(gen, "LTE") || !strcmp(gen, "LTE-A")) genc = "glte";
     snprintf(g_stat_time, sizeof g_stat_time, "%s", s_time);
     g_stat_sig = signal_level(d.nr_rsrp ? d.nr_rsrp : d.lte_rsrp);
     snprintf(g_stat_gen, sizeof g_stat_gen, "%s", gen);
@@ -5601,7 +5742,17 @@ static int build_kv(struct kv *t, const char *path)
     {
         g_stat_bat = clampi(d.bat_percent, 0, 100);
         g_stat_lowbat = d.bat_percent <= 20;
-        g_sms_unread_now = d.sms_unread > 0;
+        {
+            int ur = 0;
+            uint32_t nms = millis();
+            for (int si = 0; si < d.sms_n; si++) {
+#ifdef DEVUI_PLAIN_OPENWRT
+                if (sms_gone(d.sms[si].id, nms) || sms_local_read(d.sms[si].id, nms)) continue;
+#endif
+                if (d.sms[si].unread) ur++;
+            }
+            g_sms_unread_now = d.sms_n > 0 ? (ur > 0) : (d.sms_unread > 0);
+        }
         g_stat_rx = d.rx_speed;
         g_stat_tx = d.tx_speed;
         snprintf(s_sbar, sizeof s_sbar, "<div class='sbar'></div>");
@@ -5737,8 +5888,8 @@ static int build_kv(struct kv *t, const char *path)
         }
         if (shown == 0)
             snprintf(s_clist, sizeof s_clist, "<div class='cli muted'>暂无已连接设备</div>");
-        /* keep the header count consistent with the filtered list */
-        if (g_assoc_macs[0]) snprintf(s_clients, sizeof s_clients, "%d", shown);
+        /* keep the header count consistent with the filtered list (including 0 when all disconnect) */
+        if (g_assoc_known) snprintf(s_clients, sizeof s_clients, "%d", shown);
     }
 
     /* ---- sms list (read-only page): collapsed cards, newest first. Each card is
@@ -5755,11 +5906,18 @@ static int build_kv(struct kv *t, const char *path)
             char esc[512];
             html_esc(esc, sizeof esc, prev);
             if (o >= (int)sizeof(s_smslist)) break;
+#ifdef DEVUI_PLAIN_OPENWRT
+            int is_un = d.sms[si].unread && !sms_local_read(d.sms[si].id, millis());
+#else
+            int is_un = d.sms[si].unread;
+#endif
             int wr = snprintf(s_smslist + o, sizeof(s_smslist) - o,
                 "<a href='act:sms:%ld' class='sms%s'>"
                 "<div class='smsh'><span class='smsn'>%s</span><span class='smsd'>%s</span></div>"
                 "<div class='smsp'>%s%s</div></a>",
-                d.sms[si].id, d.sms[si].unread ? " un" : "", d.sms[si].num, d.sms[si].date,
+                d.sms[si].id,
+                is_un ? " un" : "",
+                d.sms[si].num, d.sms[si].date,
                 esc, cut ? "…" : "");
             if (wr < 0) wr = 0;
             if (wr >= (int)(sizeof(s_smslist) - o)) {
@@ -6239,6 +6397,36 @@ static int build_kv(struct kv *t, const char *path)
         snprintf(s_kbd + o, sizeof s_kbd - o, "</div>");
     }
 #endif
+    static char s_homeqos[256], s_homesim[128], s_ccsim[640];
+    snprintf(s_homeqos, sizeof s_homeqos,
+             "<div class=\"home-qos\">QCI <b>%s</b><span class=\"qsep\">·</span>AMBR <b>%s</b></div>",
+             s_qci, s_ambr);
+    s_homesim[0] = s_ccsim[0] = 0;
+#ifdef DEVUI_PLAIN_OPENWRT
+    g_sim_dual = d.sim_dual;
+    g_sim_slot = d.sim_slot;
+    if (d.sim_dual) {
+        int cur = (d.sim_slot == 2) ? 2 : 1;
+        if (g_simslot_pending > 0) {
+            if (d.sim_slot == g_simslot_pending || now_ms > g_simslot_until) g_simslot_pending = 0;
+            else cur = g_simslot_pending;
+        }
+        snprintf(s_homesim, sizeof s_homesim,
+                 "<a href=\"act:sub:control.html\" class=\"hf simchip\">卡 %d</a>", cur);
+        snprintf(s_ccsim, sizeof s_ccsim,
+                 "<div class=\"card\"><div class=\"srow\"><span>SIM 卡槽</span><span class=\"sval\">%s</span></div>"
+                 "<div class=\"seg seg2\">"
+                 "<a href=\"act:simslot:1\" class=\"segc%s\">%s</a>"
+                 "<a href=\"act:simslot:2\" class=\"segc%s\">%s</a>"
+                 "</div></div>",
+                 g_simslot_pending ? "切换中…" : (cur == 2 ? "当前卡 2" : "当前卡 1"),
+                 cur == 1 ? " seg-on" : "", d.sim1_present ? "卡 1" : "卡 1 · 无卡",
+                 cur == 2 ? " seg-on" : "", d.sim2_present ? "卡 2" : "卡 2 · 无卡");
+    }
+#endif
+    t[i++] = (struct kv){ "HOMEQOS", s_homeqos };
+    t[i++] = (struct kv){ "HOMESIM", s_homesim };
+    t[i++] = (struct kv){ "CCSIM", s_ccsim };
     t[i++] = (struct kv){ "USEDLABEL", s_usedlab };
     t[i++] = (struct kv){ "SIMHINT", s_simhint };
     t[i++] = (struct kv){ "SIMTITLE", s_simtitle };
@@ -6317,8 +6505,11 @@ static int build_kv(struct kv *t, const char *path)
     }
     t[i++] = (struct kv){ "NETSEG", s_netseg };   t[i++] = (struct kv){ "TOAST", s_toast };
 #ifdef DEVUI_PLAIN_OPENWRT
-    /* with outside power a power-off is a restart (the backend asks again when it runs it) */
-    t[i++] = (struct kv){ "PWROFFLBL",  g_pwr_confirm == 1 ? (d.charger_connect ? "再按一次重启" : "再按一次") : "关机" };
+    {
+        const char *cc = getenv("DEVUI_CHARGE_CMD");
+        int has_chg = access(cc && cc[0] ? cc : "/usr/sbin/u60pro-charge", X_OK) == 0;
+        t[i++] = (struct kv){ "PWROFFLBL", g_pwr_confirm == 1 ? (d.charger_connect ? (has_chg ? "关机充电" : "再按一次重启") : "再按一次") : "关机" };
+    }
 #else
     t[i++] = (struct kv){ "PWROFFLBL",  g_pwr_confirm == 1 ? "再按一次" : "关机" };
 #endif
@@ -8059,7 +8250,12 @@ int main(void)
         enter_lock(0);                        /* boot into the locked preview */
         render(&disp, CUR_PATH);
     } else {
+        screen_settings_pull();
         render_charge_boot(&disp);
+        if (!backlight_is_on()) {
+            screen_warm_up(&disp);
+            backlight_fade_on();
+        }
     }
     uint32_t last_data = millis(), last_act = millis();
     unsigned datad_generation = data_backend_generation();
@@ -8149,7 +8345,23 @@ int main(void)
                 if (!backlight_is_on()) screen_on_ext(&disp, &ext);
                 else { devui_ext_deactivate(&ext); need_render = 1; }
             } else if (g_charge_boot) {
-                if (!backlight_is_on()) screen_on(&disp, NULL);
+                if (!backlight_is_on()) {
+                    screen_warm_up(&disp);
+                    backlight_fade_on();
+                }
+                html_view_fill_rect(0, 0, W, H, 0x09, 0x0d, 0x14, 255);
+                draw_center_text_px(W / 2, H / 2 - 8, "正在开机...", 22, 1, 0xf5, 0xf7, 0xfa, 255);
+                drm_disp_dirty(&disp, 0, 0, W - 1, H - 1);
+                tx_wait();
+#ifdef DEVUI_PLAIN_OPENWRT
+                {
+                    const char *cc = getenv("DEVUI_CHARGE_CMD");
+                    char shcmd[256];
+                    snprintf(shcmd, sizeof shcmd, "'%s' boot >/dev/null 2>&1 &",
+                             cc && cc[0] ? cc : "/usr/sbin/u60pro-charge");
+                    if (system(shcmd) < 0) {}
+                }
+#endif
             } else if (g_lock_state == 1 && !lock_enabled()) {   /* no PIN: the key unlocks */
                 g_lock_state = 0; g_lock_hold = 0;
                 menu = 1; g_pwr_confirm = 0;
@@ -8178,6 +8390,12 @@ int main(void)
                     }
                 } else if (!strcmp(ra, "sms.delete")) {
                     snprintf(g_toast, sizeof g_toast, "%s", rok ? "已删除" : "删除失败");
+                } else if (!strcmp(ra, "sim.set_slot")) {
+                    int target = g_simslot_pending;
+                    if (!rok) g_simslot_pending = 0;
+                    snprintf(g_toast, sizeof g_toast, "%s",
+                             rok ? (target == 2 ? "已切换至卡 2" : target == 1 ? "已切换至卡 1" : "已切换 SIM 卡")
+                                 : "切卡失败");
                 } else {
                     g_sim_busy_until = 0;
                     /* a wrong code only when the SIM said so (IncorrectPin, a PIN now blocked); anything else
@@ -8195,20 +8413,55 @@ int main(void)
              * shell without touching the power key: /tmp/u60-wake lights the screen as a short press does and
              * draws the page again; with "unlock" in it a screen locked without a PIN is unlocked as well. */
             static uint32_t wake_chk;
-            if (now - wake_chk >= 500) {
+            if (now - wake_chk >= 150) {
                 FILE *wf;
                 wake_chk = now;
                 if ((wf = fopen("/tmp/u60-wake", "r")) != NULL) {
-                    char word[16] = "";
-                    if (!fgets(word, sizeof word, wf)) word[0] = 0;
+                    char buf[128] = "";
+                    size_t n = fread(buf, 1, sizeof buf - 1, wf);
+                    buf[n] = 0;
                     fclose(wf);
                     unlink("/tmp/u60-wake");
-                    last_act = now;
-                    if (!strncmp(word, "unlock", 6) && g_lock_state == 1 && !lock_enabled()) { g_lock_state = 0; g_lock_hold = 0; }
-                    if (!backlight_is_on()) {
-                        if (ext_ok && devui_ext_active(&ext) && !g_lock_state) screen_on_ext(&disp, &ext);
-                        else screen_on(&disp, g_charge_boot ? NULL : CUR_PATH);
-                    } else need_render = 1;
+                    int want_on = 0, want_off = 0, want_unlock = 0, want_bright = -1, any_tok = 0;
+                    char *sp = NULL;
+                    for (char *tok = strtok_r(buf, " \t\r\n", &sp); tok; tok = strtok_r(NULL, " \t\r\n", &sp)) {
+                        any_tok = 1;
+                        if (!strcmp(tok, "off")) { want_off = 1; want_on = 0; }
+                        else if (!strcmp(tok, "on")) { want_on = 1; want_off = 0; }
+                        else if (!strcmp(tok, "unlock")) { want_on = 1; want_off = 0; want_unlock = 1; }
+                        else if (!strncmp(tok, "bright:", 7)) {
+                            int pct = atoi(tok + 7);
+                            if (pct >= 1 && pct <= 100) want_bright = pct;
+                        }
+                    }
+                    if (!any_tok) want_on = 1;
+                    if (want_bright >= 1) {
+                        int sb = 0, st = 0;
+                        if (g_sys_bright < 0 && data_screen_settings(&sb, &st) && sb >= 1) g_sys_bright = sb;
+                        int bmax = backlight_max(); if (bmax <= 0) bmax = 255;
+                        int lvl = (bmax * want_bright + 50) / 100;
+                        if (lvl < 1) lvl = 1;
+                        if (lvl > bmax) lvl = bmax;
+                        if (backlight_is_on() && !want_off) { backlight_set(lvl); need_render = 1; }
+                        else backlight_set_saved(lvl);
+                    }
+                    if (want_off) {
+                        scroll_inertia = 0; scroll_track_valid = 0; scroll_v = 0.0f;
+                        if (backlight_is_on()) {
+                            screen_off(&disp);
+                            if (!g_charge_boot) {
+                                if (ext_ok) devui_ext_deactivate(&ext);
+                                enter_lock(0);
+                            }
+                        }
+                    } else if (want_on) {
+                        last_act = now;
+                        if (want_unlock && g_lock_state == 1 && !lock_enabled()) { g_lock_state = 0; g_lock_hold = 0; }
+                        if (!backlight_is_on()) {
+                            if (ext_ok && devui_ext_active(&ext) && !g_lock_state) screen_on_ext(&disp, &ext);
+                            else screen_on(&disp, g_charge_boot ? NULL : CUR_PATH);
+                        } else need_render = 1;
+                    }
                 }
             }
         }
@@ -8219,12 +8472,30 @@ int main(void)
             if (backlight_is_on() != data_awake) data_backend_set_awake(data_awake = backlight_is_on());
         }
         if (g_charge_boot) {
+#ifdef DEVUI_PLAIN_OPENWRT
+            static uint32_t chg_file_chk;
+            if (now - chg_file_chk >= 500) {
+                chg_file_chk = now;
+                if (!boot_is_charge_mode()) { g_run = 0; break; }
+            }
+#endif
             if (live_changed && data_backend_commit_latest()) {
                 state_pending = 0;
                 need_render = 1;
             }
+            int ctx = 0, cty = 0, ctp = 0;
+            touch_input_read(&touch, &ctx, &cty, &ctp);
             touch_input_clear_taps(&touch);
-            prev_press = 0;
+            if (ctp && !prev_press) {
+                last_act = now;
+                if (!backlight_is_on()) screen_on(&disp, NULL);
+            } else if (ctp && backlight_is_on()) {
+                last_act = now;
+            }
+            prev_press = ctp;
+            uint32_t coff = (g_autooff_ms > 0 && g_autooff_ms < 20000) ? (uint32_t)g_autooff_ms : 20000;
+            if (backlight_is_on() && now - last_act >= coff)
+                screen_off(&disp);
             if (now - last_data >= 120) { need_render = 1; last_data = now; }
             if (need_render && backlight_is_on()) render_charge_boot(&disp);
             was_on = backlight_is_on();
@@ -8819,6 +9090,21 @@ int main(void)
                             need_render = 1;
                             goto action_done;
                         }
+                        if (!strncmp(a, "simslot:", 8)) {
+                            int slot = atoi(a + 8);
+                            int cur = g_simslot_pending ? g_simslot_pending : (g_sim_slot == 2 ? 2 : 1);
+                            if (g_sim_dual && (slot == 1 || slot == 2) && slot != cur && !(g_simslot_pending && now < g_simslot_until)) {
+                                char params[32];
+                                snprintf(params, sizeof params, "{\"slot\":%d}", slot);
+                                datad_control_async("sim.set_slot", params, NULL);
+                                g_simslot_pending = slot;
+                                g_simslot_until = now + 25000;
+                                snprintf(g_toast, sizeof g_toast, "正在切换至卡 %d", slot);
+                                g_toast_until = now + 3000;
+                            }
+                            need_render = 1;
+                            goto action_done;
+                        }
                         if (!strncmp(a, "spin:", 5)) {    /* the SIM keypad */
                             const char *k = a + 5;
                             size_t n = strlen(g_sim_entry);
@@ -9358,6 +9644,9 @@ int main(void)
                                         g_sms_del_armed = -1;
 #endif
                                         if (sd.sms[i].unread && sd.sms[i].id > 0) {
+#ifdef DEVUI_PLAIN_OPENWRT
+                                            sms_mark_local_read(sd.sms[i].id, now);
+#endif
                                             char cmd[128], params[64];
                                             snprintf(cmd, sizeof cmd,
                                                 "ubus call zwrt_wms zwrt_wms_modify_tag '{\"id\":\"%ld;\",\"tag\":0}' >/dev/null 2>&1",

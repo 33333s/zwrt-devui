@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int fails, checks;
@@ -244,6 +245,26 @@ int main(void)
         CHECK(logged("u60pro.hw status") && !logged("system reboot"));
         unlink(flag);
     }
+    /* power off with the charger in, where the charging-mode program is there: it is asked to enter (in the background),
+     * no restart (DEVUI_CHARGE_CMD: a stand-in writing what it was given) */
+    {
+        FILE *fp;
+        char cwd[400], prog[512], mark[512], got[64] = "";
+        if (getcwd(cwd, sizeof cwd)) {
+            snprintf(prog, sizeof prog, "%s/chg-standin.sh", cwd);
+            snprintf(mark, sizeof mark, "%s/chg-standin.out", cwd);
+            unlink(mark);
+            if ((fp = fopen(prog, "w"))) { fprintf(fp, "#!/bin/sh\necho \"$*\" > '%s'\n", mark); fclose(fp); }
+            chmod(prog, 0755);
+            setenv("DEVUI_CHARGE_CMD", prog, 1);
+            if ((fp = fopen(getenv("MOCK_LOG"), "w"))) fclose(fp);
+            CHECK(datad_control("device.poweroff", NULL, NULL, 0, 800) == 1);
+            for (int i = 0; i < 20 && access(mark, F_OK) != 0; i++) usleep(100000);
+            if ((fp = fopen(mark, "r"))) { if (!fgets(got, sizeof got, fp)) got[0] = 0; fclose(fp); }
+            CHECK(!strncmp(got, "enter", 5) && !logged("system reboot"));
+            unsetenv("DEVUI_CHARGE_CMD");
+        }
+    }
     /* the network modes go to the modem service under its own names (auto, nr, lte) */
     CHECK(datad_control("network.set_mode", "{\"mode\":\"Only_5G\"}", reply, sizeof reply, 800) == 1);
     CHECK(logged("u60pro.cell control {\"action\":\"network.set_mode\",\"params\":{\"mode\":\"nr\"}}"));
@@ -288,6 +309,23 @@ int main(void)
     CHECK_STR(d.net_type, "");
     CHECK_STR(d.wan_status, "connected");
 
+    /* dual SIM (the modem service's sim.dual_sim / sim_slots): the screen's SIM slot setting, and the 5G badge */
+    {
+        char flag[512], path[512];
+        FILE *fp;
+        snprintf(flag, sizeof flag, "%s.nocell", getenv("MOCK_STATE"));
+        unlink(flag);
+        snprintf(flag, sizeof flag, "%s.cellfix", getenv("MOCK_STATE"));
+        snprintf(path, sizeof path, "%s/fixtures/u60pro.cell.dual.json", getenv("TEST_DIR") ? getenv("TEST_DIR") : "tests");
+        if ((fp = fopen(flag, "w"))) { fputs(path, fp); fclose(fp); }
+        usleep(900000);
+        (void)data_backend_poll(0);
+        memset(&d, 0, sizeof d);
+        CHECK(data_refresh_live(&d) == 1);
+        CHECK(d.sim_dual == 1 && d.sim_slot == 2 && d.sim1_present == 1 && d.sim2_present == 1);
+        CHECK_STR(d.rat_badge, "5GA");
+        unlink(flag);
+    }
     /* the modem service's own answers (tests/fixtures/u60pro.cell.*.json, from its offline test): NSA with carrier aggregation,
      * SA with a 36-bit NR cell identity, 3G, and this modem's EN-DC with an NR SCell in nr.carriers */
     {
@@ -412,7 +450,9 @@ int main(void)
     CHECK(logged("u60pro.wifi radio {\"name\":\"radio0\",\"disabled\":true}"));
     CHECK(datad_control("wifi.radio.set", "{\"band\":\"2g\",\"enabled\":true}", NULL, 0, 800) == 1);
     CHECK(logged("u60pro.wifi radio {\"name\":\"radio1\",\"disabled\":false}"));
-    CHECK(datad_control("wifi.radio.set", "{\"band\":\"5g\",\"enabled\":true}", NULL, 0, 800) == 0);   /* no radio on that band */
+    /* no radio on that band: the service is asked to bring that band up (alone here: the fixture has 2.4 GHz off) */
+    CHECK(datad_control("wifi.radio.set", "{\"band\":\"5g\",\"enabled\":true}", NULL, 0, 800) == 1);
+    CHECK(logged("u60pro.wifi set {\"mode\":\"5g\",\"enabled\":true}"));
     /* the NFC switch: reported by the service, and set on its own */
     CHECK(d.nfc_present == 1 && d.nfc_switch == 1);
     CHECK(datad_control("nfc.set", "{\"enabled\":false}", NULL, 0, 800) == 1);

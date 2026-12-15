@@ -26,11 +26,9 @@
     </table>
     <div class="memrow"><span>内存占用</span><span class="mv"><b>{{MEM}}%</b> <span class="muted">{{MEMDETAIL}}</span></span></div>
     <div class="membar"><span class="memfill" style="width:{{MEM}}%"></span></div>
-    <table>
-      <tr><td class="kv-l">版本号</td><td class="val sm">{{SWVER}}</td></tr>
-      <tr><td class="kv-l">IMEI <a href="act:revealimei" class="rev">{{IMEIBTN}}</a></td><td class="val sm">{{IMEI}}</td></tr>
-      <tr><td class="kv-l">QCI / AMBR</td><td class="val sm">QCI {{QCI}} · {{AMBR}}</td></tr>
-    </table>
+    <div class="sysrow"><span class="sk">版本号</span><span class="sv">{{SWVER}}</span></div>
+    <div class="sysrow"><span class="sk">IMEI <a href="act:revealimei" class="rev">{{IMEIBTN}}</a></span><span class="sv">{{IMEI}}</span></div>
+    <div class="sysrow"><span class="sk">QCI / AMBR</span><span class="sv">QCI {{QCI}} · {{AMBR}}</span></div>
   </div>
 
   {{OTACARD}}
