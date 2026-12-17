@@ -446,8 +446,16 @@ a.kk.kn2 { width: 296px; height: 40px; font-size: 15px; }
            line-height: 32px; margin-top: 5px; padding: 0 12px; border-radius: 16px;
            text-align: center; text-decoration: none; font-size: 14px; font-weight: 700;
            vertical-align: top; background: url(glass); color: #f2f6fa; }
+.subr { float: right; font-size: 12px; padding: 0 9px; }
 .subname { position: absolute; left: 70px; right: 70px; top: 0; text-align: center;
            font-size: 17px; font-weight: 700; overflow: hidden; white-space: nowrap; }
+.wfbar { margin: 8px 0 6px; padding-top: 8px; border-top: 1px solid rgba(255,255,255,0.07); }
+.wfseg { margin-top: 0; }
+.wfseg .segc { font-size: 13px; padding: 8px 0; }
+.wfbtn { display: block; text-align: center; text-decoration: none; font-size: 14px; font-weight: 700;
+         margin-top: 8px; padding: 9px 10px; border-radius: 12px; background: rgba(255,255,255,0.08); }
+.wff { margin-top: 6px; }
+.wfdis { color: #5d6b7c; }
 .custom-page { margin: 0; padding: 0; }
 .custom-page > p { margin: 8px 10px; font-size: 14px; line-height: 1.35; color: #93a4b8; }
 .func-note { margin: 6px 0 0; font-size: 13px; line-height: 1.35; color: #93a4b8; }

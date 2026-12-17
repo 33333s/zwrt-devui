@@ -1482,11 +1482,12 @@ static int own_ok(const char *reply)
 }
 
 /* switch every radio of a band ("2g" / "5g" / "6g") of the own service; 0 when it has none or a call failed */
-static int own_wifi_radio_set(const char *st, const char *band, int enabled)
+static int own_wifi_radio_set(const char *st, const char *band, int enabled, char *err_out, size_t err_cap)
 {
     const char *arr = jfind(st, "radios"), *ap = arr, *it;
     int want = own_band_index(band), done = 0, ok = 1;
     int has_on[3] = { 0, 0, 0 };
+    if (err_out && err_cap) err_out[0] = 0;
     while (want >= 0 && arr && (it = jnext(&ap, NULL, 0)) != NULL) {
         char b[8], name[32], esc[40], args[96], reply[256];
         int bi;
@@ -1496,7 +1497,11 @@ static int own_wifi_radio_set(const char *st, const char *band, int enabled)
         if (bi != want || !jstr(jfind(it, "name"), name, sizeof name) || !name[0]) continue;
         jesc(name, esc, sizeof esc);
         snprintf(args, sizeof args, "{\"name\":\"%s\",\"disabled\":%s}", esc, enabled ? "false" : "true");
-        if (!ubus_call(OWNWIFI, "radio", args, reply, sizeof reply) || !own_ok(reply)) ok = 0;
+        reply[0] = 0;
+        if (!ubus_call_wait(OWNWIFI, "radio", args, reply, sizeof reply, 10) || !own_ok(reply)) {
+            ok = 0;
+            if (err_out && err_cap && !err_out[0] && reply[0]) snprintf(err_out, err_cap, "%s", reply);
+        }
         done++;
     }
     if (!done && enabled && want >= 0) {
@@ -1506,8 +1511,11 @@ static int own_wifi_radio_set(const char *st, const char *band, int enabled)
         else if (want == 0) mode = has_on[2] ? "2g+6g" : (has_on[1] ? "2g+5g" : "2g");
         if (mode) {
             char args[96], reply[256];
+            reply[0] = 0;
             snprintf(args, sizeof args, "{\"mode\":\"%s\",\"enabled\":true}", mode);
-            return ubus_call(OWNWIFI, "set", args, reply, sizeof reply) && own_ok(reply);
+            ok = ubus_call_wait(OWNWIFI, "set", args, reply, sizeof reply, 10) && own_ok(reply);
+            if (!ok && err_out && err_cap && reply[0]) snprintf(err_out, err_cap, "%s", reply);
+            return ok;
         }
     }
     return done && ok;
@@ -1598,22 +1606,39 @@ int datad_control(const char *action, const char *params_json,
     if (!strcmp(action, "wifi.set_module")) {
         char *st = malloc(REPLY_MAX);
         int on = jbool(jfind(params, "enabled"), 1);
+        reply[0] = 0;
         if (st && own_wifi_ask(st, REPLY_MAX)) {
             snprintf(args, sizeof args, "{\"enabled\":%s}", on ? "true" : "false");
-            ok = ubus_call(OWNWIFI, "set", args, reply, sizeof reply) && own_ok(reply);
+            ok = ubus_call_wait(OWNWIFI, "set", args, reply, sizeof reply, 10) && own_ok(reply);
+            own_wifi_forget();
+            free(st);
+            if (reply[0]) { put_reply(out, cap, reply); return ok; }
+            put_reply(out, cap, ok ? "{\"ok\":true}" : "{\"ok\":false}");
+            return ok;
         } else ok = ubus_call("network.wireless", on ? "up" : "down", NULL, reply, sizeof reply);
         free(st);
     } else if (!strcmp(action, "wifi.radio.set")) {
         char band[8], name[32], esc[40], *st = malloc(REPLY_MAX);
         jstr(jfind(params, "band"), band, sizeof band);
+        reply[0] = 0;
         if (st && own_wifi_ask(st, REPLY_MAX)) {
-            ok = own_wifi_radio_set(st, band, jbool(jfind(params, "enabled"), 1));
+            ok = own_wifi_radio_set(st, band, jbool(jfind(params, "enabled"), 1), reply, sizeof reply);
+            own_wifi_forget();
+            free(st);
+            if (reply[0]) { put_reply(out, cap, reply); return ok; }
+            put_reply(out, cap, ok ? "{\"ok\":true}" : "{\"ok\":false}");
+            return ok;
         } else if (st && ubus_call("network.wireless", "status", NULL, st, REPLY_MAX) && radio_of_band(st, band, name, sizeof name, NULL)) {
             jesc(name, esc, sizeof esc);
             snprintf(args, sizeof args, "{\"radio\":\"%s\"}", esc);
             ok = ubus_call("network.wireless", jbool(jfind(params, "enabled"), 1) ? "up" : "down", args, reply, sizeof reply);
         }
         free(st);
+    } else if (!strcmp(action, "wifi.config.set")) {
+        reply[0] = 0;
+        ok = ubus_call_wait(OWNWIFI, "set", params, reply, sizeof reply, 10) && own_ok(reply);
+        own_wifi_forget();
+        if (reply[0]) { put_reply(out, cap, reply); return ok; }
     } else if (!strcmp(action, "nfc.set")) {
         /* the NFC switch of the own service, alone (the access points stay up, only the tag is written); nothing
          * where the service has no such switch */
@@ -1735,7 +1760,7 @@ struct job {
 /* the answer to the last message or SIM action, for the page to tell */
 static pthread_mutex_t g_res_lock = PTHREAD_MUTEX_INITIALIZER;
 static int  g_res_new, g_res_ok;
-static char g_res_action[32], g_res_err[96];
+static char g_res_action[32], g_res_err[128];
 
 int datad_job_result(char *action, size_t acap, int *ok, char *err, size_t ecap)
 {
@@ -1780,17 +1805,22 @@ static void *job_main(void *arg)
     struct job *j = arg;
     char reply[512];
     if (j->action && !strcmp(j->action, "sms.mark_read")) mark_read_job(j->params ? j->params : "{}");
-    else if (j->action && (!strcmp(j->action, "sms.send") || !strcmp(j->action, "sms.delete") || !strncmp(j->action, "sim.", 4))) {
+    else if (j->action && (!strcmp(j->action, "sms.send") || !strcmp(j->action, "sms.delete") ||
+                           !strncmp(j->action, "sim.", 4) || !strcmp(j->action, "wifi.config.set") ||
+                           !strcmp(j->action, "wifi.set_module") || !strcmp(j->action, "wifi.radio.set"))) {
         char out[1024] = "";
         int ok = datad_control(j->action, j->params, out, sizeof out, DEVUI_UBUS_TIMEOUT_MS);
+        int err_only = !strcmp(j->action, "wifi.set_module") || !strcmp(j->action, "wifi.radio.set");
         ok = ok && own_ok(out);
-        pthread_mutex_lock(&g_res_lock);
-        g_res_new = 1;
-        g_res_ok = ok;
-        snprintf(g_res_action, sizeof g_res_action, "%s", j->action);
-        g_res_err[0] = 0;
-        if (!ok) jstr(jfind(out, "error"), g_res_err, sizeof g_res_err);
-        pthread_mutex_unlock(&g_res_lock);
+        if (!err_only || !ok) {
+            pthread_mutex_lock(&g_res_lock);
+            g_res_new = 1;
+            g_res_ok = ok;
+            snprintf(g_res_action, sizeof g_res_action, "%s", j->action);
+            g_res_err[0] = 0;
+            if (!ok) jstr(jfind(out, "error"), g_res_err, sizeof g_res_err);
+            pthread_mutex_unlock(&g_res_lock);
+        }
         if (!ok) fprintf(stderr, "data: %s failed: %s\n", j->action, g_res_err[0] ? g_res_err : "no answer");
     } else if (j->action) (void)datad_control(j->action, j->params, NULL, 0, DEVUI_UBUS_TIMEOUT_MS);
     else if (!ubus_call(j->service, j->method, j->params, reply, sizeof reply))

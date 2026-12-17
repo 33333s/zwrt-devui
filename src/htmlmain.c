@@ -2853,6 +2853,51 @@ static int sms_gone(long id, uint32_t now)
 static char     g_cmp_num[24], g_cmp_text[320];
 static int      g_cmp_field, g_cmp_layer;
 static uint32_t g_cmp_sending_until;
+/* Wi-Fi settings editor (wifiedit.html): SSID, password, encryption, active field (0 SSID, 1 password),
+ * keyboard layer (0 lower, 1 upper, 2 digits/symbols), and save-in-flight guard */
+static char     g_wf_ssid[64], g_wf_key[68], g_wf_enc[16];
+static int      g_wf_field, g_wf_layer;
+static uint32_t g_wf_saving_until;
+static const char *wifi_enc_norm(const char *e)
+{
+    if (e && (!strcmp(e, "none") || !strcmp(e, "psk2") || !strcmp(e, "sae-mixed") || !strcmp(e, "sae"))) return e;
+    return "sae";
+}
+static void wifi_err_zh(char *dst, size_t cap, const char *err, const char *fallback)
+{
+    if (err && err[0]) {
+        if (strcasestr(err, "MLO") && strcasestr(err, "locked")) { snprintf(dst, cap, "MLO 开启时仅支持 WPA3"); return; }
+        if (strcasestr(err, "MLO")) { snprintf(dst, cap, "请先设置 8 位以上密码"); return; }
+        if (strcasestr(err, "6 GHz") && strcasestr(err, "region")) { snprintf(dst, cap, "当前地区不支持 6G 频段"); return; }
+        if (strcasestr(err, "6 GHz")) { snprintf(dst, cap, "6G 频段需要设置密码"); return; }
+        if (strcasestr(err, "8 to 63") || strcasestr(err, "at least 8")) { snprintf(dst, cap, "密码需 8-63 位字符"); return; }
+        if (strcasestr(err, "too long") && strcasestr(err, "name")) { snprintf(dst, cap, "名称不能超过 32 字节"); return; }
+        if (strcasestr(err, "too long")) { snprintf(dst, cap, "密码需 8-63 位字符"); return; }
+    }
+    snprintf(dst, cap, "%s", fallback);
+}
+static void wifi_gen_pass(char *dst, size_t cap)
+{
+    static const char cs[] = "23456789abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ";
+    unsigned char rnd[8];
+    size_t n = 0;
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (f) { n = fread(rnd, 1, sizeof rnd, f); fclose(f); }
+    uint32_t seed = millis() ^ (uint32_t)time(NULL) ^ 0x9e3779b9u;
+    for (size_t i = n; i < sizeof rnd; i++) { seed = seed * 1664525u + 1013904223u; rnd[i] = (unsigned char)(seed >> 24); }
+    size_t out_n = cap > 9 ? 8 : (cap ? cap - 1 : 0);
+    for (size_t i = 0; i < out_n; i++) dst[i] = cs[rnd[i] % (sizeof cs - 1)];
+    if (cap) dst[out_n] = 0;
+}
+static void wifi_edit_load(const devui_data_t *d, const char *enc_override, int field)
+{
+    snprintf(g_wf_ssid, sizeof g_wf_ssid, "%s", d && d->wifi_ssid[0] ? d->wifi_ssid : "");
+    snprintf(g_wf_key, sizeof g_wf_key, "%s", d && d->wifi_key[0] ? d->wifi_key : "");
+    snprintf(g_wf_enc, sizeof g_wf_enc, "%s", enc_override ? enc_override : wifi_enc_norm(d ? d->wifi_enc : ""));
+    g_wf_field = field;
+    g_wf_layer = 0;
+    g_wf_saving_until = 0;
+}
 /* the SIM page (simpin.html): the digits typed, the PUK kept while the new PIN is typed (stage 1), the SIM
  * state they belong to, and a check under way */
 static char     g_sim_entry[12], g_sim_puk[12], g_sim_seen[12];
@@ -5151,7 +5196,7 @@ static int build_kv(struct kv *t, const char *path)
     static char s_siggauges[400];
     static char s_cellid[20], s_pci[12], s_clients[8], s_up[24], s_rxs[20], s_txs[20];
     static char s_rxb[16], s_txb[16], s_totb[16], s_cpu[8], s_mem[8], w_rsrp[6], w_rsrq[6], w_sinr[6], w_bw[6];
-    static char s_oper[48], s_ssid[64], s_key[64], s_page[8], s_np[8], s_model[64], s_fw[80];
+    static char s_oper[48], s_ssid[192], s_key[192], s_page[8], s_np[8], s_model[64], s_fw[80];
     static char s_qci[8], s_ambr[32], s_sbar[640], s_dots[320], s_ta[16], s_tadist[24];
     static char s_nrports[64], s_nrbeam[128], s_nrvendor[64], s_sigadvstate[64], s_sigrefresh[16], s_signalcards[10000], s_neighborcards[7000];
     static char s_last_lte_nas[128] = "-";
@@ -5223,13 +5268,14 @@ static int build_kv(struct kv *t, const char *path)
     snprintf(s_cpu, sizeof s_cpu, "%ld", d.cpu_temp);
     snprintf(s_mem, sizeof s_mem, "%ld", d.mem_used_pct);
     snprintf(s_oper, sizeof s_oper, "%s", d.operator_name[0] ? d.operator_name : "--");
-    snprintf(s_ssid, sizeof s_ssid, "%s", d.wifi_ssid[0] ? d.wifi_ssid : "-");
+    html_esc(s_ssid, sizeof s_ssid, d.wifi_ssid[0] ? d.wifi_ssid : "-");
     if (!d.wifi_key[0])
         snprintf(d.wifi_key, sizeof d.wifi_key, "%s", wifi_key_for(d.wifi_ssid));
     if (d.dps >= 0 && (int32_t)(millis() - g_dps_hold_until) >= 0) g_dps = d.dps;
     g_dial.dps_on = g_dps == 1;
-    if (!d.wifi_key[0]) strcpy(s_key, "-");
-    else if (g_show_key) snprintf(s_key, sizeof s_key, "%s", d.wifi_key);
+    if (!strcmp(d.wifi_enc, "none")) strcpy(s_key, "无密码");
+    else if (!d.wifi_key[0]) strcpy(s_key, "-");
+    else if (g_show_key) html_esc(s_key, sizeof s_key, d.wifi_key);
     else { int kn = (int)strlen(d.wifi_key); if (kn > 16) kn = 16; memset(s_key, '*', kn); s_key[kn] = 0; }
     snprintf(s_model, sizeof s_model, "%s", d.model[0] ? d.model : "-");
     snprintf(s_fw, sizeof s_fw, "%s", d.fw[0] ? d.fw : "-");
@@ -6299,7 +6345,12 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "CPU", s_cpu };          t[i++] = (struct kv){ "MEM", s_mem };
     t[i++] = (struct kv){ "QCI", s_qci };          t[i++] = (struct kv){ "AMBR", s_ambr };
     t[i++] = (struct kv){ "SSID", s_ssid };        t[i++] = (struct kv){ "KEY", s_key };
-    t[i++] = (struct kv){ "ENC", d.wifi_enc[0] ? d.wifi_enc : "-" };
+    const char *enc_disp = !strcmp(d.wifi_enc, "none") ? "开放（无密码）" :
+                           !strcmp(d.wifi_enc, "psk2") ? "WPA2" :
+                           !strcmp(d.wifi_enc, "sae-mixed") ? "WPA2/WPA3" :
+                           !strcmp(d.wifi_enc, "sae") ? "WPA3" :
+                           (d.wifi_enc[0] ? d.wifi_enc : "-");
+    t[i++] = (struct kv){ "ENC", enc_disp };
     t[i++] = (struct kv){ "MODEL", s_model };      t[i++] = (struct kv){ "FW", s_fw };
     t[i++] = (struct kv){ "PAGE", s_page };        t[i++] = (struct kv){ "NPAGES", s_np };
     t[i++] = (struct kv){ "CARRIERS", s_carriers }; t[i++] = (struct kv){ "GEN", s_gen };
@@ -6359,10 +6410,12 @@ static int build_kv(struct kv *t, const char *path)
     static char s_cmpnum[64], s_cmptext[1100], s_kbd[4200], s_smsnew[160];
     /* today's traffic beside this month's, in the same card (u60pro-cell r38); a service without it: the card as before */
     static char s_factcls[8], s_todayfact[160];
+    static char s_wifiedit[640], s_wfencseg[512], s_wfssid[320], s_wfkey[448], s_wfkbd[4200];
     snprintf(s_usedlab, sizeof s_usedlab, "本次已用");
     s_factcls[0] = s_todayfact[0] = 0;
     s_simhint[0] = s_simtitle[0] = s_simdots[0] = s_simmsg[0] = s_simpad[0] = 0;
     s_cmpnum[0] = s_cmptext[0] = s_kbd[0] = s_smsnew[0] = 0;
+    s_wifiedit[0] = s_wfencseg[0] = s_wfssid[0] = s_wfkey[0] = s_wfkbd[0] = 0;
 #ifdef DEVUI_PLAIN_OPENWRT
     if (d.usage_ok) {
         /* down, up, and both together (the home page shows the total; the web pages have each) */
@@ -6487,6 +6540,72 @@ static int build_kv(struct kv *t, const char *path)
 #undef ROWE
         snprintf(s_kbd + o, sizeof s_kbd - o, "</div>");
     }
+    {   /* Wi-Fi quick encryption switcher + edit page (wifi.html & wifiedit.html) */
+        static const struct { const char *v, *lab; } encs[4] = {
+            { "none", "开放" }, { "psk2", "WPA2" }, { "sae-mixed", "混合" }, { "sae", "WPA3" } };
+        const char *cur_enc = wifi_enc_norm(d.wifi_enc);
+        int o = snprintf(s_wifiedit, sizeof s_wifiedit, "<div class='wfbar'><div class='seg seg4 wfseg'>");
+        for (int k = 0; k < 4; k++)
+            o += snprintf(s_wifiedit + o, sizeof s_wifiedit - o,
+                          "<a href='act:wifienc:%s' class='segc%s'>%s</a>",
+                          encs[k].v, !strcmp(cur_enc, encs[k].v) ? " seg-on" : "", encs[k].lab);
+        snprintf(s_wifiedit + o, sizeof s_wifiedit - o,
+                 "</div><a href='act:wifiedit' class='wfbtn'><span class='acc'>修改名称与密码</span></a></div>");
+        const char *ed_enc = wifi_enc_norm(g_wf_enc);
+        o = snprintf(s_wfencseg, sizeof s_wfencseg, "<div class='seg seg4 wfseg'>");
+        for (int k = 0; k < 4; k++)
+            o += snprintf(s_wfencseg + o, sizeof s_wfencseg - o,
+                          "<a href='act:wfenc:%s' class='segc%s'>%s</a>",
+                          encs[k].v, !strcmp(ed_enc, encs[k].v) ? " seg-on" : "", encs[k].lab);
+        snprintf(s_wfencseg + o, sizeof s_wfencseg - o, "</div>");
+        char esc[256];
+        const char *caret = "<span class='acc'>|</span>";
+        if (!g_wf_ssid[0])
+            snprintf(s_wfssid, sizeof s_wfssid, "%s<span class='cmpph'>请输入名称</span>", g_wf_field == 0 ? caret : "");
+        else {
+            html_esc(esc, sizeof esc, g_wf_ssid);
+            snprintf(s_wfssid, sizeof s_wfssid, "%s%s", esc, g_wf_field == 0 ? caret : "");
+        }
+        if (!strcmp(ed_enc, "none")) {
+            snprintf(s_wfkey, sizeof s_wfkey, "<span class='wfdis'>开放热点无需密码</span>");
+        } else if (!g_wf_key[0]) {
+            snprintf(s_wfkey, sizeof s_wfkey, "%s<span class='cmpph'>请输入密码</span>", g_wf_field == 1 ? caret : "");
+        } else {
+            html_esc(esc, sizeof esc, g_wf_key);
+            snprintf(s_wfkey, sizeof s_wfkey, "%s%s", esc, g_wf_field == 1 ? caret : "");
+        }
+        o = snprintf(s_wfkbd, sizeof s_wfkbd, "<div class='kbd'>");
+#define WFKEY(cls, act, lab) (o += snprintf(s_wfkbd + o, sizeof s_wfkbd - o, "<a href='act:wfkb:%s' class='kk%s'>%s</a>", act, cls, lab))
+#define WFR() (o += snprintf(s_wfkbd + o, sizeof s_wfkbd - o, "<div class='kbr'>"))
+#define WFE() (o += snprintf(s_wfkbd + o, sizeof s_wfkbd - o, "</div>"))
+        static const char *wflw[3][3] = { { "qwertyuiop", "asdfghjkl", "zxcvbnm" },
+                                          { "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM" },
+                                          { "1234567890", "-/:;()@&\"'", "?!#%*+=_" } };
+        const char *const *rows = wflw[g_wf_layer];
+        for (int r = 0; r < 3; r++) {
+            WFR();
+            if (r == 2 && g_wf_layer < 2) WFKEY(g_wf_layer ? " kw on" : " kw", "shift", "⇧");
+            for (const char *p = rows[r]; *p; p++) {
+                char a[8], lab[12];
+                snprintf(a, sizeof a, "x%02x", (unsigned char)*p);
+                html_esc(lab, sizeof lab, (char[]){ *p, 0 });
+                WFKEY("", a, lab);
+            }
+            if (r == 2) WFKEY(" kw", "del", "删");
+            WFE();
+        }
+        WFR();
+        WFKEY(" kw", g_wf_layer == 2 ? "abc" : "sym", g_wf_layer == 2 ? "abc" : "123");
+        WFKEY("", "x2c", ",");
+        WFKEY(" ksp", "x20", "空格");
+        WFKEY("", "x2e", ".");
+        WFKEY(" kgo", "save", now_ms < g_wf_saving_until ? "保存中" : "保存");
+        WFE();
+#undef WFKEY
+#undef WFR
+#undef WFE
+        snprintf(s_wfkbd + o, sizeof s_wfkbd - o, "</div>");
+    }
 #endif
     static char s_homeqos[256], s_homesim[128], s_ccsim[640];
     snprintf(s_homeqos, sizeof s_homeqos,
@@ -6533,6 +6652,18 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "CMPTEXTCLS", g_cmp_field == 1 ? "on" : "" };
 #endif
     t[i++] = (struct kv){ "KBD", s_kbd };
+    t[i++] = (struct kv){ "WIFIEDIT", s_wifiedit };
+    t[i++] = (struct kv){ "WFENCSEG", s_wfencseg };
+    t[i++] = (struct kv){ "WFSSID", s_wfssid };
+    t[i++] = (struct kv){ "WFKEY", s_wfkey };
+#ifdef DEVUI_PLAIN_OPENWRT
+    t[i++] = (struct kv){ "WFSSIDCLS", g_wf_field == 0 ? "on" : "" };
+    t[i++] = (struct kv){ "WFKEYCLS", (g_wf_field == 1 && strcmp(g_wf_enc, "none")) ? "on" : "" };
+#else
+    t[i++] = (struct kv){ "WFSSIDCLS", "" };
+    t[i++] = (struct kv){ "WFKEYCLS", "" };
+#endif
+    t[i++] = (struct kv){ "WFKBD", s_wfkbd };
     t[i++] = (struct kv){ "SMSNEW", s_smsnew };
     t[i++] = (struct kv){ "SMSTAG", s_smsnew[0] ? "" : "仅查看" };
 #ifdef DEVUI_PLAIN_OPENWRT
@@ -8662,8 +8793,8 @@ int main(void)
         }
 
 #ifdef DEVUI_PLAIN_OPENWRT
-        {   /* the answer to a message or SIM action: said in a toast */
-            char ra[32], re[96];
+        {   /* the answer to a message, SIM, or Wi-Fi action: said in a toast */
+            char ra[32], re[128];
             int rok = 0;
             if (datad_job_result(ra, sizeof ra, &rok, re, sizeof re)) {
                 if (!strcmp(ra, "sms.send")) {
@@ -8681,6 +8812,20 @@ int main(void)
                     snprintf(g_toast, sizeof g_toast, "%s",
                              rok ? (target == 2 ? "已切换至卡 2" : target == 1 ? "已切换至卡 1" : "已切换 SIM 卡")
                                  : "切卡失败");
+                } else if (!strcmp(ra, "wifi.config.set")) {
+                    g_wf_saving_until = 0;
+                    if (rok) {
+                        snprintf(g_toast, sizeof g_toast, "已保存");
+                        if (!strcmp(g_subpage, "wifiedit.html")) {
+                            subpage_open("wifi.html");
+                            invalidate_render_html_cache();
+                        }
+                    } else {
+                        wifi_err_zh(g_toast, sizeof g_toast, re, "保存失败");
+                    }
+                } else if (!strcmp(ra, "wifi.set_module") || !strcmp(ra, "wifi.radio.set")) {
+                    g_wifi_hold_until = 0;
+                    wifi_err_zh(g_toast, sizeof g_toast, re, "切换失败");
                 } else {
                     g_sim_busy_until = 0;
                     /* a wrong code only when the SIM said so (IncorrectPin, a PIN now blocked); anything else
@@ -9484,6 +9629,112 @@ int main(void)
                             need_render = 1;
                             goto action_done;
                         }
+                        if (!strcmp(a, "wifiedit")) {
+                            devui_data_t snap;
+                            if (!data_refresh(&snap)) memset(&snap, 0, sizeof snap);
+                            wifi_edit_load(&snap, NULL, !strcmp(wifi_enc_norm(snap.wifi_enc), "none") ? 0 : 1);
+                            if (subpage_open("wifiedit.html")) { g_modal = 0; g_sms_open = -1; invalidate_render_html_cache(); }
+                            need_render = 1;
+                            goto action_done;
+                        }
+                        if (!strncmp(a, "wifienc:", 8)) {
+                            const char *enc = a + 8;
+                            if (!strcmp(enc, "none") || !strcmp(enc, "psk2") || !strcmp(enc, "sae-mixed") || !strcmp(enc, "sae")) {
+                                devui_data_t snap;
+                                if (!data_refresh(&snap)) memset(&snap, 0, sizeof snap);
+                                if (now >= g_wf_saving_until && strcmp(enc, wifi_enc_norm(snap.wifi_enc))) {
+                                    size_t kn = strlen(snap.wifi_key);
+                                    int key_ok = !strcmp(enc, "none") || (kn >= 8 && (kn <= 63 || !strcmp(enc, "sae")));
+                                    if (key_ok) {
+                                        char params[64];
+                                        snprintf(params, sizeof params, "{\"encryption\":\"%s\"}", enc);
+                                        datad_control_async("wifi.config.set", params, NULL);
+                                        g_wf_saving_until = now + 15000;
+                                        snprintf(g_toast, sizeof g_toast, "正在保存");
+                                        g_toast_until = now + 1600;
+                                    } else {
+                                        wifi_edit_load(&snap, enc, 1);
+                                        if (subpage_open("wifiedit.html")) { g_modal = 0; g_sms_open = -1; invalidate_render_html_cache(); }
+                                        snprintf(g_toast, sizeof g_toast, "请先设置 8 位以上密码");
+                                        g_toast_until = now + 2200;
+                                    }
+                                }
+                            }
+                            need_render = 1;
+                            goto action_done;
+                        }
+                        if (!strncmp(a, "wfenc:", 6)) {
+                            const char *enc = a + 6;
+                            if (!strcmp(enc, "none") || !strcmp(enc, "psk2") || !strcmp(enc, "sae-mixed") || !strcmp(enc, "sae")) {
+                                snprintf(g_wf_enc, sizeof g_wf_enc, "%s", enc);
+                                if (!strcmp(enc, "none") && g_wf_field == 1) g_wf_field = 0;
+                                else if (strcmp(enc, "none") && strlen(g_wf_key) < 8) g_wf_field = 1;
+                            }
+                            need_render = 1;
+                            goto action_done;
+                        }
+                        if (!strncmp(a, "wff:", 4)) {
+                            if (a[4] == '1') {
+                                if (!strcmp(g_wf_enc, "none")) snprintf(g_wf_enc, sizeof g_wf_enc, "sae-mixed");
+                                g_wf_field = 1;
+                            } else g_wf_field = 0;
+                            need_render = 1;
+                            goto action_done;
+                        }
+                        if (!strcmp(a, "wfrand")) {
+                            wifi_gen_pass(g_wf_key, sizeof g_wf_key);
+                            if (!strcmp(g_wf_enc, "none")) snprintf(g_wf_enc, sizeof g_wf_enc, "sae-mixed");
+                            g_wf_field = 1;
+                            snprintf(g_toast, sizeof g_toast, "已生成随机密码");
+                            g_toast_until = now + 1600;
+                            need_render = 1;
+                            goto action_done;
+                        }
+                        if (!strncmp(a, "wfkb:", 5)) {
+                            const char *k = a + 5;
+                            int is_key = g_wf_field == 1 && strcmp(g_wf_enc, "none") != 0;
+                            char *f = is_key ? g_wf_key : g_wf_ssid;
+                            size_t max_len = is_key ? 63 : 32;
+                            size_t n = strlen(f);
+                            if (now < g_wf_saving_until) { /* saving */ }
+                            else if (!strcmp(k, "del")) {
+                                while (n && ((unsigned char)f[n - 1] & 0xC0) == 0x80) n--;
+                                if (n) f[n - 1] = 0; else f[0] = 0;
+                            }
+                            else if (!strcmp(k, "shift")) g_wf_layer = g_wf_layer == 1 ? 0 : 1;
+                            else if (!strcmp(k, "sym")) g_wf_layer = 2;
+                            else if (!strcmp(k, "abc")) g_wf_layer = 0;
+                            else if (!strcmp(k, "save")) {
+                                size_t sn = strlen(g_wf_ssid), kn = strlen(g_wf_key);
+                                const char *enc = wifi_enc_norm(g_wf_enc);
+                                if (!sn) { g_wf_field = 0; snprintf(g_toast, sizeof g_toast, "请输入名称"); g_toast_until = now + 1800; }
+                                else if (sn > 32) { g_wf_field = 0; snprintf(g_toast, sizeof g_toast, "名称不能超过 32 字节"); g_toast_until = now + 1800; }
+                                else if (strcmp(enc, "none") && (kn < 8 || kn > 63)) {
+                                    g_wf_field = 1; snprintf(g_toast, sizeof g_toast, "密码需 8-63 位字符"); g_toast_until = now + 1800;
+                                } else {
+                                    char es[128], ek[256], params[512];
+                                    json_body(es, sizeof es, g_wf_ssid);
+                                    if (!strcmp(enc, "none")) {
+                                        snprintf(params, sizeof params, "{\"ssid\":\"%s\",\"encryption\":\"none\"}", es);
+                                    } else {
+                                        json_body(ek, sizeof ek, g_wf_key);
+                                        snprintf(params, sizeof params, "{\"ssid\":\"%s\",\"encryption\":\"%s\",\"key\":\"%s\"}", es, enc, ek);
+                                    }
+                                    datad_control_async("wifi.config.set", params, NULL);
+                                    g_wf_saving_until = now + 15000;
+                                    snprintf(g_toast, sizeof g_toast, "正在保存");
+                                    g_toast_until = now + 1600;
+                                }
+                            } else if (k[0] == 'x' && isxdigit((unsigned char)k[1]) && isxdigit((unsigned char)k[2]) && n < max_len) {
+                                int c = (int)strtol(k + 1, NULL, 16);
+                                if (c >= 0x20 && c < 0x7f) {
+                                    f[n] = (char)c; f[n + 1] = 0;
+                                    if (g_wf_layer == 1) g_wf_layer = 0;
+                                }
+                            }
+                            need_render = 1;
+                            goto action_done;
+                        }
                         if (!strcmp(a, "adb") || !strcmp(a, "usbnet") || !strcmp(a, "psm")) {
                             need_render = 1;
                             goto action_done;
@@ -9528,7 +9779,8 @@ int main(void)
                         }
                         else if (!strcmp(a, "backfunc")) {
 #ifdef DEVUI_PLAIN_OPENWRT
-                            if (!strcmp(g_subpage, "smsnew.html") && subpage_open("sms.html")) { /* back to the list */ } else
+                            if (!strcmp(g_subpage, "smsnew.html") && subpage_open("sms.html")) { /* back to the list */ }
+                            else if (!strcmp(g_subpage, "wifiedit.html") && subpage_open("wifi.html")) { /* back to wifi */ } else
 #endif
                             subpage_close();
                             menu = 0;
