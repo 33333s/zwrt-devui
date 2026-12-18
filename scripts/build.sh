@@ -34,6 +34,7 @@ else
 fi
 
 CFLAGS="-std=c11 -Os -ffunction-sections -fdata-sections \
+  -ffile-prefix-map=$ROOT=. -fmacro-prefix-map=$ROOT=. \
   -Wall -Wextra -Wno-unused-parameter \
   -D_GNU_SOURCE -DLV_CONF_INCLUDE_SIMPLE \
   -I. -Iinclude -Ithird_party/stb $FT_CFLAGS"
@@ -78,7 +79,7 @@ for f in $APPS; do
   OBJS="$OBJS $obj"
 done
 
-CXXFLAGS="-std=c++17 -O2 -w -Iinclude -I$FT_DIR/include -I$LH_DIR/include -I$LH_DIR/include/litehtml -Ithird_party/stb"
+CXXFLAGS="-std=c++17 -O2 -w -ffile-prefix-map=$ROOT=. -fmacro-prefix-map=$ROOT=. -Iinclude -I$FT_DIR/include -I$LH_DIR/include -I$LH_DIR/include/litehtml -Ithird_party/stb"
 "$CXX" $CXXFLAGS -c src/html_view.cpp -o "$OBJ_DIR/html_view.o"
 OBJS="$OBJS $OBJ_DIR/html_view.o"
 

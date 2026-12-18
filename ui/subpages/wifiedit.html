@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><link rel="stylesheet" href="style.css"></head>
+<body class="{{THEME}}">
+  {{STATUSBAR}}
+  <div class="subtop">
+    <a href="act:backfunc" class="subback">返回</a>
+    <span class="subname">WiFi 设置</span>
+    <a href="act:wfrand" class="subback subr">随机密码</a>
+  </div>
+  <div class="card cmp">
+    {{WFENCSEG}}
+    <a href="act:wff:0" class="cmpf wff {{WFSSIDCLS}}"><span class="cmpk">名称</span>{{WFSSID}}</a>
+    <a href="act:wff:1" class="cmpf {{WFKEYCLS}}"><span class="cmpk">密码</span>{{WFKEY}}</a>
+  </div>
+  {{WFKBD}}
+  {{TOAST}}
+</body>
+</html>
