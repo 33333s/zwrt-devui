@@ -113,11 +113,11 @@ int main(void)
     CHECK(d.modem[2].bars == 3);
     /* the card in use (the AT summary's +ZRCARDSTA field) and this month's traffic on it (tf-usage); a module whose
      * switch runs (card_switching) with its card unknown; the 5G entry has no module card */
-    CHECK(d.modem[2].card == 0 && d.modem[2].card_sw == -1);
+    CHECK(d.modem[2].card == 0 && d.modem[2].card_sw == -1 && d.modem[2].mode == 0);
     CHECK(d.modem[2].usage_ok == 1 && d.modem[2].usage_rx > 1073741823.0 && d.modem[2].usage_tx > 104857599.0);
-    CHECK(d.modem[1].card == -1 && d.modem[1].card_sw == 1);
+    CHECK(d.modem[1].card == -1 && d.modem[1].card_sw == 1 && d.modem[1].mode == 1);
     CHECK(d.modem[1].usage_ok == 1 && d.modem[1].usage_rx < 1.0);
-    CHECK(d.modem[0].card == -1 && d.modem[0].card_sw == -1);
+    CHECK(d.modem[0].card == -1 && d.modem[0].card_sw == -1 && d.modem[0].mode == -1);
     /* the month through the aggregation; the release and slot as the version; TOPFLOW's own updates */
     CHECK(d.agg_usage_ok == 1 && d.agg_usage_rx > 2147483647.0 && d.agg_usage_tx > 1073741823.0);
     CHECK_STR(d.tf_slot, "b");
@@ -231,6 +231,15 @@ int main(void)
     CHECK(datad_control("tf.card.set", "{\"id\":3,\"slot\":1}", out, sizeof out, 2000) == 0);
     CHECK(datad_control("tf.card.set", "{\"id\":1,\"slot\":2}", out, sizeof out, 2000) == 0);
     CHECK(count_logged("topflow card") == 1);
+    CHECK(datad_control("tf.mode.set", "{\"id\":2,\"mode\":2}", out, sizeof out, 2000) == 1);
+    CHECK(logged("topflow module {\"id\":2,\"action\":\"mode-off\"}"));
+    CHECK(datad_control("tf.mode.set", "{\"id\":1,\"mode\":1}", out, sizeof out, 2000) == 1);
+    CHECK(logged("topflow module {\"id\":1,\"action\":\"mode-sms\"}"));
+    CHECK(datad_control("tf.mode.set", "{\"id\":1,\"mode\":0}", out, sizeof out, 2000) == 1);
+    CHECK(logged("topflow module {\"id\":1,\"action\":\"mode-data\"}"));
+    CHECK(datad_control("tf.mode.set", "{\"id\":3,\"mode\":2}", out, sizeof out, 2000) == 0);
+    CHECK(datad_control("tf.mode.set", "{\"id\":1,\"mode\":3}", out, sizeof out, 2000) == 0);
+    CHECK(count_logged("topflow module") == 3);
     CHECK(datad_control("ota.check", NULL, out, sizeof out, 2000) == 1);
     CHECK(logged("topflow ota_check"));
     CHECK(datad_control("ota.update", NULL, out, sizeof out, 2000) == 1);

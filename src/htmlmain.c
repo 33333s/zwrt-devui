@@ -2879,6 +2879,10 @@ static char     g_tfcard_arm[8];
 static uint32_t g_tfcard_arm_until;
 static int      g_tfcard_pend[3] = { -1, -1, -1 }, g_tfcard_cur[3] = { -1, -1, -1 }, g_tfcard_dis[3] = { 1, 1, 1 };
 static uint32_t g_tfcard_pend_at[3];
+static char     g_tfmode_arm[8];
+static uint32_t g_tfmode_arm_until;
+static int      g_tfmode_pend[3] = { -1, -1, -1 }, g_tfmode_cur[3] = { -1, -1, -1 }, g_tfmode_dis[3] = { 1, 1, 1 };
+static uint32_t g_tfmode_pend_at[3];
 static void sim_entry_clear(void)
 {
     memset(g_sim_entry, 0, sizeof g_sim_entry);
@@ -6171,7 +6175,7 @@ static int build_kv(struct kv *t, const char *path)
 #endif
 
     /* ---- TopFlow: modems, aggregation, cooling (empty on other models) ---- */
-    static char s_modemcards[3600], s_aggpaths[1400], s_aggstate[64], s_aggsum[40], s_tfcards[3600];
+    static char s_modemcards[3600], s_aggpaths[1400], s_aggstate[64], s_aggsum[40], s_tfcards[4800];
     static char s_fanseg[420], s_liqseg[420], s_fanstate[40], s_liqstate[40], s_temps[640], s_ccextra[720];
     s_modemcards[0] = s_aggpaths[0] = s_aggsum[0] = s_temps[0] = s_ccextra[0] = s_tfcards[0] = 0;
     s_fanseg[0] = s_liqseg[0] = 0;
@@ -6212,7 +6216,9 @@ static int build_kv(struct kv *t, const char *path)
                     snprintf(band, sizeof band, "B%s", m->band + 9);
                 else
                     snprintf(band, sizeof band, "%s", m->band[0] ? m->band : "-");
-                if (strstr(m->wwan, "connected") && !strstr(m->wwan, "dis")) { st = "在线"; stc = "ok"; }
+                if (m->mode == 2)                                             { st = "已关闭"; stc = "muted"; }
+                else if (m->mode == 1)                                        { st = "仅短信"; stc = "q-mid"; }
+                else if (strstr(m->wwan, "connected") && !strstr(m->wwan, "dis")) { st = "在线"; stc = "ok"; }
                 else if (!m->sim_state[0] || strstr(m->sim_state, "absent") || strstr(m->sim_state, "no_sim"))
                                                                               { st = "无卡"; stc = "muted"; }
                 else                                                          { st = "未连接"; stc = "q-mid"; }
@@ -6241,18 +6247,20 @@ static int build_kv(struct kv *t, const char *path)
                 snprintf(s_modemcards + o, sizeof s_modemcards - o, "</div>");
         }
 #ifdef DEVUI_PLAIN_OPENWRT
-        /* the MU5252 page: the three lines' cards, each switched by two taps and greyed while a switch runs, with
-         * this month's traffic on the card in use; then the month through the aggregation */
+        /* the MU5252 page: the three lines' cards (and 4G1/4G2 work mode: data / sms / off), each switched by two
+         * taps and greyed while a switch runs, with this month's traffic on the card in use; then the month through
+         * the aggregation */
         {
             static const char *const ln_id[3] = { "5G", "4G2", "4G1" };
             int o = snprintf(s_tfcards, sizeof s_tfcards,
-                             "<div class='card'><div class='title'>切卡<span class='sub'>点两次切换</span></div>");
+                             "<div class='card'><div class='title'>切卡与开关<span class='sub'>点两次切换</span></div>");
             for (int pass = 0; pass < 3 && o < (int)sizeof s_tfcards; pass++) {
                 int line = pass == 0 ? 0 : pass == 1 ? 2 : 1;   /* shown 5G, 4G1, 4G2 */
                 const devui_modem_t *m = NULL;
                 char used[24], lab0[40], lab1[40], cls0[24], cls1[24], key0[8], key1[8];
                 const char *sval, *chip = line == 0 ? "g5" : "g4";
                 int cur, sw, v0 = line == 0 ? 1 : 0, v1 = line == 0 ? 2 : 1, present;
+                int mcur = -1, msw = 0;
                 for (int k = 0; k < d.modem_n; k++)
                     if (!strcmp(d.modem[k].id, ln_id[line])) m = &d.modem[k];
                 present = m != NULL;
@@ -6267,16 +6275,28 @@ static int build_kv(struct kv *t, const char *path)
                         g_tfcard_pend[line] = -1;
                     sw = (m && m->card_sw >= 0) || g_tfcard_pend[line] >= 0;
                     if (sw) cur = m && m->card_sw >= 0 ? m->card_sw : g_tfcard_pend[line];
+                    if (g_tfmode_pend[line] >= 0) {
+                        if ((m && m->mode == g_tfmode_pend[line]) || tnow - g_tfmode_pend_at[line] > 25000)
+                            g_tfmode_pend[line] = -1;
+                    }
+                    msw = g_tfmode_pend[line] >= 0;
+                    mcur = msw ? g_tfmode_pend[line] : (m ? m->mode : -1);
                 }
                 g_tfcard_cur[line] = cur;
-                g_tfcard_dis[line] = sw || cur < 0 || !present;
+                g_tfcard_dis[line] = sw || msw || mcur == 2 || cur < 0 || !present;
+                g_tfmode_cur[line] = mcur;
+                g_tfmode_dis[line] = line == 0 || sw || msw || mcur < 0 || !present;
                 if (m && m->usage_ok) {
                     char b[20];
                     fmt_bytes(b, sizeof b, (long)(m->usage_rx + m->usage_tx));
                     snprintf(used, sizeof used, "本月 %s", b);
                 } else snprintf(used, sizeof used, "本月 —");
-                sval = !present ? "未接入" : sw ? "切换中…" : cur < 0 ? (line == 0 ? "单卡" : "读取中") :
-                       line == 0 ? (cur == 2 ? "当前卡 2" : "当前卡 1") : (cur == 1 ? "当前内置卡" : "当前实体卡");
+                if (!present) sval = "未接入";
+                else if (sw || msw) sval = "切换中…";
+                else if (line == 0) sval = cur < 0 ? "单卡" : (cur == 2 ? "当前卡 2" : "当前卡 1");
+                else if (mcur == 2) sval = "已关闭";
+                else if (mcur == 1) sval = cur == 1 ? "仅短信 · 内置卡" : cur == 0 ? "仅短信 · 实体卡" : "仅短信";
+                else sval = cur < 0 ? "读取中" : (cur == 1 ? "当前内置卡" : "当前实体卡");
                 o += snprintf(s_tfcards + o, sizeof s_tfcards - o,
                               "<div class='tfline'><div class='srow'><span><span class='chip %s'>%s</span>"
                               "<span class='tfu'>%s</span></span><span class='sval'>%s</span></div>",
@@ -6299,13 +6319,38 @@ static int build_kv(struct kv *t, const char *path)
                 if (o >= (int)sizeof s_tfcards) break;
                 if (g_tfcard_dis[line])
                     o += snprintf(s_tfcards + o, sizeof s_tfcards - o,
-                                  "<div class='seg seg2 seg-dis'><span class='segc%s'>%s</span><span class='segc%s'>%s</span></div></div>",
+                                  "<div class='seg seg2 seg-dis'><span class='segc%s'>%s</span><span class='segc%s'>%s</span></div>",
                                   cls0, lab0, cls1, lab1);
                 else
                     o += snprintf(s_tfcards + o, sizeof s_tfcards - o,
                                   "<div class='seg seg2'><a href='act:tfcard:%s' class='segc%s'>%s</a>"
-                                  "<a href='act:tfcard:%s' class='segc%s'>%s</a></div></div>",
+                                  "<a href='act:tfcard:%s' class='segc%s'>%s</a></div>",
                                   key0, cls0, lab0, key1, cls1, lab1);
+                if (line != 0 && mcur >= 0 && o < (int)sizeof s_tfcards) {
+                    static const char *const mnames[3] = { "数据", "仅短信", "关闭" };
+                    char ml[3][24], mc[3][24], mk[3][8];
+                    for (int j = 0; j < 3; j++) {
+                        snprintf(mk[j], sizeof mk[j], "%d:%d", line, j);
+                        snprintf(ml[j], sizeof ml[j], "%s", mnames[j]);
+                        snprintf(mc[j], sizeof mc[j], "%s", mcur == j ? " seg-on" : "");
+                        if (!g_tfmode_dis[line] && tnow < g_tfmode_arm_until && !strcmp(g_tfmode_arm, mk[j])) {
+                            snprintf(ml[j], sizeof ml[j], "再点一次");
+                            snprintf(mc[j], sizeof mc[j], " seg-arm");
+                        }
+                    }
+                    if (g_tfmode_dis[line])
+                        o += snprintf(s_tfcards + o, sizeof s_tfcards - o,
+                                      "<div class='seg seg3 tfmode seg-dis'><span class='segc%s'>%s</span>"
+                                      "<span class='segc%s'>%s</span><span class='segc%s'>%s</span></div>",
+                                      mc[0], ml[0], mc[1], ml[1], mc[2], ml[2]);
+                    else
+                        o += snprintf(s_tfcards + o, sizeof s_tfcards - o,
+                                      "<div class='seg seg3 tfmode'><a href='act:tfmode:%s' class='segc%s'>%s</a>"
+                                      "<a href='act:tfmode:%s' class='segc%s'>%s</a>"
+                                      "<a href='act:tfmode:%s' class='segc%s'>%s</a></div>",
+                                      mk[0], mc[0], ml[0], mk[1], mc[1], ml[1], mk[2], mc[2], ml[2]);
+                }
+                if (o < (int)sizeof s_tfcards) o += snprintf(s_tfcards + o, sizeof s_tfcards - o, "</div>");
             }
             if (o < (int)sizeof s_tfcards) o += snprintf(s_tfcards + o, sizeof s_tfcards - o, "</div>");
             if (o < (int)sizeof s_tfcards) {
@@ -7720,8 +7765,10 @@ static void enter_lock(int setup)
     g_ota_confirm_until = 0;
     g_st_home_open = 0;
 #ifdef DEVUI_PLAIN_OPENWRT
-    g_tfcard_arm[0] = 0;            /* TOPFLOW: an armed card switch / aggregation tap */
+    g_tfcard_arm[0] = 0;            /* TOPFLOW: an armed card switch / mode / aggregation tap */
     g_tfcard_arm_until = 0;
+    g_tfmode_arm[0] = 0;
+    g_tfmode_arm_until = 0;
 #endif
     g_agg_armed_until = 0;
     if (g_sheet) subpage_close();   /* a pulled sheet goes back where it came from */
@@ -8845,6 +8892,11 @@ int main(void)
                         g_tfcard_pend[1] = g_tfcard_pend[2] = -1;
                         snprintf(g_toast, sizeof g_toast, "切卡失败");
                     }
+                } else if (!strcmp(ra, "tf.mode.set")) {
+                    if (!rok) {
+                        g_tfmode_pend[1] = g_tfmode_pend[2] = -1;
+                        snprintf(g_toast, sizeof g_toast, "切换模式失败");
+                    }
                 } else if (!strcmp(ra, "sim.set_slot")) {
                     int target = g_simslot_pending;
                     if (!rok) g_simslot_pending = 0;
@@ -9573,6 +9625,7 @@ int main(void)
                             int ok_v = line == 0 ? (v == 1 || v == 2) : (v == 0 || v == 1);
                             if (line >= 0 && line <= 2 && ok_v && !g_tfcard_dis[line] && v != g_tfcard_cur[line]) {
                                 char key[8];
+                                g_tfmode_arm[0] = 0;
                                 snprintf(key, sizeof key, "%d:%d", line, v);
                                 if (!strcmp(g_tfcard_arm, key) && now < g_tfcard_arm_until) {
                                     char params[48];
@@ -9595,6 +9648,35 @@ int main(void)
                                     snprintf(g_tfcard_arm, sizeof g_tfcard_arm, "%s", key);
                                     g_tfcard_arm_until = now + 4000;
                                     snprintf(g_toast, sizeof g_toast, "再点一次确认切卡");
+                                }
+                                g_toast_until = now + 3000;
+                            }
+                            need_render = 1;
+                            goto action_done;
+                        }
+                        if (!strncmp(a, "tfmode:", 7)) {   /* the MU5252 page: 4G1/4G2 mode (data/sms/off), asked twice */
+                            int line = a[7] - '0', v = a[8] == ':' ? atoi(a + 9) : -1;
+                            if ((line == 1 || line == 2) && v >= 0 && v <= 2 && !g_tfmode_dis[line] && v != g_tfmode_cur[line]) {
+                                char key[8];
+                                g_tfcard_arm[0] = 0;
+                                snprintf(key, sizeof key, "%d:%d", line, v);
+                                if (!strcmp(g_tfmode_arm, key) && now < g_tfmode_arm_until) {
+                                    char params[48];
+                                    int gnum = 3 - line;   /* line 2 = 4G1, line 1 = 4G2 */
+                                    g_tfmode_arm[0] = 0;
+                                    snprintf(params, sizeof params, "{\"id\":%d,\"mode\":%d}", line, v);
+                                    datad_control_async("tf.mode.set", params, NULL);
+                                    g_tfmode_pend[line] = v;
+                                    g_tfmode_pend_at[line] = now;
+                                    g_tfmode_dis[line] = 1;
+                                    g_tfcard_dis[line] = 1;
+                                    snprintf(g_toast, sizeof g_toast, "%s 4G%d%s",
+                                             v == 2 ? "正在关闭" : v == 1 ? "正在切换" : "正在开启",
+                                             gnum, v == 1 ? " 至仅短信" : v == 0 ? " 数据模式" : "");
+                                } else {
+                                    snprintf(g_tfmode_arm, sizeof g_tfmode_arm, "%s", key);
+                                    g_tfmode_arm_until = now + 4000;
+                                    snprintf(g_toast, sizeof g_toast, "再点一次确认切换");
                                 }
                                 g_toast_until = now + 3000;
                             }

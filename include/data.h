@@ -40,8 +40,9 @@ typedef struct {
     long rx_speed, tx_speed;
     int  temp, has_temp;          /* thermal.modems[] matched by id */
     /* TopFlow's external modules: the card in use (0 the SIM in the tray, 1 the device's built-in card, -1 unknown),
-     * a switch under way to card_sw (-1: none), this month's traffic on the card in use (usage_ok 0: none) */
-    int  card, card_sw;
+     * a switch under way to card_sw (-1: none), work mode (0 data, 1 sms, 2 off, -1 n/a), this month's traffic on
+     * the card in use (usage_ok 0: none) */
+    int  card, card_sw, mode;
     int  usage_ok;
     double usage_rx, usage_tx;
 } devui_modem_t;

@@ -683,7 +683,15 @@ static void sample_topflow(struct sampler *s, devui_data_t *d)
         double v;
         int up = jbool(jfind(it, "up"), 0), present = jbool(jfind(it, "present"), 0);
         memset(m, 0, sizeof *m);
-        m->card = m->card_sw = -1;
+        m->card = m->card_sw = m->mode = -1;
+        mode[0] = 0;
+        if (jstr(jfind(it, "mode"), mode, sizeof mode) && mode[0]) {
+            if (!strcmp(mode, "data"))     m->mode = 0;
+            else if (!strcmp(mode, "sms")) m->mode = 1;
+            else if (!strcmp(mode, "off")) m->mode = 2;
+        } else if (jfind(it, "power")) {
+            m->mode = jbool(jfind(it, "power"), 1) ? 0 : 2;
+        }
         sim[0] = 0;
         /* the device's names: tf-hw's label (V3E2 = 4G1, V3E1 = 4G2, as the stock screen) */
         if (!jstr(jfind(it, "label"), m->id, sizeof m->id) || !m->id[0])
@@ -1500,7 +1508,7 @@ static void topflow_cell_modem(struct sampler *s, devui_data_t *d)
     if (strcmp(ubus_model_tag(), "MU5252") || d->modem_n >= DEVUI_MODEM_MAX) return;
     memmove(&d->modem[1], &d->modem[0], (size_t)d->modem_n * sizeof d->modem[0]);
     memset(m, 0, sizeof *m);
-    m->card = m->card_sw = -1;
+    m->card = m->card_sw = m->mode = -1;
     if (d->usage_ok) { m->usage_ok = 1; m->usage_rx = d->usage_rx; m->usage_tx = d->usage_tx; }
     snprintf(m->id, sizeof m->id, "5G");
     snprintf(m->type, sizeof m->type, "%.15s", d->net_type);
@@ -2047,6 +2055,14 @@ int datad_control(const char *action, const char *params_json,
             snprintf(args, sizeof args, "{\"id\":%ld,\"slot\":%ld}", id, slot);
             ok = ubus_call("topflow", "card", args, reply, sizeof reply) && own_ok(reply);
         }
+    } else if (!strcmp(action, "tf.mode.set") && !strcmp(ubus_model_tag(), "MU5252")) {
+        /* TOPFLOW: an external module's work mode (0 data, 1 sms, 2 off): topflow module {id, action} */
+        long id = jlong(jfind(params, "id"), 0), mv = jlong(jfind(params, "mode"), -1);
+        static const char *const acts[3] = { "mode-data", "mode-sms", "mode-off" };
+        if ((id == 1 || id == 2) && mv >= 0 && mv <= 2) {
+            snprintf(args, sizeof args, "{\"id\":%ld,\"action\":\"%s\"}", id, acts[mv]);
+            ok = ubus_call("topflow", "module", args, reply, sizeof reply) && own_ok(reply);
+        }
     } else if ((!strcmp(action, "ota.update") || !strcmp(action, "ota.check")) && !strcmp(ubus_model_tag(), "MU5252")) {
         /* TOPFLOW: the web page's own calls (tf-ota install: download, the other slot, restart; tf-ota check) */
         ok = ubus_call("topflow", !strcmp(action, "ota.update") ? "ota_install" : "ota_check", NULL, reply, sizeof reply) &&
@@ -2187,7 +2203,7 @@ static void *job_main(void *arg)
     char reply[512];
     if (j->action && !strcmp(j->action, "sms.mark_read")) mark_read_job(j->params ? j->params : "{}");
     else if (j->action && (!strcmp(j->action, "sms.send") || !strcmp(j->action, "sms.delete") || !strncmp(j->action, "sim.", 4) ||
-                           !strcmp(j->action, "tf.card.set"))) {
+                           !strcmp(j->action, "tf.card.set") || !strcmp(j->action, "tf.mode.set"))) {
         char out[1024] = "";
         int ok = datad_control(j->action, j->params, out, sizeof out, DEVUI_UBUS_TIMEOUT_MS);
         ok = ok && own_ok(out);

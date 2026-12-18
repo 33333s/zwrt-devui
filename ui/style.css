@@ -399,6 +399,8 @@ a.kk.kn2 { width: 296px; height: 40px; font-size: 15px; }
 .tfline { padding: 6px 0 8px; border-top: 1px solid rgba(255,255,255,0.07); }
 .tfline .chip { font-size: 12px; height: 18px; line-height: 18px; padding: 0 8px; }
 .tfu { margin-left: 8px; font-size: 13px; color: #c7d2de; }
+.seg.tfmode { margin-top: 5px; }
+.seg.tfmode .segc { font-size: 13px; padding: 7px 0; }
 /* greyed while a switch runs (litehtml has no opacity: plain colours; three classes win over the themes' .seg-on) */
 .seg-dis .segc { color: #6b7785; }
 .seg-dis .segc.seg-on { background: rgba(255,255,255,0.16); border-color: transparent; color: #c7d2de; }
