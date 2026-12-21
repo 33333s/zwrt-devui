@@ -7498,6 +7498,15 @@ static int gesture_classify(int sy, int dx, int dy, const struct gesture_ctx *c)
     return GES_NONE;
 }
 
+/* A drag classified as nothing (GES_NONE) is still a tap while the finger is
+ * inside the tap radius (the release path's 14 px): a key or toggle pressed
+ * with a wobble works; only past it does the touch stop being a tap. */
+#define TAP_RADIUS_PX 14
+static int tap_still_possible(int dx, int dy)
+{
+    return dx * dx + dy * dy <= TAP_RADIUS_PX * TAP_RADIUS_PX;
+}
+
 /* A stroke seen only as its two ends after the release (the loop was busy):
  * no velocity, no path, so a stricter cone and a longer travel. */
 static int queued_sheet_ok(int sy, int dx, int dy, int H, int sheet, int subpage, int scroll, int maxs)
@@ -7530,9 +7539,14 @@ struct vel_track { int n, head; uint32_t t[VEL_N]; int p[VEL_N]; };
 
 static void vel_reset(struct vel_track *v) { v->n = v->head = 0; }
 
+/* One sample per finger move: a sample where the finger has not moved is
+ * dropped (the loop runs every few ms whether the finger moves or not), so
+ * the window spans real time and a finger resting before the release leaves
+ * the newest sample old (VEL_STALE_MS). */
 static void vel_push(struct vel_track *v, uint32_t t, int p)
 {
     int last = (v->head + VEL_N - 1) % VEL_N;
+    if (v->n && v->p[last] == p) return;
     if (v->n && v->t[last] == t) { v->p[last] = p; return; }
     v->t[v->head] = t; v->p[v->head] = p;
     v->head = (v->head + 1) % VEL_N;
@@ -9532,7 +9546,11 @@ int main(void)
                         break;
                     }
                     default:
-                        dragging = 0;               /* a diagonal drag: nothing, not even a tap */
+                        /* nothing to drag here (a diagonal, a sideways drag on a
+                         * second-level page, a vertical one on a page that does not
+                         * scroll): still a tap until the finger leaves the tap radius,
+                         * as in r52 - a key or a toggle pressed with a wobble works */
+                        if (!tap_still_possible(dx, dy)) dragging = 0;
                         break;
                     }
                 }
