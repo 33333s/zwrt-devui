@@ -120,6 +120,10 @@ static void classify_cases(void)
     check(gesture_classify(200, -30, 4, &c) == GES_NONE, "subpage: left swipe is nothing");
     c.back_ok = 0;
     check(gesture_classify(200, 30, 4, &c) == GES_NONE, "subpage, not from the edge: right swipe is nothing");
+    /* a key pressed with a sideways wobble on a second-level page (wifiedit / smsnew / simpin keyboards) */
+    check(gesture_classify(300, 10, 3, &c) == GES_NONE && tap_still_possible(10, 3),
+          "subpage: a 10 px sideways wobble is no drag and still a tap (r52 kept it)");
+    check(!tap_still_possible(14, 3), "past the 14 px tap radius it is no longer a tap");
 }
 
 static void queued_cases(void)
@@ -165,6 +169,13 @@ static void velocity_cases(void)
     vel_push(&v, 3000, 0);
     vel_push(&v, 3000, 30);
     check(vel_get(&v, 3000) == 0.f, "velocity: one timestamp is no velocity");
+    /* the touch loop pushes every tick (2 ms), moved or not */
+    vel_reset(&v);
+    for (int t = 0; t <= 100; t += 2) vel_push(&v, 4000 + t, (t / 10) * 5);   /* the finger moves 5 px every 10 ms */
+    s = vel_get(&v, 4100);
+    check(s > 400.f && s < 600.f, "velocity: pushed every 2 ms tick, moving 5 px / 10 ms: about 500 px/s (the ring spans real time)");
+    for (int t = 102; t <= 300; t += 2) vel_push(&v, 4000 + t, 50);       /* then rests 200 ms */
+    check(vel_get(&v, 4300) == 0.f, "velocity: pushed every tick while resting 200 ms: none (stale)");
 }
 
 static void ctrl_cases(void)
