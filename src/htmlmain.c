@@ -51,6 +51,7 @@ extern void        html_view_target_begin(uint16_t *buf, int scroll);
 extern void        html_view_target_end(void);
 extern const char *html_view_click(float x, float y);
 extern int         html_view_rect(const char *sel, int *x, int *y, int *w, int *h);
+extern int         html_view_rect_nth(const char *sel, int idx, int *x, int *y, int *w, int *h);
 extern void        html_view_polyline(int x, int y, int w, int h, const int *vals, int n,
                                       int vmin, int vmax, int r, int g, int b, int thick, int fill_a);
 extern void        html_view_set_scroll(int y);
@@ -310,13 +311,31 @@ static int  g_neighbor_open; /* expand neighbor-cell list on the first signal pa
 static int  g_saved_bright = -1; /* persisted backlight level, -1 = none yet */
 static int  g_auto_bright;        /* TopFlow: follow the ambient light sensor */
 enum { ST_STATE_MISSING = 0, ST_STATE_IDLE, ST_STATE_RUNNING, ST_STATE_DONE, ST_STATE_FAIL };
-#define SPEEDTEST_BIN "/data/plugins/better-speedtest/better-speedtest"
+/* better-speedtest: the OpenWrt package installs /usr/bin/better-speedtest (and links the plugin path to it); the ZTE
+ * firmware's plugin keeps it under /data/plugins.  The paths are macros the host tests set to a scratch directory. */
+#ifndef SPEEDTEST_BIN_PRIMARY
+#define SPEEDTEST_BIN_PRIMARY "/usr/bin/better-speedtest"
+#endif
+#ifndef SPEEDTEST_BIN_FALLBACK
+#define SPEEDTEST_BIN_FALLBACK "/data/plugins/better-speedtest/better-speedtest"
+#endif
+#ifndef SPEEDTEST_LOG
 #define SPEEDTEST_LOG "/tmp/better-speedtest.log"
+#endif
+#ifndef SPEEDTEST_LOOP_FLAG
 #define SPEEDTEST_LOOP_FLAG "/tmp/better-speedtest.loop"
+#endif
+#ifndef SPEEDTEST_LOOP_PID
 #define SPEEDTEST_LOOP_PID "/tmp/better-speedtest.loop.pid"
+#endif
+/* the parameters of the run in progress, read by the web page (u60pro.speedtest status: params) */
+#ifndef SPEEDTEST_META
+#define SPEEDTEST_META "/tmp/better-speedtest.meta.json"
+#endif
 static char g_st_src[16] = "auto";
 static char g_st_dir[8] = "both";
 static int  g_st_dur = 15;
+static int  g_st_multi = 1;    /* 1 = one source, 4 = the four best sources at once (--multi 4) */
 static int  g_st_state = ST_STATE_MISSING;
 static int  g_st_installed = -1;
 static int  g_st_have_result;
@@ -1515,6 +1534,7 @@ static void load_conf(void)
         else if (sscanf(line, "st_src=%15s", sval) == 1) snprintf(g_st_src, sizeof g_st_src, "%s", sval);
         else if (sscanf(line, "st_dir=%15s", sval) == 1) snprintf(g_st_dir, sizeof g_st_dir, "%s", sval);
         else if (sscanf(line, "st_dur=%d", &v) == 1)     g_st_dur = v;
+        else if (sscanf(line, "st_multi=%d", &v) == 1)   g_st_multi = v;
     }
     fclose(fp);
     if (!SIG_SETTINGS) g_sig_read = g_sig_parse = 0;   /* a devui.conf from elsewhere: nothing to switch on here */
@@ -1524,9 +1544,9 @@ static void save_conf(void)
     FILE *fp = fopen(CONF_FILE, "w");
     if (!fp) return;
     fprintf(fp,
-            "theme=%d\nspeed_bits=%d\nshow_batpct=%d\nshow_sbspeed=%d\ntext_adapt=%d\nautooff=%d\nrefresh_ms=%d\nsig_read=%d\nsig_parse=%d\nbright=%d\nauto_bright=%d\nst_src=%s\nst_dir=%s\nst_dur=%d\n",
+            "theme=%d\nspeed_bits=%d\nshow_batpct=%d\nshow_sbspeed=%d\ntext_adapt=%d\nautooff=%d\nrefresh_ms=%d\nsig_read=%d\nsig_parse=%d\nbright=%d\nauto_bright=%d\nst_src=%s\nst_dir=%s\nst_dur=%d\nst_multi=%d\n",
             g_theme, g_speed_bits, g_show_batpct, g_show_sbspeed, g_text_adapt, g_autooff_ms, g_refresh_ms,
-            g_sig_read, g_sig_parse, backlight_get(), g_auto_bright, g_st_src, g_st_dir, g_st_dur);
+            g_sig_read, g_sig_parse, backlight_get(), g_auto_bright, g_st_src, g_st_dir, g_st_dur, g_st_multi);
     fclose(fp);
 }
 static void screen_settings_push(void);
@@ -1594,16 +1614,44 @@ static int speedtest_loop_mode(void)
     return g_st_dur == 0;
 }
 
+static int speedtest_norm_multi(int n)
+{
+    return n == 4 ? 4 : 1;   /* the screen offers one source or the four best */
+}
+
 static void speedtest_apply_saved_prefs(void)
 {
     snprintf(g_st_src, sizeof g_st_src, "%s", speedtest_norm_src(g_st_src));
     snprintf(g_st_dir, sizeof g_st_dir, "%s", speedtest_norm_dir(g_st_dir));
     g_st_dur = speedtest_norm_dur(g_st_dur);
+    g_st_multi = speedtest_norm_multi(g_st_multi);
+}
+
+/* the better-speedtest binary: the OpenWrt package's first, then the ZTE plugin's; NULL when neither is there */
+static const char *speedtest_bin_path(void)
+{
+    if (access(SPEEDTEST_BIN_PRIMARY, X_OK) == 0) return SPEEDTEST_BIN_PRIMARY;
+    if (access(SPEEDTEST_BIN_FALLBACK, X_OK) == 0) return SPEEDTEST_BIN_FALLBACK;
+    return NULL;
 }
 
 static int speedtest_binary_ready(void)
 {
-    return access(SPEEDTEST_BIN, X_OK) == 0;
+    return speedtest_bin_path() != NULL;
+}
+
+/* the run's parameters for the web page (LuCI 网络测速 shows a run started here with them); written whole, then renamed */
+static void speedtest_write_meta(void)
+{
+    char tmp[sizeof SPEEDTEST_META + 8];
+    FILE *f;
+    snprintf(tmp, sizeof tmp, "%s.tmp", SPEEDTEST_META);
+    f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "{\"src\":\"%s\",\"dir\":\"%s\",\"dur\":%d,\"multi\":%d,\"node\":\"\",\"started_at\":%ld,\"from\":\"screen\"}\n",
+            speedtest_norm_src(g_st_src), speedtest_norm_dir(g_st_dir), speedtest_norm_dur(g_st_dur),
+            speedtest_norm_multi(g_st_multi), (long)time(NULL));
+    if (fclose(f) != 0 || rename(tmp, SPEEDTEST_META) != 0) unlink(tmp);
 }
 
 /* Is a better-speedtest process running (started here or elsewhere)? Polled
@@ -1838,10 +1886,12 @@ static int speedtest_poll(uint32_t now_ms)
 
 static void speedtest_start(void)
 {
-    char cmd[768], extra[32] = "";
+    char cmd[1024], extra[48] = "";
+    const char *bin;
     speedtest_apply_saved_prefs();
-    g_st_installed = speedtest_binary_ready();
-    if (!g_st_installed) {
+    bin = speedtest_bin_path();
+    g_st_installed = bin != NULL;
+    if (!bin) {
         speedtest_clear_data();
         speedtest_hist_clear();
         snprintf(g_st_err, sizeof g_st_err, "未安装测速器");
@@ -1850,26 +1900,29 @@ static void speedtest_start(void)
     }
     if (!strcmp(g_st_dir, "dl")) snprintf(extra, sizeof extra, " --no-upload");
     else if (!strcmp(g_st_dir, "ul")) snprintf(extra, sizeof extra, " --no-download");
+    if (g_st_multi > 1)
+        snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " --multi %d", g_st_multi);
     speedtest_clear_data();
     speedtest_hist_clear();
     snprintf(g_st_msg, sizeof g_st_msg, "正在启动");
     g_st_state = ST_STATE_RUNNING;
+    speedtest_write_meta();
     if (speedtest_loop_mode()) {
         snprintf(cmd, sizeof cmd,
                  "rm -f " SPEEDTEST_LOG " " SPEEDTEST_LOOP_PID "; : > " SPEEDTEST_LOG "; touch " SPEEDTEST_LOOP_FLAG "; "
                  "(while [ -f " SPEEDTEST_LOOP_FLAG " ]; do "
                  ": > " SPEEDTEST_LOG "; "
                  "echo '{\"phase\":\"start\",\"msg\":\"循环测速中，手动停止前不会自动结束\"}' >> " SPEEDTEST_LOG "; "
-                 SPEEDTEST_BIN " test --json --src %s --dur 15%s >> " SPEEDTEST_LOG " 2>&1; "
+                 "%s test --json --src %s --dur 15%s >> " SPEEDTEST_LOG " 2>&1; "
                  "sleep 1; "
                  "done) & echo $! > " SPEEDTEST_LOOP_PID,
-                 g_st_src, extra);
+                 bin, g_st_src, extra);
     } else {
         unlink(SPEEDTEST_LOOP_FLAG);
         unlink(SPEEDTEST_LOOP_PID);
         snprintf(cmd, sizeof cmd,
-                 "rm -f " SPEEDTEST_LOG "; : > " SPEEDTEST_LOG "; " SPEEDTEST_BIN " test --json --src %s --dur %d%s > " SPEEDTEST_LOG " 2>&1 &",
-                 g_st_src, g_st_dur, extra);
+                 "rm -f " SPEEDTEST_LOG "; : > " SPEEDTEST_LOG "; %s test --json --src %s --dur %d%s > " SPEEDTEST_LOG " 2>&1 &",
+                 bin, g_st_src, g_st_dur, extra);
     }
     g_st_scan_due = 1;                         /* look for the new process on the next poll */
     if (system(cmd) != 0) {
@@ -2120,45 +2173,140 @@ static const char *custom_function_tiles_html(void)
     return buf;
 }
 
-static const char *speedtest_src_html(void)
+/* ---- the speed test page (subpages/speedtest.html) ----
+ * Four option rows, each a segmented control in the r53 manner (the same table track as #netseg: equal cells over the
+ * card's width, one row, never wrapped): a landing finger only arms it, a horizontal drag or a tap takes it, a vertical
+ * drag scrolls the page past it (seg_arm_at, speedtest_seg_apply).  While a run is on they are locked: dimmed, not
+ * armed, a tap says 测速进行中. */
+enum { SEG_ST_SRC = 5, SEG_ST_DIR, SEG_ST_DUR, SEG_ST_MULTI };
+struct st_opt { const char *v, *lab; };
+static const struct st_opt g_st_src_opts[] = { { "auto", "自动" }, { "cnspeed", "全球网测" }, { "ookla", "Ookla" }, { "cdn", "CDN" } };
+static const struct st_opt g_st_dir_opts[] = { { "both", "上下行" }, { "dl", "仅下行" }, { "ul", "仅上行" } };
+static const struct st_opt g_st_dur_opts[] = { { "10", "10秒" }, { "15", "15秒" }, { "20", "20秒" }, { "0", "循环" } };
+static const struct st_opt g_st_multi_opts[] = { { "1", "单源" }, { "4", "多源聚合" } };
+static int g_segdrag;   /* (defined with the gestures below) the segmented control being dragged: its cells unhighlighted */
+
+static int speedtest_locked(void)
 {
-    static const struct { const char *v; const char *lab; } opts[4] = {
-        { "auto", "自动" }, { "cnspeed", "全球网测" }, { "ookla", "Ookla" }, { "cdn", "CDN" } };
-    static char buf[512];
-    int o = snprintf(buf, sizeof buf, "<div class='stseg'>");
-    for (int i = 0; i < 4; i++)
-        o += snprintf(buf + o, sizeof buf - o, "<a href='act:stsrc:%s' class='stsegc%s'>%s</a>",
-                      opts[i].v, !strcmp(g_st_src, opts[i].v) ? " on" : "", opts[i].lab);
-    snprintf(buf + o, sizeof buf - o, "</div>");
+    return g_st_state == ST_STATE_RUNNING;
+}
+
+static const struct st_opt *speedtest_seg_opts(int which, int *n)
+{
+    switch (which) {
+    case SEG_ST_SRC:   *n = 4; return g_st_src_opts;
+    case SEG_ST_DIR:   *n = 3; return g_st_dir_opts;
+    case SEG_ST_DUR:   *n = 4; return g_st_dur_opts;
+    case SEG_ST_MULTI: *n = 2; return g_st_multi_opts;
+    }
+    *n = 0;
+    return NULL;
+}
+
+static int speedtest_seg_active(int which)
+{
+    char v[16];
+    int n;
+    const struct st_opt *o = speedtest_seg_opts(which, &n);
+    switch (which) {
+    case SEG_ST_SRC: snprintf(v, sizeof v, "%s", speedtest_norm_src(g_st_src)); break;
+    case SEG_ST_DIR: snprintf(v, sizeof v, "%s", speedtest_norm_dir(g_st_dir)); break;
+    case SEG_ST_DUR: snprintf(v, sizeof v, "%d", speedtest_norm_dur(g_st_dur)); break;
+    default:         snprintf(v, sizeof v, "%d", speedtest_norm_multi(g_st_multi)); break;
+    }
+    for (int k = 0; k < n; k++)
+        if (!strcmp(o[k].v, v)) return k;
+    return 0;
+}
+
+static const char *speedtest_seg_html(int which)
+{
+    static const char *const ids[] = { "stsrcseg", "stdirseg", "stdurseg", "stmultiseg" };
+    static const char *const acts[] = { "stsrc", "stdir", "stdur", "stmulti" };
+    static char bufs[4][720];
+    int n, i = which - SEG_ST_SRC;
+    const struct st_opt *opts = speedtest_seg_opts(which, &n);
+    char *buf;
+    int o, hl;
+    if (!opts) return "";
+    buf = bufs[i];
+    hl = g_segdrag == which ? -1 : speedtest_seg_active(which);   /* while dragged the native box is the highlight */
+    o = snprintf(buf, sizeof bufs[0], "<div id='%s' class='seg seg%d stseg2%s'>", ids[i], n, speedtest_locked() ? " dis" : "");
+    for (int k = 0; k < n && o < (int)sizeof bufs[0]; k++)
+        o += snprintf(buf + o, sizeof bufs[0] - (size_t)o, "<a href='act:%s:%s' class='segc%s%s'>%s</a>",
+                      acts[i], opts[k].v, k == hl ? " seg-on" : "",
+                      which == SEG_ST_DUR && !strcmp(opts[k].v, "0") ? " loop" : "", opts[k].lab);
+    if (o < (int)sizeof bufs[0]) snprintf(buf + o, sizeof bufs[0] - (size_t)o, "</div>");
     return buf;
 }
 
-static const char *speedtest_dir_html(void)
+static const char *speedtest_src_html(void)   { return speedtest_seg_html(SEG_ST_SRC); }
+static const char *speedtest_dir_html(void)   { return speedtest_seg_html(SEG_ST_DIR); }
+static const char *speedtest_dur_html(void)   { return speedtest_seg_html(SEG_ST_DUR); }
+static const char *speedtest_multi_html(void) { return speedtest_seg_html(SEG_ST_MULTI); }
+
+/* option cell k of segmented control `which` picked (a tap, the end of a drag): applied and kept, or refused with a toast
+ * while a run is on.  1 when applied. */
+static int speedtest_seg_apply(int which, int k, uint32_t now)
 {
-    static const struct { const char *v; const char *lab; } opts[3] = {
-        { "both", "上下行" }, { "dl", "下行" }, { "ul", "上行" } };
-    static char buf[384];
-    int o = snprintf(buf, sizeof buf, "<div class='stseg'>");
-    for (int i = 0; i < 3; i++)
-        o += snprintf(buf + o, sizeof buf - o, "<a href='act:stdir:%s' class='stsegc%s'>%s</a>",
-                      opts[i].v, !strcmp(g_st_dir, opts[i].v) ? " on" : "", opts[i].lab);
-    snprintf(buf + o, sizeof buf - o, "</div>");
-    return buf;
+    int n;
+    const struct st_opt *opts = speedtest_seg_opts(which, &n);
+    if (!opts || k < 0 || k >= n) return 0;
+    if (speedtest_locked()) {
+        snprintf(g_toast, sizeof g_toast, "测速进行中");
+        g_toast_until = now + 1600;
+        return 0;
+    }
+    switch (which) {
+    case SEG_ST_SRC:   snprintf(g_st_src, sizeof g_st_src, "%s", opts[k].v); break;
+    case SEG_ST_DIR:   snprintf(g_st_dir, sizeof g_st_dir, "%s", opts[k].v); break;
+    case SEG_ST_DUR:   g_st_dur = speedtest_norm_dur(atoi(opts[k].v)); break;
+    case SEG_ST_MULTI: g_st_multi = speedtest_norm_multi(atoi(opts[k].v)); break;
+    }
+    save_settings();
+    return 1;
 }
 
-static const char *speedtest_dur_html(void)
+/* act:stsrc:<v>, act:stdir:<v>, act:stdur:<v>, act:stmulti:<v> (a tap on an option cell, the links of the segments); 1 when
+ * `a` was one of them */
+static int speedtest_option_act(const char *a, uint32_t now)
 {
-    static const struct { int sec; const char *lab; } opts[4] = {
-        { 10, "10s" }, { 15, "15s" }, { 20, "20s" }, { 0, "循环" } };
-    static char buf[420];
-    int o = snprintf(buf, sizeof buf, "<div class='stseg'>");
-    for (int i = 0; i < 4; i++)
-        o += snprintf(buf + o, sizeof buf - o, "<a href='act:stdur:%d' class='stsegc%s'>%s</a>",
-                      opts[i].sec,
-                      g_st_dur == opts[i].sec ? (opts[i].sec == 0 ? " loop on" : " on") : (opts[i].sec == 0 ? " loop" : ""),
-                      opts[i].lab);
-    snprintf(buf + o, sizeof buf - o, "</div>");
-    return buf;
+    static const char *const acts[] = { "stsrc:", "stdir:", "stdur:", "stmulti:" };
+    for (int i = 0; i < 4; i++) {
+        size_t l = strlen(acts[i]);
+        int n;
+        const struct st_opt *opts;
+        if (strncmp(a, acts[i], l)) continue;
+        opts = speedtest_seg_opts(SEG_ST_SRC + i, &n);
+        for (int k = 0; k < n; k++)
+            if (!strcmp(a + l, opts[k].v)) { (void)speedtest_seg_apply(SEG_ST_SRC + i, k, now); break; }
+        return 1;
+    }
+    return 0;
+}
+
+static const char *speedtest_src_label(const char *v)
+{
+    for (size_t k = 0; k < sizeof g_st_src_opts / sizeof g_st_src_opts[0]; k++)
+        if (!strcmp(g_st_src_opts[k].v, v)) return k == 0 ? "自动择优" : g_st_src_opts[k].lab;
+    return v && v[0] ? v : "-";
+}
+
+/* src cut to at most `max` characters (UTF-8), "…" where it was cut */
+static void utf8_clip(char *dst, size_t cap, const char *src, int max)
+{
+    size_t i = 0;
+    int chars = 0;
+    if (!cap) return;
+    dst[0] = 0;
+    if (!src) return;
+    while (src[i] && chars < max) {
+        i++;
+        while (((unsigned char)src[i] & 0xC0) == 0x80) i++;
+        chars++;
+    }
+    if (!src[i]) { snprintf(dst, cap, "%s", src); return; }
+    snprintf(dst, cap, "%.*s…", (int)i, src);
 }
 
 static const char *speedtest_loop_hint_html(void)
@@ -2169,10 +2317,11 @@ static const char *speedtest_loop_hint_html(void)
 
 static const char *speedtest_install_html(void)
 {
-    static char buf[256], esc[160];
-    if (g_st_installed > 0) return "";
-    html_esc(esc, sizeof esc, SPEEDTEST_BIN);
-    snprintf(buf, sizeof buf, "<div class='sthint bad'>未安装：<span class='mono'>%s</span></div>", esc);
+    static char buf[320], esc[160];
+    const char *bin = speedtest_bin_path();
+    if (bin) return "";
+    html_esc(esc, sizeof esc, SPEEDTEST_BIN_PRIMARY);
+    snprintf(buf, sizeof buf, "<div class='sthint bad'>未安装测速器：<span class='mono'>%s</span></div>", esc);
     return buf;
 }
 
@@ -2195,89 +2344,6 @@ static int speedtest_pct(double v, double scale)
     return pct;
 }
 
-static void speedtest_chart_row(char *buf, size_t cap, int *o,
-                                const char *lab, double val, double scale,
-                                const char *unit, const char *cls)
-{
-    int pct = speedtest_pct(val, scale);
-    if (*o >= (int)cap) return;
-    *o += snprintf(buf + *o, cap - (size_t)*o,
-                   "<div class='stbar-row'><span class='stbar-lab'>%s</span>"
-                   "<span class='stbar-box'><span class='stbar-fill %s' style='width:%d%%'></span></span>"
-                   "<span class='stbar-val'>%.1f%s</span></div>",
-                   lab, cls ? cls : "", pct, val, unit);
-}
-
-static const char *speedtest_gauge_html(void)
-{
-    static char buf[640];
-    double cur = 0.0, peak = 0.0, scale = 100.0;
-    const char *label = "待机";
-    char sub[128];
-    int pct;
-    if (g_st_state == ST_STATE_RUNNING) {
-        cur = g_st_cur_mbps;
-        peak = g_st_cur_peak;
-        label = (!strcmp(g_st_phase, "upload")) ? "当前上行" :
-                (!strcmp(g_st_phase, "download")) ? "当前下行" : "测速中";
-        snprintf(sub, sizeof sub, "%s / 峰值 %.1f Mbps", speedtest_phase_label(g_st_phase), peak);
-    } else if (g_st_have_result) {
-        cur = g_st_dl_avg >= g_st_ul_avg ? g_st_dl_avg : g_st_ul_avg;
-        peak = g_st_dl_peak >= g_st_ul_peak ? g_st_dl_peak : g_st_ul_peak;
-        label = "本次速度";
-        snprintf(sub, sizeof sub, "下行 %.1f / 上行 %.1f Mbps", g_st_dl_avg, g_st_ul_avg);
-    } else if (g_st_state == ST_STATE_MISSING) {
-        label = "未安装";
-        snprintf(sub, sizeof sub, "安装测速器后可用");
-    } else if (g_st_state == ST_STATE_FAIL) {
-        label = "失败";
-        snprintf(sub, sizeof sub, "%s", g_st_err[0] ? g_st_err : "测速失败");
-    } else {
-        label = "准备就绪";
-        snprintf(sub, sizeof sub, "点击开始测速");
-    }
-    if (peak > scale) scale = peak;
-    if (cur > scale) scale = cur;
-    pct = speedtest_pct(cur, scale);
-    snprintf(buf, sizeof buf,
-             "<div class='st-card st-gauge'>"
-             "<div class='st-gauge-title'>网速仪表盘</div>"
-             "<div class='st-gauge-face'><span class='st-gauge-num'>%.1f</span><span class='st-gauge-unit'>Mbps</span></div>"
-             "<div class='st-scale'><span class='st-fill' style='width:%d%%'></span></div>"
-             "<div class='st-gauge-sub'>%s · %s</div>"
-             "</div>",
-             cur, pct, label, sub);
-    return buf;
-}
-
-static const char *speedtest_chart_html(void)
-{
-    static char buf[1200];
-    int o = 0;
-    double speed_scale = 100.0;
-    double max_speed = g_st_dl_peak;
-    if (g_st_ul_peak > max_speed) max_speed = g_st_ul_peak;
-    if (g_st_cur_peak > max_speed) max_speed = g_st_cur_peak;
-    if (max_speed > speed_scale) speed_scale = max_speed;
-    o += snprintf(buf + o, sizeof buf - (size_t)o, "<div class='st-card st-chart'><div class='st-chart-title'>测速图表</div>");
-    if (g_st_have_result) {
-        speedtest_chart_row(buf, sizeof buf, &o, "下行", g_st_dl_avg, speed_scale, "M", "");
-        speedtest_chart_row(buf, sizeof buf, &o, "峰值", g_st_dl_peak, speed_scale, "M", "");
-        speedtest_chart_row(buf, sizeof buf, &o, "上行", g_st_ul_avg, speed_scale, "M", "up");
-        speedtest_chart_row(buf, sizeof buf, &o, "峰值", g_st_ul_peak, speed_scale, "M", "up");
-        speedtest_chart_row(buf, sizeof buf, &o, "延迟", g_st_ping, 100.0, "ms", "ping");
-    } else if (g_st_state == ST_STATE_RUNNING) {
-        speedtest_chart_row(buf, sizeof buf, &o, "当前", g_st_cur_mbps, speed_scale, "M", !strcmp(g_st_phase, "upload") ? "up" : "");
-        speedtest_chart_row(buf, sizeof buf, &o, "峰值", g_st_cur_peak, speed_scale, "M", !strcmp(g_st_phase, "upload") ? "up" : "");
-    } else {
-        speedtest_chart_row(buf, sizeof buf, &o, "下行", 0.0, speed_scale, "M", "");
-        speedtest_chart_row(buf, sizeof buf, &o, "上行", 0.0, speed_scale, "M", "up");
-        speedtest_chart_row(buf, sizeof buf, &o, "延迟", 0.0, 100.0, "ms", "ping");
-    }
-    snprintf(buf + o, sizeof buf - (size_t)o, "</div>");
-    return buf;
-}
-
 static double speedtest_display_mbps(void)
 {
     if (g_st_state == ST_STATE_RUNNING) return g_st_cur_mbps;
@@ -2295,33 +2361,60 @@ static double speedtest_display_peak_mbps(void)
     return peak;
 }
 
+/* the state in one word for the pill under the dial, and its class (idle, run, done, fail) */
+static const char *speedtest_phase_pill(const char **cls)
+{
+    *cls = "idle";
+    if (g_st_state == ST_STATE_MISSING) { *cls = "fail"; return "未安装"; }
+    if (g_st_state == ST_STATE_FAIL) { *cls = "fail"; return "测速失败"; }
+    if (g_st_state == ST_STATE_DONE) { *cls = "done"; return "测速完成"; }
+    if (g_st_state != ST_STATE_RUNNING) return "待机就绪";
+    *cls = "run";
+    if (!strcmp(g_st_phase, "download") || !strcmp(g_st_phase, "upload")) return speedtest_phase_label(g_st_phase);
+    if (speedtest_loop_mode()) return "循环测速中";
+    return g_st_phase[0] ? speedtest_phase_label(g_st_phase) : "准备测速";
+}
+
+/* the dial (drawn over #st-gauge-dial by draw_speedtest_widgets: the needle, the speed and Mbps inside it), under it the
+ * state pill and one line: the source and node, the peak while it runs, the error */
 static const char *speedtest_dial_html(void)
 {
-    static char buf[720], sub[160], esc[220];
-    double cur = speedtest_display_mbps();
+    static char buf[900], raw[200], sub[220], esc[320];
+    const char *cls, *pill = speedtest_phase_pill(&cls);
+    char clip[160];
     if (g_st_state == ST_STATE_RUNNING) {
-        snprintf(sub, sizeof sub, "%s / 峰值 %.1f Mbps", speedtest_phase_label(g_st_phase), g_st_cur_peak);
+        if (!strcmp(g_st_phase, "download") || !strcmp(g_st_phase, "upload"))
+            snprintf(raw, sizeof raw, "峰值 %.1f Mbps · %s", g_st_cur_peak, speedtest_src_label(g_st_src));
+        else {
+            utf8_clip(clip, sizeof clip, g_st_msg[0] ? g_st_msg : "正在连接", 20);
+            snprintf(raw, sizeof raw, "%s", clip);
+        }
     } else if (g_st_have_result) {
-        snprintf(sub, sizeof sub, "下行 %.1f / 上行 %.1f Mbps", g_st_dl_avg, g_st_ul_avg);
+        utf8_clip(clip, sizeof clip, g_st_node[0] ? g_st_node : "-", 14);
+        snprintf(raw, sizeof raw, "%s · %s", speedtest_src_label(g_st_source[0] ? g_st_source : g_st_src), clip);
     } else if (g_st_state == ST_STATE_MISSING) {
-        snprintf(sub, sizeof sub, "安装测速器后可用");
+        snprintf(raw, sizeof raw, "安装测速器后可用");
     } else if (g_st_state == ST_STATE_FAIL) {
-        snprintf(sub, sizeof sub, "%s", g_st_err[0] ? g_st_err : "测速失败");
+        utf8_clip(clip, sizeof clip, g_st_err[0] ? g_st_err : "测速失败", 20);
+        snprintf(raw, sizeof raw, "%s", clip);
     } else if (speedtest_loop_mode()) {
-        snprintf(sub, sizeof sub, "循环模式 / 手动停止");
+        snprintf(raw, sizeof raw, "%s · 循环至手动停止%s", speedtest_src_label(g_st_src), g_st_multi > 1 ? " · 多源" : "");
     } else {
-        snprintf(sub, sizeof sub, "准备就绪 / %d秒", g_st_dur);
+        snprintf(raw, sizeof raw, "%s · 单向 %d 秒%s", speedtest_src_label(g_st_src), g_st_dur, g_st_multi > 1 ? " · 多源" : "");
     }
-    html_esc(esc, sizeof esc, sub);
+    html_esc(sub, sizeof sub, raw);
+    html_esc(esc, sizeof esc, pill);
     snprintf(buf, sizeof buf,
              "<div class='st-card st-gauge'>"
              "<div id='st-gauge-dial' class='st-gauge-dial' style='width:184px;height:184px;margin:0 auto'></div>"
-             "<div class='st-gauge-sub'>%.1f Mbps · %s</div>"
+             "<div class='st-pillrow'><span class='st-pill %s'>%s</span></div>"
+             "<div class='st-gauge-sub'>%s</div>"
              "</div>",
-             cur, esc);
+             cls, esc, sub);
     return buf;
 }
 
+/* the live curves: download in the theme's first colour, upload in its second (drawn over #st-chart-dl / -ul) */
 static const char *speedtest_lines_html(void)
 {
     static char buf[720];
@@ -2329,12 +2422,88 @@ static const char *speedtest_lines_html(void)
     double ul = g_st_have_result ? g_st_ul_avg : (g_st_ul_n > 0 ? g_st_ul_hist[g_st_ul_n - 1] / 10.0 : 0.0);
     snprintf(buf, sizeof buf,
              "<div class='st-card st-lines'>"
-             "<div class='st-line-head'>下行折线<b>%.1f Mbps</b></div>"
+             "<div class='st-line-head st-dl'>下行<b>%.1f<small> Mbps</small></b></div>"
              "<div id='st-chart-dl' class='st-line-chart'></div>"
-             "<div class='st-line-head'>上行折线<b>%.1f Mbps</b></div>"
+             "<div class='st-line-head st-ul'>上行<b>%.1f<small> Mbps</small></b></div>"
              "<div id='st-chart-ul' class='st-line-chart'></div>"
              "</div>",
              dl, ul);
+    return buf;
+}
+
+/* one value tile of the result card: a label, the value with its unit, one line under it */
+static int speedtest_kpi(char *buf, size_t cap, const char *cls, const char *lab, int have, double v, const char *unit,
+                         const char *sub)
+{
+    if (have)
+        return snprintf(buf, cap, "<div class='stk %s'><div class='stk-l'>%s</div><div class='stk-v'>%.1f<small> %s</small></div>"
+                        "<div class='stk-s'>%s</div></div>", cls, lab, v, unit, sub);
+    return snprintf(buf, cap, "<div class='stk %s'><div class='stk-l'>%s</div><div class='stk-v dim'>-</div>"
+                    "<div class='stk-s'>%s</div></div>", cls, lab, sub);
+}
+
+/* the result: down / up (average, peak under it), ping and jitter as four tiles, then the node and the carrier */
+static const char *speedtest_result_card_html(void)
+{
+    static char buf[2600];
+    char a[360], b[360], c[300], d[300], s1[64], s2[96], raw[200], node[220], loc[160], note[220];
+    const char *cls, *pill = speedtest_phase_pill(&cls);
+    int have = g_st_have_result, ul_only_msg = have && g_st_ulmsg[0];
+    char clip[160];
+
+    if (have) snprintf(s1, sizeof s1, "峰值 %.1f", g_st_dl_peak);
+    else snprintf(s1, sizeof s1, "峰值 -");
+    if (ul_only_msg) snprintf(s2, sizeof s2, "未测");
+    else if (have) snprintf(s2, sizeof s2, "峰值 %.1f", g_st_ul_peak);
+    else snprintf(s2, sizeof s2, "峰值 -");
+    speedtest_kpi(a, sizeof a, "l", "下行", have, g_st_dl_avg, "Mbps", s1);
+    speedtest_kpi(b, sizeof b, "r", "上行", have && !ul_only_msg, g_st_ul_avg, "Mbps", s2);
+    speedtest_kpi(c, sizeof c, "l", "延迟", have, g_st_ping, "ms", "Ping");
+    speedtest_kpi(d, sizeof d, "r", "抖动", have, g_st_jitter, "ms", "Jitter");
+
+    utf8_clip(clip, sizeof clip, have && g_st_node[0] ? g_st_node : "-", 18);
+    html_esc(node, sizeof node, clip);
+    if (have && (g_st_carrier[0] || g_st_city[0]))
+        snprintf(raw, sizeof raw, "%s%s%s", g_st_carrier, (g_st_carrier[0] && g_st_city[0]) ? " · " : "", g_st_city);
+    else
+        snprintf(raw, sizeof raw, "-");
+    utf8_clip(clip, sizeof clip, raw, 18);
+    html_esc(loc, sizeof loc, clip);
+    note[0] = 0;
+    if (ul_only_msg) {
+        char e[200];
+        utf8_clip(clip, sizeof clip, g_st_ulmsg, 24);
+        html_esc(e, sizeof e, clip);
+        snprintf(note, sizeof note, "<div class='stnote'>%s</div>", e);
+    }
+    snprintf(buf, sizeof buf,
+             "<div class='st-card st-sum'>"
+             "<div class='st-sum-h'>测速结果<span class='st-pill sm %s'>%s</span></div>"
+             "<div class='stk-row'>%s%s</div>"
+             "<div class='stk-row'>%s%s</div>"
+             "<div class='stres'>"
+             "<div class='strow'><span>节点</span><b>%s</b></div>"
+             "<div class='strow last'><span>运营商</span><b>%s</b></div>"
+             "</div>%s"
+             "</div>",
+             cls, pill, a, b, c, d, node, loc, note);
+    return buf;
+}
+
+/* the options: source, direction, time per direction (the loop warned about), one source or four */
+static const char *speedtest_options_html(void)
+{
+    static char buf[4200];
+    snprintf(buf, sizeof buf,
+             "<div class='st-card st-options'>"
+             "<div class='st-caption first'>测速源</div>%s"
+             "<div class='st-caption'>方向</div>%s"
+             "<div class='st-caption'>单向时长</div>%s"
+             "%s"
+             "<div class='st-caption'>并发</div>%s"
+             "</div>",
+             speedtest_src_html(), speedtest_dir_html(), speedtest_dur_html(), speedtest_loop_hint_html(),
+             speedtest_multi_html());
     return buf;
 }
 
@@ -2343,106 +2512,15 @@ static const char *speedtest_home_inline_html(void)
     static char buf[8192];
     if (g_lock_state || !g_st_home_open || !speedtest_binary_ready()) return "";
     snprintf(buf, sizeof buf,
-             "<div class='st-home-panel'>"
-             "%s"
-             "%s"
-             "<div class='st-card st-options'>"
-             "<div class='st-caption'>测速源</div>%s"
-             "<div class='st-caption'>方向</div>%s"
-             "<div class='st-caption'>时长</div>%s"
-             "%s"
-             "</div>"
-             "<div class='st-actionbar'>%s</div>"
-             "</div>",
-             speedtest_dial_html(),
-             speedtest_lines_html(),
-             speedtest_src_html(),
-             speedtest_dir_html(),
-             speedtest_dur_html(),
-             speedtest_loop_hint_html(),
-             speedtest_action_html());
-    return buf;
-}
-static const char *speedtest_status_html(void)
-{
-    static char buf[320], raw[180], esc[256];
-    const char *cls = "idle";
-    if (g_st_state == ST_STATE_RUNNING) {
-        cls = "run";
-        if (speedtest_loop_mode() && g_st_have_result)
-            snprintf(raw, sizeof raw, "循环测速中 / 手动停止");
-        else if (!strcmp(g_st_phase, "download") || !strcmp(g_st_phase, "upload"))
-            snprintf(raw, sizeof raw, "%s %.1f Mbps / 峰值 %.1f",
-                     speedtest_phase_label(g_st_phase), g_st_cur_mbps, g_st_cur_peak);
-        else if (speedtest_loop_mode())
-            snprintf(raw, sizeof raw, "循环测速中 / 手动停止");
-        else if (g_st_phase[0]) snprintf(raw, sizeof raw, "%s", speedtest_phase_label(g_st_phase));
-        else if (g_st_msg[0]) snprintf(raw, sizeof raw, "测速中");
-        else snprintf(raw, sizeof raw, "测速中");
-    } else if (g_st_state == ST_STATE_DONE) {
-        cls = "done";
-        snprintf(raw, sizeof raw, "完成 / 下行 %.1f Mbps", g_st_dl_avg);
-    } else if (g_st_state == ST_STATE_FAIL) {
-        cls = "fail";
-        snprintf(raw, sizeof raw, "%s", g_st_err[0] ? g_st_err : "测速失败");
-    } else if (g_st_state == ST_STATE_MISSING) {
-        cls = "fail";
-        snprintf(raw, sizeof raw, "未安装测速器");
-    } else {
-        snprintf(raw, sizeof raw, "准备就绪 / %d秒", g_st_dur);
-    }
-    html_esc(esc, sizeof esc, raw);
-    snprintf(buf, sizeof buf, "<div class='ststat %s'>%s</div>", cls, esc);
+             "<div class='st-home-panel'>%s<div class='st-actionbar'>%s</div>%s%s</div>",
+             speedtest_dial_html(), speedtest_action_html(), speedtest_lines_html(), speedtest_options_html());
     return buf;
 }
 
-static const char *speedtest_result_html(void)
-{
-    static char buf[1400], node[192], source[96], loc[128], ul[192], err[192];
-    char loc_raw[96];
-    if (g_st_have_result) {
-        html_esc(node, sizeof node, g_st_node[0] ? g_st_node : "-");
-        html_esc(source, sizeof source, g_st_source[0] ? g_st_source : "-");
-        if (g_st_carrier[0] || g_st_city[0])
-            snprintf(loc_raw, sizeof loc_raw, "%s%s%s", g_st_carrier, (g_st_carrier[0] && g_st_city[0]) ? " / " : "", g_st_city);
-        else
-            snprintf(loc_raw, sizeof loc_raw, "-");
-        html_esc(loc, sizeof loc, loc_raw);
-        snprintf(ul, sizeof ul, "%.1f / %.1f Mbps", g_st_ul_avg, g_st_ul_peak);
-        snprintf(buf, sizeof buf,
-                 "<div class='stres'>"
-                 "<div class='strow'><span>节点</span><b>%s</b></div>"
-                 "<div class='strow'><span>来源</span><b>%s</b></div>"
-                 "<div class='strow'><span>位置</span><b>%s</b></div>"
-                 "<div class='strow'><span>下行</span><b>%.1f / %.1f Mbps</b></div>"
-                 "<div class='strow'><span>上行</span><b>%s</b></div>"
-                 "<div class='strow'><span>延迟</span><b>%.1f ms / 抖动 %.1f ms</b></div>"
-                 "</div>",
-                 node, source, loc, g_st_dl_avg, g_st_dl_peak, ul, g_st_ping, g_st_jitter);
-        return buf;
-    }
-    if (g_st_state == ST_STATE_FAIL) {
-        html_esc(err, sizeof err, g_st_err[0] ? g_st_err : "测速失败");
-        snprintf(buf, sizeof buf, "<div class='stempty bad'>%s</div>", err);
-        return buf;
-    }
-    if (g_st_state == ST_STATE_RUNNING && speedtest_loop_mode()) return "<div class='stempty'>循环测速中，手动停止前不会自动结束。</div>";
-    if (g_st_state == ST_STATE_RUNNING) return "<div class='stempty'>测速进行中，结果稍后显示。</div>";
-    if (g_st_state == ST_STATE_MISSING) return "<div class='stempty'>安装测速器后显示结果。</div>";
-    return "<div class='stempty'>暂无测速结果。</div>";
-}
-
+/* (the r53 name of the result card) */
 static const char *speedtest_log_card_html(void)
 {
-    static char buf[2200];
-    snprintf(buf, sizeof buf,
-             "<div class='st-card st-log'>"
-             "<div class='st-caption'>测速日志</div>"
-             "%s%s"
-             "</div>",
-             speedtest_status_html(),
-             speedtest_result_html());
-    return buf;
+    return speedtest_result_card_html();
 }
 
 static int hsr_freq_is_whitelist(long arfcn)
@@ -6704,8 +6782,8 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "STDIRSEG", speedtest_dir_html() };
     t[i++] = (struct kv){ "STDURSEG", speedtest_dur_html() };
     t[i++] = (struct kv){ "STLOOPHINT", speedtest_loop_hint_html() };
-    t[i++] = (struct kv){ "STSTATUS", speedtest_status_html() };
-    t[i++] = (struct kv){ "STRESULT", speedtest_result_html() };
+    t[i++] = (struct kv){ "STMULTISEG", speedtest_multi_html() };
+    t[i++] = (struct kv){ "STOPTIONS", speedtest_options_html() };
     t[i++] = (struct kv){ "STLOGCARD", speedtest_log_card_html() };
     t[i++] = (struct kv){ "STACTION", speedtest_action_html() };
     t[i++] = (struct kv){ "STINSTALL", speedtest_install_html() };
@@ -8438,6 +8516,29 @@ static void handle_modal_tap(drm_disp_t *disp, int x, int y, uint32_t now,
 
 /* Draw the sliding segmented-control highlight box at the finger, over cached fb.
  * n = number of cells. */
+/* The segmented control under a landing finger, which is then only armed (r53): which (1 net mode, 2 auto-off, 3 refresh,
+ * SEG_ST_SRC.. the speed test's source, direction, duration, sources), its cell count and its box; the hit band reaches 4 px
+ * above and below it.  The speed test's are not armed while a run is on (their taps say 测速进行中).  1 when one is hit. */
+static int seg_arm_at(int x, int y, int *which, int *n, int *bx, int *by, int *bw, int *bh)
+{
+    static const struct { const char *sel; int which; } segs[] = {
+        { "#netseg", 1 }, { "#autoseg", 2 }, { "#refreshseg", 3 },
+        { "#stsrcseg", SEG_ST_SRC }, { "#stdirseg", SEG_ST_DIR }, { "#stdurseg", SEG_ST_DUR }, { "#stmultiseg", SEG_ST_MULTI },
+    };
+    for (size_t i = 0; i < sizeof segs / sizeof segs[0]; i++) {
+        if (segs[i].which >= SEG_ST_SRC && speedtest_locked()) continue;
+        if (!html_view_rect(segs[i].sel, bx, by, bw, bh)) continue;
+        if (x < *bx || x >= *bx + *bw || y < *by - 4 || y >= *by + *bh + 4) continue;
+        *which = segs[i].which;
+        if (*which == 1) *n = NNETMODES;
+        else if (*which == 2) *n = 6;
+        else if (*which == 3) *n = 5;
+        else (void)speedtest_seg_opts(*which, n);
+        return 1;
+    }
+    return 0;
+}
+
 static void seg_box(drm_disp_t *d, int sx, int sy, int sw, int sh, int n, int fx)
 {
     restore_fb(d);
@@ -8791,7 +8892,7 @@ int main(void)
     int lock_holding = 0;                    /* finger down on the locked preview */
     uint32_t lock_down_ms = 0;
     int segging = 0, seg_x = 0, seg_y = 0, seg_w = 0, seg_h = 0;   /* segmented control drag */
-    int seg_which = 0, seg_n = 4;   /* 1 = net mode, 2 = auto-off, 3 = refresh */
+    int seg_which = 0, seg_n = 4;   /* 1 = net mode, 2 = auto-off, 3 = refresh, SEG_ST_SRC.. the speed test options */
     int armed = 0;   /* pressed on a control (1..3 slider, 4 segmented), not yet taken */
     const int W = disp.width, H = disp.height;
     devui_ext_t ext;
@@ -9447,15 +9548,9 @@ int main(void)
                 } else if (html_view_rect("#blur-bar", &bx, &by, &bw, &bh) &&
                            x >= bx && x < bx + bw && y >= by - CTRL_HIT_PX && y < by + bh + CTRL_HIT_PX) {
                     armed = 3; bar_x = bx; bar_w = bw;   /* glass blur */
-                } else {   /* segmented controls: net mode / auto-off / refresh */
+                } else {   /* segmented controls: net mode / auto-off / refresh / the speed test's options */
                     int which = 0, n = 4;
-                    if (html_view_rect("#netseg", &bx, &by, &bw, &bh) &&
-                        x >= bx && x < bx + bw && y >= by - 4 && y < by + bh + 4) { which = 1; n = NNETMODES; }
-                    else if (html_view_rect("#autoseg", &bx, &by, &bw, &bh) &&
-                             x >= bx && x < bx + bw && y >= by - 4 && y < by + bh + 4) { which = 2; n = 6; }
-                    else if (html_view_rect("#refreshseg", &bx, &by, &bw, &bh) &&
-                             x >= bx && x < bx + bw && y >= by - 4 && y < by + bh + 4) { which = 3; n = 5; }
-                    if (which) {
+                    if (seg_arm_at(x, y, &which, &n, &bx, &by, &bw, &bh)) {
                         armed = 4; seg_which = which; seg_n = n;
                         seg_x = bx; seg_y = by; seg_w = bw; seg_h = bh;
                     }
@@ -9635,7 +9730,10 @@ int main(void)
                         snprintf(g_net_pending, sizeof g_net_pending, "%s", netmode_value(c));
                     } else if (seg_which == 2) {
                         g_autooff_ms = g_autooffs[c].ms; last_act = now; save_settings();
-                    } else {
+                    } else if (seg_which >= SEG_ST_SRC) {
+                        (void)speedtest_seg_apply(seg_which, c, now);   /* refused with a toast while a run is on */
+                        last_act = now;
+                    } else if (seg_which == 3) {
                         g_refresh_ms = normalize_refresh_ms(g_refresh_rates[c].ms);
                         (void)datad_set_refresh_ms(g_refresh_ms);
                         if (g_refresh_ms > 0) {
@@ -10367,21 +10465,7 @@ int main(void)
                             last_act = now;
                             need_render = 1;
                         }
-                        else if (!strncmp(a, "stsrc:", 6)) {
-                            snprintf(g_st_src, sizeof g_st_src, "%s", speedtest_norm_src(a + 6));
-                            save_settings();
-                            last_act = now;
-                            need_render = 1;
-                        }
-                        else if (!strncmp(a, "stdir:", 6)) {
-                            snprintf(g_st_dir, sizeof g_st_dir, "%s", speedtest_norm_dir(a + 6));
-                            save_settings();
-                            last_act = now;
-                            need_render = 1;
-                        }
-                        else if (!strncmp(a, "stdur:", 6)) {
-                            g_st_dur = speedtest_norm_dur(atoi(a + 6));
-                            save_settings();
+                        else if (speedtest_option_act(a, now)) {   /* stsrc: stdir: stdur: stmulti: (locked while running) */
                             last_act = now;
                             need_render = 1;
                         }
