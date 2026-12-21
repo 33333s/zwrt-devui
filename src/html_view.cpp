@@ -2295,6 +2295,30 @@ extern "C" int html_view_rect(const char *sel, int *x, int *y, int *w, int *h)
     return (*w > 1 && *h > 1);
 }
 
+/* The laid-out border box of the idx-th element (0-based, document order) matching a CSS selector; the count of matches when
+ * idx < 0 (the boxes untouched).  For the host tests: the cells of a segmented control, every card of a page. */
+extern "C" int html_view_rect_nth(const char *sel, int idx, int *x, int *y, int *w, int *h)
+{
+    if (!g_doc) return 0;
+    element::ptr root = g_doc->root();
+    if (!root) return 0;
+    elements_list all = root->select_all(sel);
+    if (idx < 0) return (int)all.size();
+    int i = 0;
+    for (auto &el : all) {
+        if (i++ != idx) continue;
+        position p = el->get_placement();          /* the content box: grown by the padding and the border (px) */
+        const css_margins &pd = el->css().get_padding();
+        const css_borders &bd = el->css().get_borders();
+        float l = pd.left.val() + bd.left.width.val(), r = pd.right.val() + bd.right.width.val();
+        float t = pd.top.val() + bd.top.width.val(), b = pd.bottom.val() + bd.bottom.width.val();
+        int sy = g_doc_overlay ? 0 : g_scroll_y;
+        *x = R(p.x - l); *y = R(p.y - t) - sy; *w = R(p.x + p.width + r) - R(p.x - l); *h = R(p.y + p.height + b) - R(p.y - t);
+        return (*w > 1 && *h > 1);
+    }
+    return 0;
+}
+
 /* Draw a value series as a polyline inside the rect. vals normalized by
  * [vmin,vmax]; top = vmax. fill_a>0 fills the area under the line at that alpha. */
 extern "C" void html_view_polyline(int x, int y, int w, int h,

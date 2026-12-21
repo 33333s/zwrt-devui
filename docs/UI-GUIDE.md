@@ -230,7 +230,7 @@ TopFlow（MU5252）专用令牌，在其他机型上为空或 `—`：
 
 `{{SPUNITCLASS}}` 是 `on`/`off`，配合 CSS 的 `.sw.on` / `.sw.off` 把圆钮画在右/左，就是一个拨动开关。
 
-> 滑条/分段控件类（亮度 `id="bright-bar"`、选网 `id="netseg"`）由程序按元素 `id` 定位并处理点击/拖动，所以这些元素**要带对应的 `id`**。
+> 滑条/分段控件类（亮度 `id="bright-bar"`、选网 `id="netseg"`、测速页的 `stsrcseg` / `stdirseg` / `stdurseg` / `stmultiseg`）由程序按元素 `id` 定位并处理点击/拖动，所以这些元素**要带对应的 `id`**。
 
 ---
 
@@ -366,4 +366,6 @@ adb push 04-about.html /data/plugins/zwrt-devui/ui/
 
 ## Optional speedtest page
 
-The "更多功能" page may show a `网络测速` tile when `/data/plugins/better-speedtest/better-speedtest` is installed and executable. The tile opens `ui/subpages/speedtest.html`, which uses DevUI-native drawing for the gauge and line charts. Duration `0` is loop mode: the button turns into a loop start action and the page shows an orange traffic warning until the user taps stop. Locked preview mode does not expose speedtest controls; backend detection still runs for after unlock.
+The "更多功能" page shows a `网络测速` tile when better-speedtest is installed and executable: `/usr/bin/better-speedtest` (the OpenWrt package) first, else `/data/plugins/better-speedtest/better-speedtest` (the ZTE plugin). The tile opens `ui/subpages/speedtest.html`: the dial (DevUI-native, the speed and Mbps inside it) with a state pill and one line under it, the start / stop button, the live download / upload curves (native), the result card (download and upload average with the peak, ping, jitter, node, carrier) and the options.
+
+The four option rows - 测速源 (`#stsrcseg`), 方向 (`#stdirseg`), 单向时长 (`#stdurseg`), 并发 (`#stmultiseg`: one source or `--multi 4`) - are table tracks of equal cells over the card's width (one line, never wrapped) and armed segments like `#netseg`: a vertical drag over them scrolls the page with the option untouched, a horizontal drag or a tap picks one. While a run is on they are dimmed and not armed; a tap shows the toast 测速进行中. Duration `0` is loop mode: the button turns into 开始循环测速 and the page shows an orange traffic warning until the user taps stop. A run started here writes `/tmp/better-speedtest.meta.json` (`src`, `dir`, `dur`, `multi`, `node`) so the LuCI page (网络 → 网络测速) shows its parameters. Locked preview mode does not expose speedtest controls; backend detection still runs for after unlock. Host test: `tests/ui/speedtest_ui_test.c`.
