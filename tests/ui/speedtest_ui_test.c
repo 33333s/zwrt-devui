@@ -12,6 +12,7 @@
  *     untouched, a tap sets the cell it landed on; while a run is on they are dimmed, never armed, and a tap only says
  *     测速进行中
  *   - the run's parameters for the web page (better-speedtest.meta.json) and st_multi kept in devui.conf
+ *   - a run is a `better-speedtest test` process; the web page's `nodes` / `ip` lookups are not (its cmdline)
  * ST_SHOT_DIR=dir: the frames as PPM (02-functions, the page in each state, top, middle and end; ubus build only).
  * ST_WALLPAPER=dir: with dir/wallpaper.jpg and dir/wallpaper.conf (the glass look).
  *
@@ -329,6 +330,19 @@ int main(void)
     check(fi >= 0, "02-functions.html is a page");
     snprintf(fp, sizeof fp, "%s", fi >= 0 ? g_pages[fi] : "");
     snprintf(sp, sizeof sp, "%s/subpages/speedtest.html", UI_DIR);
+
+    /* ---- a run, not a lookup: argv[1] is test ---- */
+    {
+        static const char run[] = "/usr/bin/better-speedtest\0test\0--json\0--src\0auto\0";
+        static const char nodes[] = "/usr/bin/better-speedtest\0nodes\0--src\0all\0";
+        static const char ip[] = "/usr/bin/better-speedtest\0ip\0";
+        static const char testx[] = "/usr/bin/better-speedtest\0testx\0";
+        check(speedtest_cmdline_is_test(run, sizeof run - 1), "cmdline: better-speedtest test ... is a run");
+        check(!speedtest_cmdline_is_test(nodes, sizeof nodes - 1), "cmdline: better-speedtest nodes (the web page's lookup) is not");
+        check(!speedtest_cmdline_is_test(ip, sizeof ip - 1), "cmdline: better-speedtest ip is not");
+        check(!speedtest_cmdline_is_test(testx, sizeof testx - 1), "cmdline: testx is not");
+        check(speedtest_cmdline_is_test("/x\0test", 7) && !speedtest_cmdline_is_test("/x", 2), "cmdline: test without a trailing NUL; argv[0] alone");
+    }
 
     /* ---- the binary and the tile ---- */
     check(speedtest_bin_path() == NULL, "no binary: none found");

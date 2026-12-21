@@ -1664,11 +1664,30 @@ static long g_st_pid;
 static uint32_t g_st_scan_at;
 static int g_st_scan_due = 1;
 
+/* argv of a better-speedtest process (/proc/<pid>/cmdline: n bytes, NUL-separated): a run is `better-speedtest test ...`;
+ * the `ip` and `nodes` lookups of the web page are not one (counted, they showed a run on the screen while LuCI loaded
+ * its node list) */
+static int speedtest_cmdline_is_test(const char *buf, size_t n)
+{
+    size_t a0 = 0;
+    while (a0 < n && buf[a0]) a0++;            /* argv[0] */
+    if (a0 + 5 > n) return 0;
+    return !memcmp(buf + a0 + 1, "test", 4) && (a0 + 5 == n || buf[a0 + 5] == 0);
+}
+
 static int speedtest_is_pid(long pid)
 {
-    char path[48], comm[32];
+    char path[48], comm[32], cmd[256];
+    int fd;
+    ssize_t n;
     snprintf(path, sizeof path, "/proc/%ld/comm", pid);
-    return pid > 0 && read_line_file(path, comm, sizeof comm) && !strcmp(comm, "better-speedtes");
+    if (!(pid > 0 && read_line_file(path, comm, sizeof comm) && !strcmp(comm, "better-speedtes"))) return 0;
+    snprintf(path, sizeof path, "/proc/%ld/cmdline", pid);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    n = read(fd, cmd, sizeof cmd);
+    close(fd);
+    return n > 0 && speedtest_cmdline_is_test(cmd, (size_t)n);
 }
 
 static int speedtest_running(void)
