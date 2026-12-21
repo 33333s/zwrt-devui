@@ -7617,8 +7617,10 @@ static void maybe_dump_fb(drm_disp_t *d);
  * center comes down only from the status bar strip at the top, the SMS list
  * comes up only from the page-dot strip at the bottom. A drag that starts in
  * the middle of a page scrolls it, swipes to the next page or is a sloppy tap,
- * never a sheet. Closing stays easy: the reverse pull anywhere once the sheet
- * is scrolled to that end, or from its grabber strip at any scroll.
+ * never a sheet. Closing stays easy and never fights a scroll: the reverse
+ * pull anywhere once the sheet is at that end of its scroll (the control
+ * center at its end, where its grabber pill is; the SMS list at its top), and
+ * the SMS list also by a pull from the status bar, which never scrolls.
  *
  * Every drag first travels GESTURE_SLOP_PX, then picks one axis and keeps it
  * (gesture_classify): a sheet only within ~27 degrees of vertical, a page
@@ -7648,10 +7650,10 @@ static int sheet_pull_allowed(int dir, int sy, int H, int sheet, int subpage, in
     int top = sy < TOP_PULL_ZONE_PX, bottom = sy >= H - BOTTOM_PULL_ZONE_PX;
     *which = *closing = 0;
     if (dir > 0) {
-        if (sheet == SHEET_SMS) *closing = scroll <= 0 || top;
+        if (sheet == SHEET_SMS) *closing = scroll <= 0 || sy < DEVUI_EXT_STATUSBAR_H;
         else if (!subpage && top && (scroll <= 0 || sy < DEVUI_EXT_STATUSBAR_H)) *which = SHEET_CONTROL;
     } else {
-        if (sheet == SHEET_CONTROL) *closing = scroll >= maxs || bottom;
+        if (sheet == SHEET_CONTROL) *closing = scroll >= maxs;
         else if (!subpage && bottom && scroll >= maxs) *which = SHEET_SMS;
     }
     return *which || *closing;

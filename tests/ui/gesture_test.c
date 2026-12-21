@@ -9,7 +9,8 @@
  *                      scrolls, swipes or does nothing; a diagonal drag is no
  *                      sheet; a drag inside the slop has not decided yet;
  *                      an open sheet closes by the reverse pull anywhere at its
- *                      scroll end, or from its grabber strip at any scroll
+ *                      scroll end (the SMS list also from the status bar);
+ *                      a tall sheet scrolls first, from anywhere
  *   queued_sheet_ok    a stroke seen only after the release: stricter
  *   sheet_pull_decide  release: position, flick, pulled back from the deepest
  *                      point (cancel, as iOS Control Center)
@@ -102,12 +103,15 @@ static void classify_cases(void)
     check(gesture_classify(240, -40, 10, &c) == GES_NONE, "control center: no page swipe inside a sheet");
     c = in_sheet(SHEET_CONTROL, 0, 200);
     check(gesture_classify(240, 0, -60, &c) == GES_SCROLL, "tall control center not at its end: up scrolls");
-    check(gesture_classify(470, 0, -60, &c) == GES_SHEET, "tall control center: up from its grabber strip closes it");
+    check(gesture_classify(470, 0, -60, &c) == GES_SCROLL, "tall control center at its top: up from the bottom scrolls it (no close)");
+    c = in_sheet(SHEET_CONTROL, 200, 200);
+    check(gesture_classify(240, 0, -60, &c) == GES_SHEET, "tall control center at its end: up anywhere closes it");
     c = in_sheet(SHEET_SMS, 0, 400);
     check(gesture_classify(240, 0, 60, &c) == GES_SHEET, "SMS list at its top: down anywhere closes it");
     c = in_sheet(SHEET_SMS, 150, 400);
     check(gesture_classify(240, 0, 60, &c) == GES_SCROLL, "SMS list scrolled: down in the middle scrolls");
-    check(gesture_classify(30, 0, 60, &c) == GES_SHEET, "SMS list scrolled: down from its top strip closes it");
+    check(gesture_classify(10, 0, 60, &c) == GES_SHEET, "SMS list scrolled: down from the status bar closes it");
+    check(gesture_classify(34, 0, 60, &c) == GES_SCROLL, "SMS list scrolled: down from its first content rows scrolls");
 
     /* second-level pages */
     c = (struct gesture_ctx){ HH, 0, 1, 0, 0, 5, 1 };
