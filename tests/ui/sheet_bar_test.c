@@ -166,7 +166,7 @@ static void real_case(drm_disp_t *d, int dir, const char *name)
     g_cur = 0; g_scroll = 0;
     invalidate_render_html_cache();
     render(d, g_pages[0]);
-    began = sheet_pull_begin(d, dir, 0);   /* g_slide_a: home as on screen, g_slide_b: the sheet */
+    began = sheet_pull_begin(d, dir, dir > 0 ? 10 : H - 10, 0);   /* from the status bar / the dot strip; g_slide_a: home as on screen, g_slide_b: the sheet */
     snprintf(what, sizeof what, "%s: a pull on the home page opens it", name);
     check(began && !g_pull.closing && g_pull.which == (dir > 0 ? SHEET_CONTROL : SHEET_SMS), what);
     if (!began) return;

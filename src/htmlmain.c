@@ -2978,7 +2978,7 @@ static void draw_sms_icon(void)
     html_view_line(ex + ew - 2.f, fy, ex + ew / 2.f, my, th, RGB3(g_sbar_fg), 255);
 }
 
-/* ---- band lock (éé¢): comma-list band sets ---- */
+/* ---- band lock (锁频): comma-list band sets ---- */
 /* Status bar text vertically centered on the bar by its digits. */
 static int sbar_text_y(int size)
 {
@@ -7278,7 +7278,6 @@ static void draw_speedtest_widgets(void)
 }
 
 /* ---- pulled sheets: open/close with a vertical slide ---- */
-#define EDGE_PULL_PX 60      /* vertical travel that commits a sheet pull */
 /* The U60 Pro panel is mounted upside down, so the framebuffer holds the page
  * rotated 180 degrees; the TopFlow panel is upright (set in main()). */
 static int g_panel_rot = 1;
@@ -7612,31 +7611,155 @@ static void sheet_snapshot(drm_disp_t *d, uint16_t *dst)
 static void render(drm_disp_t *disp, const char *path);
 static void maybe_dump_fb(drm_disp_t *d);
 
-/* What a vertical pull anywhere on the screen does, by finger direction (dir
- * > 0 down): on a top-level page down opens the control center and up the
- * SMS list; inside a sheet the reverse pull closes it. A page that scrolls
- * gives the pull to the sheet only once it is at that end, so down at the top
- * and up at the bottom (maxs: the page's scroll range). */
-static int sheet_pull_target(int dir, int maxs, int *which, int *closing)
+/* ---- gesture disambiguation (pure functions; tests/ui/gesture_test.c) ----
+ *
+ * Opening a sheet is an edge gesture, as on iOS / HarmonyOS: the control
+ * center comes down only from the status bar strip at the top, the SMS list
+ * comes up only from the page-dot strip at the bottom. A drag that starts in
+ * the middle of a page scrolls it, swipes to the next page or is a sloppy tap,
+ * never a sheet. Closing stays easy: the reverse pull anywhere once the sheet
+ * is scrolled to that end, or from its grabber strip at any scroll.
+ *
+ * Every drag first travels GESTURE_SLOP_PX, then picks one axis and keeps it
+ * (gesture_classify): a sheet only within ~27 degrees of vertical, a page
+ * swipe or edge-back within ~39 degrees of horizontal, a scroll otherwise
+ * vertical; the band in between is nothing. */
+#define GESTURE_SLOP_PX      8    /* travel before a drag picks its axis */
+#define TOP_PULL_ZONE_PX     44   /* the status bar (26) and the strip under it */
+#define BOTTOM_PULL_ZONE_PX  36   /* the page-dot strip */
+#define SHEET_AXIS_RATIO     2    /* sheet pull: |dy| >= 2 |dx| */
+#define QUEUED_AXIS_RATIO    3    /* a stroke only seen after release: stricter */
+#define QUEUED_SHEET_PX      72   /* ... and longer */
+#define SHEET_COMMIT_PCT     30   /* released past 30% of the screen: it goes */
+#define SHEET_FLICK_V        600.0f   /* px/s: a flick commits (or cancels) at any travel */
+#define SHEET_FLICK_MIN_PX   24
+#define SHEET_REVERSE_PX     24   /* pulled back this far from the deepest point: cancel */
+#define SHEET_PROJECT_S      0.12f    /* release position projected this far ahead */
+#define VEL_WINDOW_MS        90
+#define VEL_STALE_MS         80   /* finger resting this long before the release: no velocity */
+
+enum { GES_PENDING, GES_NONE, GES_SHEET, GES_BACK, GES_PAGE, GES_SCROLL };
+
+/* What a vertical pull starting at sy (logical row) in direction dir (> 0
+ * down) may do: open a sheet (*which) or close the open one (*closing). */
+static int sheet_pull_allowed(int dir, int sy, int H, int sheet, int subpage, int scroll, int maxs,
+                              int *which, int *closing)
 {
+    int top = sy < TOP_PULL_ZONE_PX, bottom = sy >= H - BOTTOM_PULL_ZONE_PX;
     *which = *closing = 0;
-    if (dir > 0 ? g_scroll > 0 : g_scroll < maxs) return 0;
     if (dir > 0) {
-        if (g_sheet == SHEET_SMS) *closing = 1;
-        else if (!g_subpage[0]) *which = SHEET_CONTROL;
+        if (sheet == SHEET_SMS) *closing = scroll <= 0 || top;
+        else if (!subpage && top && (scroll <= 0 || sy < DEVUI_EXT_STATUSBAR_H)) *which = SHEET_CONTROL;
     } else {
-        if (g_sheet == SHEET_CONTROL) *closing = 1;
-        else if (!g_subpage[0]) *which = SHEET_SMS;
+        if (sheet == SHEET_CONTROL) *closing = scroll >= maxs || bottom;
+        else if (!subpage && bottom && scroll >= maxs) *which = SHEET_SMS;
     }
     return *which || *closing;
 }
 
+static int sheet_pull_target(int dir, int sy, int H, int maxs, int *which, int *closing)
+{
+    return sheet_pull_allowed(dir, sy, H, g_sheet, g_subpage[0] != 0, g_scroll, maxs, which, closing);
+}
+
+struct gesture_ctx {
+    int H, sheet, subpage, scroll, maxs, npages;
+    int back_ok;     /* an edge-back may start where the finger went down */
+};
+
+/* One decision per drag, once it has travelled the slop. */
+static int gesture_classify(int sy, int dx, int dy, const struct gesture_ctx *c)
+{
+    int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy, which, closing;
+    if (adx * adx + ady * ady < GESTURE_SLOP_PX * GESTURE_SLOP_PX) return GES_PENDING;
+    if (ady >= adx * SHEET_AXIS_RATIO &&
+        sheet_pull_allowed(dy > 0 ? 1 : -1, sy, c->H, c->sheet, c->subpage, c->scroll, c->maxs, &which, &closing))
+        return GES_SHEET;
+    if (adx * 4 >= ady * 5) {
+        if (dx > 0 && c->back_ok) return GES_BACK;
+        if (!c->subpage && c->npages > 1) return GES_PAGE;
+        return GES_NONE;
+    }
+    if (ady > adx && c->maxs > 0) return GES_SCROLL;
+    return GES_NONE;
+}
+
+/* A stroke seen only as its two ends after the release (the loop was busy):
+ * no velocity, no path, so a stricter cone and a longer travel. */
+static int queued_sheet_ok(int sy, int dx, int dy, int H, int sheet, int subpage, int scroll, int maxs)
+{
+    int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy, which, closing;
+    return ady >= QUEUED_SHEET_PX && ady >= adx * QUEUED_AXIS_RATIO &&
+           sheet_pull_allowed(dy > 0 ? 1 : -1, sy, H, sheet, subpage, scroll, maxs, &which, &closing);
+}
+
+/* A finger that lands on a slider or a segmented control only arms it (as
+ * UISlider / a HarmonyOS slider inside a scrolling list): past CTRL_SLOP_PX a
+ * mostly horizontal drag takes the control, a vertical one gives the drag to
+ * the page (scroll, pull) with the value untouched, and a release inside the
+ * slop is a tap that sets it there. The hit band reaches CTRL_HIT_PX above and
+ * below the 14 px bar, safe now that landing on it changes nothing. */
+#define CTRL_SLOP_PX 6
+#define CTRL_HIT_PX  12
+enum { CTRL_WAIT, CTRL_TAKE, CTRL_RELEASE };
+
+static int ctrl_arm_decide(int dx, int dy)
+{
+    int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+    if (adx * adx + ady * ady < CTRL_SLOP_PX * CTRL_SLOP_PX) return CTRL_WAIT;
+    return adx >= ady ? CTRL_TAKE : CTRL_RELEASE;
+}
+
+/* Finger velocity over the last VEL_WINDOW_MS of samples. */
+#define VEL_N 16
+struct vel_track { int n, head; uint32_t t[VEL_N]; int p[VEL_N]; };
+
+static void vel_reset(struct vel_track *v) { v->n = v->head = 0; }
+
+static void vel_push(struct vel_track *v, uint32_t t, int p)
+{
+    int last = (v->head + VEL_N - 1) % VEL_N;
+    if (v->n && v->t[last] == t) { v->p[last] = p; return; }
+    v->t[v->head] = t; v->p[v->head] = p;
+    v->head = (v->head + 1) % VEL_N;
+    if (v->n < VEL_N) v->n++;
+}
+
+/* px/s, positive along increasing p; 0 with fewer than two samples or a
+ * finger that rested before letting go. */
+static float vel_get(const struct vel_track *v, uint32_t now)
+{
+    if (v->n < 2) return 0.f;
+    int ni = (v->head + VEL_N - 1) % VEL_N, oi = ni;
+    if (now - v->t[ni] > VEL_STALE_MS) return 0.f;
+    for (int k = 1; k < v->n; k++) {
+        int i = (v->head + VEL_N - 1 - k) % VEL_N;
+        oi = i;
+        if (v->t[ni] - v->t[i] >= VEL_WINDOW_MS) break;
+    }
+    uint32_t dt = v->t[ni] - v->t[oi];
+    return dt ? (float)(v->p[ni] - v->p[oi]) * 1000.f / (float)dt : 0.f;
+}
+
+/* Release of a live sheet pull: travel and peak along the pull direction,
+ * v its velocity (px/s, > 0 still going). A flick decides by itself; a pull
+ * brought back from its deepest point cancels; otherwise the position
+ * projected a little ahead must be past SHEET_COMMIT_PCT of the screen. */
+static int sheet_pull_decide(int travel, int peak, float v, int H)
+{
+    if (v <= -SHEET_FLICK_V) return 0;
+    if (v >= SHEET_FLICK_V && travel >= SHEET_FLICK_MIN_PX) return 1;
+    if (peak - travel >= SHEET_REVERSE_PX && v <= 0.f) return 0;
+    return (float)travel + v * SHEET_PROJECT_S >= (float)(H * SHEET_COMMIT_PCT / 100);
+}
+
 /* A quick vertical stroke of dy that was only seen after the release: slide
  * the sheet the whole way. Returns 1 when the pull was used. */
-static int sheet_edge_pull(drm_disp_t *d, int dy, int maxs)
+static int sheet_edge_pull(drm_disp_t *d, int sy, int dx, int dy, int maxs)
 {
     int which, closing;
-    if ((dy < 0 ? -dy : dy) < EDGE_PULL_PX || !sheet_pull_target(dy > 0 ? 1 : -1, maxs, &which, &closing))
+    if (!queued_sheet_ok(sy, dx, dy, d->height, g_sheet, g_subpage[0] != 0, g_scroll, maxs) ||
+        !sheet_pull_target(dy > 0 ? 1 : -1, sy, d->height, maxs, &which, &closing))
         return 0;
 
     sheet_snapshot(d, g_slide_a);                 /* frame on screen now */
@@ -7668,6 +7791,8 @@ static struct {
     int active, which, closing, vis;
     int from_top;   /* edge the sheet hangs from: control center top, SMS bottom */
     int dir;        /* finger direction: +1 down, -1 up */
+    int peak;       /* deepest travel so far (a pull brought back cancels) */
+    struct vel_track vel;   /* finger travel over time, from the first move after the far frame */
 } g_pull;
 
 /* Rows of the moving sheet on screen for a finger travel of dy. */
@@ -7693,14 +7818,14 @@ static void sheet_pull_draw(drm_disp_t *d, int vis)
 /* A vertical drag heading down (dir > 0) or up: prepare the far frame
  * quietly and leave the state as it was. Returns 1 when a sheet can open or
  * close this way. */
-static int sheet_pull_begin(drm_disp_t *d, int dir, int maxs)
+static int sheet_pull_begin(drm_disp_t *d, int dir, int sy, int maxs)
 {
     const int H = d->height;
     int which, closing;
     char sub[sizeof g_subpage], sub_path[sizeof g_subpage_path];
     int sheet = g_sheet, scroll = g_scroll;
 
-    if (!sheet_pull_target(dir, maxs, &which, &closing)) return 0;
+    if (!sheet_pull_target(dir, sy, H, maxs, &which, &closing)) return 0;
 
     snprintf(sub, sizeof sub, "%s", g_subpage);
     snprintf(sub_path, sizeof sub_path, "%s", g_subpage_path);
@@ -7729,21 +7854,29 @@ static int sheet_pull_begin(drm_disp_t *d, int dir, int maxs)
     g_pull.which = which;
     g_pull.closing = closing;
     g_pull.vis = closing ? H : 0;
+    g_pull.peak = 0;
+    vel_reset(&g_pull.vel);   /* the far frame took a while: velocity starts after it */
     return 1;
 }
 
-static void sheet_pull_move(drm_disp_t *d, int dy)
+/* Every finger sample of a live pull (dy from the touch-down); draws only when draw. */
+static void sheet_pull_track(drm_disp_t *d, int dy, uint32_t now, int draw)
 {
-    if (g_pull.active) sheet_pull_draw(d, sheet_pull_vis(d->height, dy));
+    int travel = g_pull.dir > 0 ? dy : -dy;
+    if (!g_pull.active) return;
+    if (travel > g_pull.peak) g_pull.peak = travel;
+    vel_push(&g_pull.vel, now, travel);
+    if (draw) sheet_pull_draw(d, sheet_pull_vis(d->height, dy));
 }
 
-/* Release: past EDGE_PULL_PX the sheet goes the rest of the way, otherwise it
- * springs back; either way from where the finger left it. */
-static void sheet_pull_end(drm_disp_t *d, int dy)
+/* Release: sheet_pull_decide (position, flick, pulled back) says whether the
+ * sheet goes the rest of the way or springs back; either way from where the
+ * finger left it. */
+static void sheet_pull_end(drm_disp_t *d, int dy, uint32_t now)
 {
     const int H = d->height;
     int travel = g_pull.dir > 0 ? dy : -dy;
-    int commit = travel >= EDGE_PULL_PX;
+    int commit = sheet_pull_decide(travel, g_pull.peak, vel_get(&g_pull.vel, now), H);
     int from = g_pull.vis;
     int to = commit != g_pull.closing ? H : 0;
     int ms = SHEET_SLIDE_MS * abs(to - from) / H;
@@ -7779,6 +7912,28 @@ static void sheet_pull_end(drm_disp_t *d, int dy)
 #define BACK_FLICK_MS  250
 #define BACK_SLIDE_MS  220
 static struct { int active, x; } g_back;
+
+/* The back pill of a second-level page is 58 x 32 px; a tap that hits nothing
+ * in the band around it (from the left edge to SUBBACK_SLOP_X past it, from
+ * under the status bar to SUBBACK_SLOP_Y below it: about 80 x 46 px) is the
+ * back button too, a 44 pt-class target. A pulled sheet has no back pill. */
+#define SUBBACK_SLOP_X 24   /* litehtml reports the pill's content box: its 12 px padding is inside this */
+#define SUBBACK_SLOP_Y 4
+static int subback_hit(int x, int y)
+{
+    int bx, by, bw, bh;
+    if (!g_subpage[0] || g_sheet || !html_view_rect(".subback", &bx, &by, &bw, &bh)) return 0;
+    return x >= 0 && x < bx + bw + SUBBACK_SLOP_X &&
+           y >= DEVUI_EXT_STATUSBAR_H && y < by + bh + SUBBACK_SLOP_Y;
+}
+
+/* The link a tap at x, y means: what it hit, else a near miss of the back pill. */
+static const char *tap_action(int x, int y)
+{
+    const char *act = html_view_click((float)x, (float)y);
+    if (strncmp(act, "act:", 4) && subback_hit(x, y)) return "act:backfunc";
+    return act;
+}
 
 static int back_pull_ok(int down_x)
 {
@@ -8816,6 +8971,7 @@ int main(void)
     uint32_t lock_down_ms = 0;
     int segging = 0, seg_x = 0, seg_y = 0, seg_w = 0, seg_h = 0;   /* segmented control drag */
     int seg_which = 0, seg_n = 4;   /* 1 = net mode, 2 = auto-off, 3 = refresh */
+    int armed = 0;   /* pressed on a control (1..3 slider, 4 segmented), not yet taken */
     const int W = disp.width, H = disp.height;
     devui_ext_t ext;
     memset(&ext, 0, sizeof ext);
@@ -8932,7 +9088,7 @@ int main(void)
         if (ext_ok && !g_lock_state) {
             int ext_changed = devui_ext_poll(&ext, now);
             if (ext_changed) {
-                dragging = 0; drag_dir = 0; scroll_dir = 0; sliding = 0; segging = 0;
+                dragging = 0; drag_dir = 0; scroll_dir = 0; sliding = 0; segging = 0; armed = 0;
                 scroll_inertia = 0; scroll_track_valid = 0; scroll_v = 0.0f;
                 menu = 0; g_modal = 0; g_sms_open = -1; subpage_close();
                 touch_input_clear_taps(&touch);
@@ -9283,7 +9439,7 @@ int main(void)
                     if (devui_ext_content_point(&ext, tx, ty, &cx, &cy))
                         devui_ext_handle_tap(&ext, cx, cy, now);
             }
-            dragging = 0; drag_dir = 0; scroll_dir = 0; sliding = 0; segging = 0;
+            dragging = 0; drag_dir = 0; scroll_dir = 0; sliding = 0; segging = 0; armed = 0;
             scroll_inertia = 0; scroll_track_valid = 0; scroll_v = 0.0f;
         } else if (sms_dialog_visible()) {
             if (pressed && !prev_press) {
@@ -9416,7 +9572,7 @@ int main(void)
                     int qdx = ex - sx, qdy = ey - sy;
                     int qadx = qdx < 0 ? -qdx : qdx;
                     int qady = qdy < 0 ? -qdy : qdy;
-                    if (qady >= qadx && sheet_edge_pull(&disp, qdy, maxs)) {
+                    if (sheet_edge_pull(&disp, sy, qdx, qdy, maxs)) {
                         queued_motion = 1;
                         animating = 1;
                         touch_input_clear_taps(&touch);
@@ -9470,7 +9626,7 @@ int main(void)
                     if (touch_input_take_latest_tap(&touch, &tx, &ty)) {
                         x = tx; y = ty;
                         down_x = tx; down_y = ty;
-                        dragging = 1; drag_dir = 0; scroll_dir = 0; scroll_start = g_scroll; sliding = 0; segging = 0;
+                        dragging = 1; drag_dir = 0; scroll_dir = 0; scroll_start = g_scroll; sliding = 0; segging = 0; armed = 0;
                         drag_down_ms = now;
                         scroll_inertia = 0;
                         scroll_track_valid = 0;
@@ -9482,32 +9638,21 @@ int main(void)
                 }
             }
             if (pressed && !prev_press) {
-                down_x = x; down_y = y; dragging = 1; drag_dir = 0; scroll_dir = 0; scroll_start = g_scroll; sliding = 0; segging = 0;
+                down_x = x; down_y = y; dragging = 1; drag_dir = 0; scroll_dir = 0; scroll_start = g_scroll; sliding = 0; segging = 0; armed = 0;
                 last_motion_frame = 0;
                 drag_down_ms = now;
                 scroll_track_valid = 0; scroll_v = 0.0f;
-                int bx, by, bw, bh;   /* grab the brightness slider / segmented control if pressed on it */
+                armed = 0;
+                int bx, by, bw, bh;   /* a slider / segmented control under the finger is only armed */
                 if (html_view_rect("#bright-bar", &bx, &by, &bw, &bh) &&
-                    x >= bx && x < bx + bw && y >= by - 5 && y < by + bh + 5) {
-                    sliding = 1; bar_x = bx; bar_w = bw;
-                    set_bright_x(x, bx, bw);
-                    render(&disp, CUR_PATH);
-                    last_motion_frame = now;
-                    animating = 1;
+                    x >= bx && x < bx + bw && y >= by - CTRL_HIT_PX && y < by + bh + CTRL_HIT_PX) {
+                    armed = 1; bar_x = bx; bar_w = bw;
                 } else if (html_view_rect("#glass-bar", &bx, &by, &bw, &bh) &&
-                           x >= bx && x < bx + bw && y >= by - 5 && y < by + bh + 5) {
-                    sliding = 2; bar_x = bx; bar_w = bw;   /* glass transparency */
-                    set_glass_x(x, bx, bw);
-                    render(&disp, CUR_PATH);
-                    last_motion_frame = now;
-                    animating = 1;
+                           x >= bx && x < bx + bw && y >= by - CTRL_HIT_PX && y < by + bh + CTRL_HIT_PX) {
+                    armed = 2; bar_x = bx; bar_w = bw;   /* glass transparency */
                 } else if (html_view_rect("#blur-bar", &bx, &by, &bw, &bh) &&
-                           x >= bx && x < bx + bw && y >= by - 5 && y < by + bh + 5) {
-                    sliding = 3; bar_x = bx; bar_w = bw;   /* glass blur */
-                    set_blur_x(x, bx, bw);
-                    render(&disp, CUR_PATH);
-                    last_motion_frame = now;
-                    animating = 1;
+                           x >= bx && x < bx + bw && y >= by - CTRL_HIT_PX && y < by + bh + CTRL_HIT_PX) {
+                    armed = 3; bar_x = bx; bar_w = bw;   /* glass blur */
                 } else {   /* segmented controls: net mode / auto-off / refresh */
                     int which = 0, n = 4;
                     if (html_view_rect("#netseg", &bx, &by, &bw, &bh) &&
@@ -9517,19 +9662,45 @@ int main(void)
                     else if (html_view_rect("#refreshseg", &bx, &by, &bw, &bh) &&
                              x >= bx && x < bx + bw && y >= by - 4 && y < by + bh + 4) { which = 3; n = 5; }
                     if (which) {
-                        segging = 1; seg_which = which; seg_n = n;
+                        armed = 4; seg_which = which; seg_n = n;
                         seg_x = bx; seg_y = by; seg_w = bw; seg_h = bh;
-                        g_segdrag = which;
-                        render(&disp, CUR_PATH);          /* plain seg (no cell highlight) */
-                        capture_fb(&disp);
-                        seg_box(&disp, seg_x, seg_y, seg_w, seg_h, seg_n, x);
-                        last_motion_frame = now;
-                        animating = 1;
                     }
                 }
             }
             else if (pressed && dragging && !menu) {
-                if (sliding) {
+                if (armed && !sliding && !segging) {
+                    /* An armed control takes a horizontal drag; a vertical one
+                     * goes on as a scroll or a pull, the value untouched. */
+                    switch (ctrl_arm_decide(x - down_x, y - down_y)) {
+                    case CTRL_TAKE:
+                        if (armed == 4) {
+                            segging = 1;
+                            g_segdrag = seg_which;
+                            render(&disp, CUR_PATH);          /* plain seg (no cell highlight) */
+                            capture_fb(&disp);
+                            seg_box(&disp, seg_x, seg_y, seg_w, seg_h, seg_n, x);
+                        } else {
+                            sliding = armed;
+                            if (sliding == 3)      set_blur_x(x, bar_x, bar_w);
+                            else if (sliding == 2) set_glass_x(x, bar_x, bar_w);
+                            else                   set_bright_x(x, bar_x, bar_w);
+                            render(&disp, CUR_PATH);
+                        }
+                        armed = 0;
+                        last_motion_frame = now;
+                        animating = 1;
+                        break;
+                    case CTRL_RELEASE:
+                        armed = 0;
+                        break;
+                    default:
+                        break;
+                    }
+                }
+                if (armed) {
+                    /* still inside the slop: wait */
+                }
+                else if (sliding) {
                     if (sliding == 3)      set_blur_x(x, bar_x, bar_w);
                     else if (sliding == 2) set_glass_x(x, bar_x, bar_w);
                     else                   set_bright_x(x, bar_x, bar_w);
@@ -9548,16 +9719,27 @@ int main(void)
                 int dx = x - down_x, dy = y - down_y;
                 int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
                 if (drag_dir == 0 && scroll_dir == 0 && !edge_pull && !back_pull) {
-                    if (ady > DRAG_START_PX && ady >= adx &&
-                        sheet_pull_begin(&disp, dy > 0 ? 1 : -1, maxs)) {
-                        edge_pull = 1;              /* the sheet follows the finger from here */
-                    } else if (dx > DRAG_START_PX && adx > ady && back_pull_ok(down_x) && back_pull_begin(&disp)) {
-                        back_pull = 1;              /* the page follows the finger off to the right */
-                    } else if (!g_subpage[0] && g_npages > 1 && adx > DRAG_START_PX && adx > ady) {
+                    struct gesture_ctx gc = { H, g_sheet, g_subpage[0] != 0, g_scroll, maxs, g_npages,
+                                              back_pull_ok(down_x) };
+                    switch (gesture_classify(down_y, dx, dy, &gc)) {
+                    case GES_PENDING:
+                        break;
+                    case GES_SHEET:
+                        if (sheet_pull_begin(&disp, dy > 0 ? 1 : -1, down_y, maxs))
+                            edge_pull = 1;          /* the sheet follows the finger from here */
+                        else
+                            dragging = 0;
+                        break;
+                    case GES_BACK:
+                        if (back_pull_begin(&disp)) back_pull = 1;   /* the page follows the finger off to the right */
+                        else dragging = 0;
+                        break;
+                    case GES_PAGE:
                         drag_dir = dx < 0 ? 1 : -1;
                         drag_target = (g_cur + (drag_dir > 0 ? 1 : g_npages - 1)) % g_npages;
                         prep_pair(&disp, drag_target, drag_dir);
-                    } else if (ady > DRAG_START_PX && ady >= adx && maxs > 0) {
+                        break;
+                    case GES_SCROLL: {
                         scroll_dir = 1; scroll_start = g_scroll;
                         int bufh = g_page_h > SCROLLMAX ? SCROLLMAX : g_page_h;  /* prerender once */
                         int rh = scrollbuf_prepare(CUR_PATH, bufh);
@@ -9567,7 +9749,12 @@ int main(void)
                         scroll_track_ms = now;
                         scroll_track_valid = 0;
                         scroll_v = 0.0f;
-                    } else if (ady > DRAG_CANCEL_PX) dragging = 0;
+                        break;
+                    }
+                    default:
+                        dragging = 0;               /* a diagonal drag: nothing, not even a tap */
+                        break;
+                    }
                 }
                 if (drag_dir != 0) {
                     if (motion_frame_due(now, &last_motion_frame)) {
@@ -9575,10 +9762,9 @@ int main(void)
                         animating = 1;
                     }
                 } else if (edge_pull && g_pull.active) {
-                    if (motion_frame_due(now, &last_motion_frame)) {
-                        sheet_pull_move(&disp, dy);
-                        animating = 1;
-                    }
+                    int due = motion_frame_due(now, &last_motion_frame);
+                    sheet_pull_track(&disp, dy, now, due);
+                    if (due) animating = 1;
                 } else if (back_pull) {
                     if (motion_frame_due(now, &last_motion_frame)) {
                         back_draw(&disp, dx);
@@ -9609,6 +9795,19 @@ int main(void)
             }
             else if (!pressed && prev_press) {
                 int rel_dx = x - down_x, rel_dy = y - down_y;
+                if (armed && dragging && rel_dx * rel_dx + rel_dy * rel_dy <= 14 * 14) {
+                    /* a tap on an armed control sets it where the finger was */
+                    if (armed == 4) {
+                        segging = 1;
+                    } else {
+                        sliding = armed;
+                        if (sliding == 3)      set_blur_x(x, bar_x, bar_w);
+                        else if (sliding == 2) set_glass_x(x, bar_x, bar_w);
+                        else                   set_bright_x(x, bar_x, bar_w);
+                        need_render = 1;
+                    }
+                }
+                armed = 0;
                 int release_was_tap = dragging && !sliding && !segging && !edge_pull && !back_pull &&
                                       drag_dir == 0 && scroll_dir == 0 &&
                                       rel_dx * rel_dx + rel_dy * rel_dy <= 14 * 14;
@@ -9621,10 +9820,10 @@ int main(void)
                 }
                 else if (edge_pull) {
                     if (g_pull.active) {
-                        sheet_pull_end(&disp, rel_dy);
+                        sheet_pull_end(&disp, rel_dy, now);
                         touch_input_clear_taps(&touch);
                         animating = 1;
-                    } else if (dragging && !menu && sheet_edge_pull(&disp, rel_dy, maxs)) {
+                    } else if (dragging && !menu && sheet_edge_pull(&disp, down_y, rel_dx, rel_dy, maxs)) {
                         touch_input_clear_taps(&touch);
                         animating = 1;
                     }
@@ -9686,7 +9885,7 @@ int main(void)
                         need_render = 1;
                     }
                 } else if (dragging) {                      /* tap -> action */
-                    const char *act = html_view_click((float)x, (float)y);
+                    const char *act = tap_action(x, y);
                     if (!strncmp(act, "act:", 4)) {
                         const char *a = act + 4;
 #ifdef DEVUI_PLAIN_OPENWRT
@@ -10530,7 +10729,7 @@ action_done:
                     touch_input_drop_replayed_release(&touch, release_was_tap);
                 last_motion_frame = 0;
                 if (g_pull.active) { g_pull.active = 0; need_render = 1; }
-                dragging = 0; drag_dir = 0; scroll_dir = 0; sliding = 0; segging = 0; g_segdrag = 0; edge_pull = 0; back_pull = 0;
+                dragging = 0; drag_dir = 0; scroll_dir = 0; sliding = 0; segging = 0; armed = 0; g_segdrag = 0; edge_pull = 0; back_pull = 0;
                 scroll_track_valid = 0;
             }
         }

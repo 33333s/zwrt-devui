@@ -446,10 +446,15 @@ a.kk.kn2 { width: 296px; height: 40px; font-size: 15px; }
 .th-aurora .ccb.on .ccc { background: #4ade80; }
 .th-sunset .ccb.on .ccc { background: #ff9f43; }
 .th-violet .ccb.on .ccc { background: #a78bfa; }
-.sheet-hint { display: none; margin-top: 14px; text-align: center; font-size: 11px; color: #56677a; }
-/* a pulled sheet ({{SHEETCLASS}} = sheet) closes by the reverse pull, a page opened with act:sub by its back button */
+.sheet-hint { display: none; margin-top: 14px; padding-bottom: 6px; text-align: center; font-size: 11px; color: #56677a; }
+/* a pulled sheet ({{SHEETCLASS}} = sheet) closes by the reverse pull, a page opened with act:sub by its back button;
+   its grabber pill sits on the edge it closes toward (control center: bottom, SMS list: top strip) */
+.grab { display: none; }
 .sheet .sheet-hint { display: block; }
 .sheet .subback { display: none; }
+.sheet .grab { display: block; width: 36px; height: 5px; border-radius: 3px; background: rgba(255,255,255,0.30); }
+.sheet .sheet-hint .grab { margin: 0 auto 6px; }
+.sheet .subtop .grab { position: absolute; left: 132px; top: 2px; }
 
 /* second-level page header: back pill + centred title */
 .subtop { display: block; height: 42px; line-height: 42px; margin: 4px 10px 0;
