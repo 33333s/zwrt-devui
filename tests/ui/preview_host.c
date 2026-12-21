@@ -70,7 +70,7 @@ static void shot_page(drm_disp_t *d, const char *dir, const char *name, const ch
 int main(int argc, char **argv)
 {
     static const char *const subs[] = { "control.html", "wifi.html", "sms.html", "cell.html", "lock.html", "glass.html",
-                                        "speedtest.html", "simpin.html", "smsnew.html" };
+                                        "speedtest.html", "simpin.html", "smsnew.html", "wifiedit.html" };
     drm_disp_t disp = { .fd = -1, .fb = g_preview_fb, .width = 320, .height = 480,
                         .pitch = 640, .pitch_px = 320 };
     const char *out = argc > 1 ? argv[1] : ".";
@@ -119,6 +119,18 @@ int main(int argc, char **argv)
         shot_page(&disp, out, name, active_page_path());
         subpage_close();
     }
+    /* the two pulled sheets as they hang over the home page: grabber pill on the edge they close toward */
+    if (subpage_open("control.html")) {
+        g_sheet = SHEET_CONTROL;
+        shot_page(&disp, out, "sheet-control", active_page_path());
+        subpage_close();
+    }
+    if (subpage_open("sms.html")) {
+        g_sheet = SHEET_SMS;
+        shot_page(&disp, out, "sheet-sms", active_page_path());
+        subpage_close();
+    }
+    g_sheet = 0;
 #ifdef DEVUI_PLAIN_OPENWRT
     if (subpage_open("smsnew.html")) {      /* writing a message: the text with the letters, then the number */
         snprintf(g_cmp_num, sizeof g_cmp_num, "+85212345678");

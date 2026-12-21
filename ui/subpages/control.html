@@ -3,7 +3,7 @@
 <head><meta charset="UTF-8"><link rel="stylesheet" href="style.css"></head>
 <body class="{{THEME}} {{SHEETCLASS}}">
   {{STATUSBAR}}
-  <!-- control center: pulled down anywhere on a top-level page, pull up to close -->
+  <!-- control center: pulled down from the status bar of a top-level page, pull up to close -->
   <!-- pulled out as a sheet: no back button, the reverse pull closes it;
        opened from a page (act:sub): the back button returns -->
   <div class="subtop">
@@ -34,7 +34,7 @@
 
   <a href="act:menu" class="card valrow"><span class="vk">电源</span><span class="vv muted">关机 / 重启</span></a>
 
-  <div class="sheet-hint">上滑收起</div>
+  <div class="sheet-hint"><span class="grab"></span>上滑收起</div>
   {{TOAST}}
 </body>
 </html>
