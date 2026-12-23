@@ -73,6 +73,11 @@ run() {   # run <dir> <test>
 
 echo "== ubus backend (plain OpenWrt)"
 for t in $TESTS; do run ubus "$t"; done
+case " $TESTS " in *" share_test "*)
+    echo "== ubus backend (TOPFLOW)"
+    echo MU5252 > "$O/model"
+    MOCK_TOPFLOW=1 DEVUI_MODEL_FILE="$O/model" run ubus share_test;;
+esac
 
 echo "== datad backend"
 python3 "$ROOT/tests/mock_datad.py" "$PORT" "$O/calls.log" "$ROOT/tests/ui/sample_state.json" &

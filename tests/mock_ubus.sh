@@ -28,6 +28,11 @@ case "$obj $method" in
 	# the TOPFLOW device layer (tf-hw status): two external modules, aggregation over both, the fan; the light
 	# sensor as the last "topflow als" left it ($MOCK_STATE.alsoff: switched off, no lux)
 	[ -n "$MOCK_TOPFLOW" ] || exit 4
+	# $MOCK_STATE.tfplan: 4G2 has a plan (its uplink is the default route)
+	if [ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.tfplan" ]; then
+		echo '{"model":"MU5252","modules":[{"id":1,"label":"4G2","mode":"data","present":true,"interface":"zte_mwan3","up":true,"ipv4":"10.1.1.2","at":"{\"sim\":\"READY\",\"card\":1}"}],"usage":{"m1":{"interface":"zte_mwan3","card":1,"cards":{"0":{"rx":1,"tx":1,"limit":0,"reset_day":1},"1":{"rx":8589934592,"tx":1073741824,"limit":10737418240,"warn_pct":80,"reset_day":5,"warn_reached":true}}}}}'
+		exit 0
+	fi
 	if [ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.alsoff" ]; then als='"als":{"present":true,"enabled":false}'; else als='"als":{"present":true,"enabled":true,"lux":120}'; fi
 	# $MOCK_STATE.stock: the stock aggregation backend (tf-stockagg: no plugin, ZTE's quota, paths without RTT / loss);
 	# $MOCK_STATE.none: no backend at all
@@ -105,6 +110,10 @@ EOF
 	echo '{"localtime":1794293848,"uptime":93784,"load":[12000,9000,7000],"memory":{"total":1700000000,"free":900000000,"available":1190000000}}';;
 "system reboot") echo '{}';;
 "network.interface dump")
+	if [ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.tfplan" ]; then
+		echo '{"interface":[{"interface":"wan","up":true,"proto":"qmi","l3_device":"rmnet_data0","metric":10,"route":[{"target":"0.0.0.0","mask":0}]},{"interface":"zte_mwan3","up":true,"proto":"dhcp","l3_device":"V3E1net0","metric":5,"route":[{"target":"0.0.0.0","mask":0}]}]}'
+		exit 0
+	fi
 	cat <<'EOF'
 {"interface":[{"interface":"loopback","up":true,"proto":"static","device":"lo","route":[]},{"interface":"lan","up":true,"proto":"static","device":"br-lan","metric":0,"ipv4-address":[{"address":"192.168.25.1","mask":24}],"route":[]},{"interface":"wan6","up":true,"proto":"dhcpv6","device":"rmnet_data0","metric":5,"route":[{"target":"::","mask":0}]},{"interface":"wan","up":true,"proto":"qmi","device":"wwan0","l3_device":"rmnet_data0","metric":10,"ipv4-address":[{"address":"10.87.21.164","mask":29}],"route":[{"target":"0.0.0.0","mask":0,"nexthop":"10.87.21.165"}],"data":{"up":false}}]}
 EOF

@@ -784,6 +784,10 @@ static void sample_topflow(struct sampler *s, devui_data_t *d)
                 m->usage_ok = 1;
                 m->usage_rx = ux;
                 m->usage_tx = tx;
+                if (!jnum(jfind(cu, "limit"), &m->plan_limit) || m->plan_limit < 0) m->plan_limit = 0;
+                m->plan_warn_pct = (int)jlong(jfind(cu, "warn_pct"), 0);
+                m->plan_reset_day = (int)jlong(jfind(cu, "reset_day"), 1);
+                jstr(jfind(mu, "interface"), m->iface, sizeof m->iface);
             }
         }
         /* the SIM: tf-hw's +CPIN answer ("READY", "SIM PIN", "NOT INSERTED"), else what the link says */
@@ -1666,6 +1670,17 @@ static void sample(struct sampler *s, devui_data_t *d)
         d->bars = 4;
     }
     if (cell) topflow_cell_modem(s, d);
+    if (d->modem_n) {   /* TOPFLOW: the month and the plan of the modem in use (the built-in one: u60pro.cell's, as read) */
+        snprintf(d->usage_modem, sizeof d->usage_modem, "5G");
+        for (int i = 0; uplink[0] && i < d->modem_n; i++) {
+            const devui_modem_t *m = &d->modem[i];
+            if (!m->usage_ok || strcmp(m->iface, uplink)) continue;
+            snprintf(d->usage_modem, sizeof d->usage_modem, "%s", m->id);
+            d->usage_ok = 1; d->usage_today_ok = 0; d->usage_data_off = 0;
+            d->usage_rx = m->usage_rx; d->usage_tx = m->usage_tx;
+            d->usage_limit = m->plan_limit; d->usage_warn_pct = m->plan_warn_pct; d->usage_reset_day = m->plan_reset_day;
+        }
+    }
     sample_dhcp(s, d);
     sample_screen(s);
     s->round++;

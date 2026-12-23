@@ -3527,6 +3527,16 @@ static void draw_func_icons(void)
         html_view_fill_poly(xs, ys, 3, RGB3(k), 255);
         html_view_fill_circle(cx, cy + 4.f, 8.f, RGB3(k), 255);
     }
+    if (FIC("#cc-qr")) {                         /* a QR code: three finders and a few modules (TOPFLOW's second row) */
+        static const signed char f[3][2] = { { -12, -12 }, { 2, -12 }, { -12, 2 } }, m[5][2] = { { 2, 2 }, { 9, 2 }, { 5, 5 }, { 2, 9 }, { 9, 9 } };
+        for (int i = 0; i < 3; i++) {
+            float l = cx + f[i][0] + 1.f, tp = cy + f[i][1] + 1.f, r = l + 8.f, b = tp + 8.f;
+            html_view_line(l, tp, r, tp, t, RGB3(cc_off), 255); html_view_line(l, b, r, b, t, RGB3(cc_off), 255);
+            html_view_line(l, tp, l, b, t, RGB3(cc_off), 255);  html_view_line(r, tp, r, b, t, RGB3(cc_off), 255);
+            html_view_fill_rect((int)l + 3, (int)tp + 3, 3, 3, RGB3(cc_off), 255);
+        }
+        for (int i = 0; i < 5; i++) html_view_fill_rect((int)cx + m[i][0], (int)cy + m[i][1], 3, 3, RGB3(cc_off), 255);
+    }
     if (FIC("#cc-theme")) {                      /* the palette's two accents and green */
         html_view_fill_circle(cx - 8.f, cy - 6.f, 5.f, RGB3(theme_a()), 255);
         html_view_fill_circle(cx + 8.f, cy - 6.f, 5.f, RGB3(theme_b()), 255);
@@ -6609,7 +6619,7 @@ static int build_kv(struct kv *t, const char *path)
 
     /* ---- TopFlow: modems, aggregation, cooling (empty on other models) ---- */
     static char s_modemcards[3600], s_aggpaths[1400], s_aggstate[64], s_aggsum[40], s_tfcards[4800];
-    static char s_fanseg[420], s_liqseg[420], s_fanstate[40], s_liqstate[40], s_temps[640], s_ccextra[720];
+    static char s_fanseg[420], s_liqseg[420], s_fanstate[40], s_liqstate[40], s_temps[640], s_ccextra[900];
     s_modemcards[0] = s_aggpaths[0] = s_aggsum[0] = s_temps[0] = s_ccextra[0] = s_tfcards[0] = 0;
     s_fanseg[0] = s_liqseg[0] = 0;
     snprintf(s_aggstate, sizeof s_aggstate, "—");
@@ -6879,6 +6889,9 @@ static int build_kv(struct kv *t, const char *path)
             "<a href='act:agg' class='ccb %s'><span class='ccc' id='cc-agg'></span><span class='ccl'>%s</span></a>"
             "<a href='act:fanon' class='ccb %s'><span class='ccc' id='cc-fan'></span><span class='ccl'>风扇常开</span></a>"
             "<a href='act:liqon' class='ccb %s'><span class='ccc' id='cc-liq'></span><span class='ccl'>液冷</span></a>"
+#ifdef DEVUI_PLAIN_OPENWRT
+            "<a href='act:wifiqr' class='ccb'><span class='ccc' id='cc-qr'></span><span class='ccl'>Wi-Fi 码</span></a>"
+#endif
             "</div>",
             g_dial.agg_on ? "on" : "off",
             (int32_t)(tnow - g_agg_armed_until) < 0 ? "再点关闭" : "聚合",
@@ -6985,7 +6998,9 @@ static int build_kv(struct kv *t, const char *path)
     static char s_cmpnum[64], s_cmptext[1100], s_kbd[4200], s_smsnew[160];
     /* today's traffic beside this month's, in the same card (u60pro-cell r38); a service without it: the card as before */
     static char s_factcls[8], s_todayfact[160], s_fact2l[16], s_fact2v[16], s_wifiqr[1400];
+    static char s_homeplan[160];
     const char *usedcls = "", *ccqr = "";
+    s_homeplan[0] = 0;
     static char s_wifiedit[800], s_wfencseg[512], s_wfssid[320], s_wfkey[700], s_wfkbd[4200];
     snprintf(s_usedlab, sizeof s_usedlab, "本次已用");
     s_factcls[0] = s_todayfact[0] = s_wifiqr[0] = 0;
@@ -7022,6 +7037,14 @@ static int build_kv(struct kv *t, const char *path)
             snprintf(s_usedlab, sizeof s_usedlab, "%s", d.usage_data_off ? "超量已断网" : left <= 0 ? "已超套餐" : "剩余流量");
             fmt_day_bytes(s_totb, 16, left < 0 ? -left : left);
             snprintf(s_factcls, sizeof s_factcls, " f2");
+            /* TOPFLOW's home page keeps its two cards: a line above them, with the modem's name */
+            if (d.usage_modem[0]) {
+                int o = snprintf(s_homeplan, sizeof s_homeplan, "<span class=\"hf%s\">%s %s", usedcls, d.usage_modem,
+                                 d.usage_data_off ? "超量已断网" : left <= 0 ? "已超" : "剩余");
+                if (!d.usage_data_off) o += snprintf(s_homeplan + o, sizeof s_homeplan - o, " %s", s_totb);
+                if (days > 0) o += snprintf(s_homeplan + o, sizeof s_homeplan - o, " · %d 天", days);
+                snprintf(s_homeplan + o, sizeof s_homeplan - o, "</span>");
+            }
             if (days > 0)
                 snprintf(s_todayfact, sizeof s_todayfact,
                          "<td class='fcol fday'><span class='fk'>距月结日</span><span class='fv'>%d 天</span></td>", days);
@@ -7126,7 +7149,7 @@ static int build_kv(struct kv *t, const char *path)
         snprintf(s_wifiedit + o, sizeof s_wifiedit - o,
                  "</div><table class='wf2'><tr><td class='wf2l'><a href='act:wifiqr' class='wfbtn'><span class='acc'>二维码</span></a></td>"
                  "<td class='wf2r'><a href='act:wifiedit' class='wfbtn'><span class='acc'>修改名称与密码</span></a></td></tr></table></div>");
-        ccqr = "<a href=\"act:wifiqr\" class=\"card valrow\"><span class=\"vk\">Wi-Fi 二维码</span><span class=\"vv muted\">手机扫码连接</span></a>";
+        if (!dev_is_tf()) ccqr = "<a href=\"act:wifiqr\" class=\"card valrow\"><span class=\"vk\">Wi-Fi 二维码</span><span class=\"vv muted\">手机扫码连接</span></a>";
         wifi_qr_page(s_wifiqr, sizeof s_wifiqr, &d);
         const char *ed_enc = wifi_enc_norm(g_wf_enc);
         o = snprintf(s_wfencseg, sizeof s_wfencseg, "<div class='seg seg4 wfseg'>");
@@ -7192,6 +7215,7 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "FACTCLS", s_factcls };
     t[i++] = (struct kv){ "TODAYFACT", s_todayfact };
     t[i++] = (struct kv){ "USEDCLS", usedcls };
+    t[i++] = (struct kv){ "HOMEPLAN", d.wifi_waking ? "<span class=\"hf\">Wi-Fi 正在恢复</span>" : s_homeplan };
     t[i++] = (struct kv){ "FACT2L", s_fact2l };
     t[i++] = (struct kv){ "FACT2V", s_fact2v };
     t[i++] = (struct kv){ "WIFIQR", s_wifiqr };

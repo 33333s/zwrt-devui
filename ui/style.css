@@ -483,6 +483,8 @@ a.kk.kn2 { width: 296px; height: 40px; font-size: 15px; }
 .qrsub.open { color: #fbbf24; font-weight: 700; }
 .qrmsg { text-align: center; padding: 60px 12px; margin-top: 40px; font-size: 16px; }
 .card.otanote { text-align: center; font-size: 13px; color: #fbbf24; }
+.home-foot .hf.fwarn { color: #fbbf24; }
+.home-foot .hf.fbad { color: #f87171; }
 .home-fact .fv.fwarn { color: #fbbf24; }
 .home-fact .fv.fbad { color: #f87171; }
 .wff { margin-top: 6px; }

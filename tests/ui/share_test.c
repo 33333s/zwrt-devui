@@ -254,6 +254,25 @@ static void test_update(int sys)
         if (!i) { int x, y, w, h; if (html_view_rect(".otanote", &x, &y, &w, &h)) { g_scroll = y > 300 ? y - 200 : 0; draw(); save("update-failed", ""); g_scroll = 0; } }
     }
 }
+/* TOPFLOW (DEVUI_MODEL_FILE, MOCK_TOPFLOW): the plan of the modem the default route goes over, on its own home page */
+static void test_topflow(void)
+{
+    devui_data_t d; int ok = 0;
+    flag("tfplan", "1");
+    for (int n = 0; n < 200 && !ok; n++) { data_backend_commit_latest(); ok = data_refresh(&d) && d.usage_limit > 0; if (!ok) usleep(50000); }
+    check(ok && !strcmp(d.usage_modem, "4G2") && d.usage_limit == 10737418240.0 && d.usage_reset_day == 5, "4G2's built-in card, not the other and not the 5G");
+    device_update(data_model_tag()); scan_pages(); g_cur = 0; subpage_close(); draw();
+    check(strstr(g_pages[0], "mu5252") != NULL, "its own home page");
+    const char *h = page_html(g_pages[0]);
+    check(strstr(h, "4G2 剩余 1.0") && strstr(h, "hf fwarn"), "what is left, in the warning colour");
+    check(g_page_h <= 486, "in its line"); save("tf-home-plan", "");
+    subpage_open("control.html"); draw(); save("tf-control", "");
+    { int x, y, w, h2; check(html_view_rect("#cc-qr", &x, &y, &w, &h2) && y < 300, "the code among its round buttons"); check(!strstr(page_html(active_page_path()), "手机扫码连接"), "and no second entry"); }
+    flag("tfplan", NULL); ok = 0;
+    for (int n = 0; n < 200 && !ok; n++) { data_backend_commit_latest(); ok = data_refresh(&d) && d.usage_limit == 0; if (!ok) usleep(50000); }
+    subpage_close(); draw();
+    check(ok && !strstr(page_html(g_pages[0]), "剩余"), "without one: as it was"); save("tf-home-noplan", "");
+}
 static void test_waking(void)
 {
     devui_data_t d; int ok = 0;
@@ -309,7 +328,9 @@ int main(void)
     for (int i = 0; i < g_npages; i++) if (strstr(g_pages[i], "system")) sys = i;
 #ifdef DEVUI_PLAIN_OPENWRT
     D = d;
+    if (getenv("MOCK_TOPFLOW")) { test_topflow(); test_waking(); } else {
     test_text(); test_page(); test_plan(); test_update(sys); test_waking(); test_one_call();
+    }
 #else
     check(!strstr(page_html(g_pages[sys]), "otanote\""), "the vendor firmware: no such note");
     subpage_open("wifi.html"); check(!strstr(page_html(active_page_path()), "wifiqr"), "nor the code");

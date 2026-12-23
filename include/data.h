@@ -45,6 +45,9 @@ typedef struct {
     int  card, card_sw, mode;
     int  usage_ok;
     double usage_rx, usage_tx;
+    char iface[16];               /* its interface in netifd, and the plan of that card (as usage_limit further down) */
+    double plan_limit;
+    int  plan_warn_pct, plan_reset_day;
 } devui_modem_t;
 
 /* One aggregation (bonding) path from /state.aggregation.paths[]. */
@@ -217,6 +220,7 @@ typedef struct {
      * starts again) and whether the service has taken mobile data down for it */
     double usage_limit;
     int  usage_warn_pct, usage_reset_day, usage_data_off;
+    char usage_modem[8];   /* TOPFLOW: whose count and plan these are, the modem the default route goes over ("4G1") */
 } devui_data_t;
 
 /* Start the backend transport and seed the first visible snapshot if available. */
