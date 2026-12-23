@@ -421,6 +421,22 @@ static int uci_commit(const char *config)
     return run_capture(argv, NULL, 0, DEVUI_UBUS_TIMEOUT_MS) == 0;
 }
 
+/* "3g,4g,sa,nsa" or a JSON list of them -> DEVUI_RAT_* */
+static int rats_mask(const char *p)
+{
+    static const struct { const char *n; int bit; } k[] = {
+        { "3g", DEVUI_RAT_3G }, { "4g", DEVUI_RAT_4G }, { "sa", DEVUI_RAT_SA }, { "nsa", DEVUI_RAT_NSA } };
+    int m = 0;
+    while (*p) {
+        size_t l = strspn(p, "0123456789abcdefghijklmnopqrstuvwxyz");
+        if (!l) { p++; continue; }
+        for (size_t i = 0; i < sizeof k / sizeof k[0]; i++)
+            if (strlen(k[i].n) == l && !strncmp(p, k[i].n, l)) m |= k[i].bit;
+        p += l;
+    }
+    return m;
+}
+
 /* ------------------------------------------------------------------ one sample */
 struct sampler {
     char buf[REPLY_MAX], buf2[REPLY_MAX];
@@ -995,6 +1011,13 @@ static int sample_cell(struct sampler *s, devui_data_t *d)
         snprintf(d->net_select, sizeof d->net_select, "%s",
                  !strcmp(sel, "auto") ? "WL_AND_5G" : !strcmp(sel, "nr") ? "Only_5G" :
                  !strcmp(sel, "lte") ? "Only_LTE" : !strcmp(sel, "nsa") ? "LTE_AND_5G" : sel);
+    }
+    {
+        char rats[96];
+        jstr(jfind(s->buf, "net_rats"), rats, sizeof rats);
+        d->net_rats = rats_mask(rats);
+        jstr(jfind(s->buf, "net_rats_all"), rats, sizeof rats);
+        d->net_rats_all = rats_mask(rats);
     }
     jstr(jfind(s->buf, "sa_bands"), d->sa_bands, sizeof d->sa_bands);
     jstr(jfind(s->buf, "nsa_bands"), d->nsa_bands, sizeof d->nsa_bands);
@@ -1708,6 +1731,14 @@ int datad_control(const char *action, const char *params_json,
     } else if (!strcmp(action, "ota.update") || !strcmp(action, "ota.apply") || !strcmp(action, "ota.check")) {
         /* our own: the updater installs in the background, apply restarts into what it installed */
         ok = ubus_call("u60pro.ota", action + 4, NULL, reply, sizeof reply) && own_ok(reply);
+    } else if (!strcmp(action, "device.factory_reset")) {
+        /* our own: the hardware service marks the settings overlay to be emptied at the next start and restarts; it
+         * refuses while a firmware is being installed or tried out ({"ok":false,"code":..}).  The vendor's
+         * power_reset event is never sent. */
+        reply[0] = 0;
+        ok = ubus_call_wait(HW, "factory_reset", NULL, reply, sizeof reply, 10) && jbool(jfind(reply, "ok"), 0);
+        put_reply(out, cap, ok ? "{\"ok\":true}" : reply[0] ? reply : "{\"ok\":false}");
+        return ok;
     } else if (!strcmp(action, "powerbank.set")) {
         snprintf(args, sizeof args, "{\"enabled\":%s}", jbool(jfind(params, "enabled"), 0) ? "true" : "false");
         ok = ubus_call(HW, "powerbank", args, reply, sizeof reply) && own_ok(reply);
@@ -1742,7 +1773,8 @@ int datad_control(const char *action, const char *params_json,
         if (snprintf(args, sizeof args, "{\"action\":\"%s\",\"params\":%s}", esc, params) < (int)sizeof args)
             /* sending a message or checking a PIN waits for the modem and the SIM */
             ok = ubus_call_wait(CELL, "control", args, reply, sizeof reply,
-                                !strncmp(action, "sms.", 4) || !strncmp(action, "sim.", 4) ? 30 : 2);
+                                !strncmp(action, "sms.", 4) || !strncmp(action, "sim.", 4) ? 30 :
+                                !strcmp(action, "network.set_mode") ? 15 : 2);
         if (ok) put_reply(out, cap, reply);
         return ok;
     } else {
@@ -1807,10 +1839,13 @@ static void *job_main(void *arg)
     if (j->action && !strcmp(j->action, "sms.mark_read")) mark_read_job(j->params ? j->params : "{}");
     else if (j->action && (!strcmp(j->action, "sms.send") || !strcmp(j->action, "sms.delete") ||
                            !strncmp(j->action, "sim.", 4) || !strcmp(j->action, "wifi.config.set") ||
-                           !strcmp(j->action, "wifi.set_module") || !strcmp(j->action, "wifi.radio.set"))) {
+                           !strcmp(j->action, "wifi.set_module") || !strcmp(j->action, "wifi.radio.set") ||
+                           !strcmp(j->action, "nfc.set") || !strcmp(j->action, "network.set_mode") ||
+                           !strcmp(j->action, "device.factory_reset"))) {
         char out[1024] = "";
         int ok = datad_control(j->action, j->params, out, sizeof out, DEVUI_UBUS_TIMEOUT_MS);
-        int err_only = !strcmp(j->action, "wifi.set_module") || !strcmp(j->action, "wifi.radio.set");
+        int err_only = !strcmp(j->action, "wifi.set_module") || !strcmp(j->action, "wifi.radio.set") ||
+                       !strcmp(j->action, "nfc.set") || !strcmp(j->action, "network.set_mode");
         ok = ok && own_ok(out);
         if (!err_only || !ok) {
             pthread_mutex_lock(&g_res_lock);
@@ -1818,7 +1853,7 @@ static void *job_main(void *arg)
             g_res_ok = ok;
             snprintf(g_res_action, sizeof g_res_action, "%s", j->action);
             g_res_err[0] = 0;
-            if (!ok) jstr(jfind(out, "error"), g_res_err, sizeof g_res_err);
+            if (!ok) jstr(jfind(out, !strcmp(j->action, "device.factory_reset") ? "code" : "error"), g_res_err, sizeof g_res_err);
             pthread_mutex_unlock(&g_res_lock);
         }
         if (!ok) fprintf(stderr, "data: %s failed: %s\n", j->action, g_res_err[0] ? g_res_err : "no answer");
