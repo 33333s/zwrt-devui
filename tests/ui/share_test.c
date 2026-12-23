@@ -254,6 +254,80 @@ static void test_update(int sys)
         if (!i) { int x, y, w, h; if (html_view_rect(".otanote", &x, &y, &w, &h)) { g_scroll = y > 300 ? y - 200 : 0; draw(); save("update-failed", ""); g_scroll = 0; } }
     }
 }
+/* the guest network: in the page while it is on the air, from u60pro.clients, which is not asked all the time */
+static void guest_if(const char *idx)
+{
+    char p[400];
+    mkdir(getenv("DEVUI_NET_DIR"), 0755);
+    snprintf(p, sizeof p, "%s/guest0", getenv("DEVUI_NET_DIR")); mkdir(p, 0755);
+    strcat(p, "/ifindex"); put(p, idx);
+}
+static int asked(void)
+{
+    char l[1024]; int n = 0;
+    FILE *f = fopen(getenv("MOCK_LOG"), "r");
+    while (f && fgets(l, sizeof l, f)) n += strstr(l, "u60pro.clients guest_get") != NULL;
+    if (f) fclose(f);
+    return n;
+}
+static const struct wifi_share *guest_wait(int want, const char *ssid)
+{
+    static devui_data_t d;
+    for (int n = 0; n < 160; n++) {
+        data_backend_commit_latest();
+        const struct wifi_share *w = data_refresh(&d) && d.wifi_share_n ? &d.wifi_share[d.wifi_share_n - 1] : NULL;
+        int is = w && !strcmp(w->band, "访客");
+        if (is == want && (!is || !strcmp(w->ssid, ssid))) return w;
+        usleep(50000);
+    }
+    return NULL;
+}
+#define GUEST(ssid, run) "{\"support\":{\"ok\":true},\"enabled\":true,\"running\":" run ",\"busy\":false,\"error\":null,\"ssid\":\"" ssid "\",\"key\":\"visitor123\",\"clients\":1}"
+static void test_guest(void)
+{
+    const struct wifi_share *w;
+    flag("wifijson", W("Home", "password", "psk2", ""));
+    int n0 = asked();
+    flag("guest", GUEST("Visitors", "true")); usleep(2500000);
+    check(guest_wait(0, "") && asked() == n0, "no guest interface: no entry, its service not asked");
+    guest_if("41"); w = guest_wait(1, "Visitors");
+    check(w && !strcmp(w->key, "visitor123") && !w->hidden, "on the air: the last entry");
+    subpage_close(); wifi_qr_open(); draw();
+    check(strstr(page_html(active_page_path()), "act:wifiqr:1' class='segc'>访客") != NULL, "its button");
+    g_qr_sel = 1; draw(); save("guest", g_qr_text);
+    check(!strcmp(g_qr_text, "WIFI:T:WPA;S:Visitors;P:visitor123;;") && clean(), "its code");
+    n0 = asked(); usleep(4000000);
+    check(asked() == n0, "not asked again within seconds");
+    flag("guest", GUEST("Friends", "true")); guest_if("42");
+    check(guest_wait(1, "Friends") && asked() == n0 + 1, "made anew: asked once more");
+    flag("guest", GUEST("Friends", "false")); guest_if("43");
+    check(guest_wait(0, ""), "not running: no entry");
+    flag("guest", GUEST("Friends", "true")); guest_if("44"); check(guest_wait(1, "Friends") != NULL, "back");
+    guest_if(NULL); check(guest_wait(0, "") != NULL, "off: gone");
+    draw(); check(strstr(g_qr_text, "S:Home;") && !strstr(page_html(active_page_path()), "访客"), "the page shows the hotspot again");
+    flag("guest", NULL); guest_if("45"); n0 = asked(); usleep(4000000);
+    check(guest_wait(0, "") && asked() <= n0 + 1, "no such service: no entry, hardly asked");
+    guest_if(NULL); flag("wifijson", NULL); g_qr_sel = 0; subpage_close();
+}
+/* TOPFLOW (DEVUI_MODEL_FILE, MOCK_TOPFLOW): the plan of the modem the default route goes over, on its own home page */
+static void test_topflow(void)
+{
+    devui_data_t d; int ok = 0;
+    flag("tfplan", "1");
+    for (int n = 0; n < 200 && !ok; n++) { data_backend_commit_latest(); ok = data_refresh(&d) && d.usage_limit > 0; if (!ok) usleep(50000); }
+    check(ok && !strcmp(d.usage_modem, "4G2") && d.usage_limit == 10737418240.0 && d.usage_reset_day == 5, "4G2's built-in card, not the other and not the 5G");
+    device_update(data_model_tag()); scan_pages(); g_cur = 0; subpage_close(); draw();
+    check(strstr(g_pages[0], "mu5252") != NULL, "its own home page");
+    const char *h = page_html(g_pages[0]);
+    check(strstr(h, "4G2 剩余 1.0") && strstr(h, "hf fwarn"), "what is left, in the warning colour");
+    check(g_page_h <= 486, "in its line"); save("tf-home-plan", "");
+    subpage_open("control.html"); draw(); save("tf-control", "");
+    { int x, y, w, h2; check(html_view_rect("#cc-qr", &x, &y, &w, &h2) && y < 300, "the code among its round buttons"); check(!strstr(page_html(active_page_path()), "手机扫码连接"), "and no second entry"); }
+    flag("tfplan", NULL); ok = 0;
+    for (int n = 0; n < 200 && !ok; n++) { data_backend_commit_latest(); ok = data_refresh(&d) && d.usage_limit == 0; if (!ok) usleep(50000); }
+    subpage_close(); draw();
+    check(ok && !strstr(page_html(g_pages[0]), "剩余"), "without one: as it was"); save("tf-home-noplan", "");
+}
 static void test_waking(void)
 {
     devui_data_t d; int ok = 0;
@@ -309,7 +383,9 @@ int main(void)
     for (int i = 0; i < g_npages; i++) if (strstr(g_pages[i], "system")) sys = i;
 #ifdef DEVUI_PLAIN_OPENWRT
     D = d;
-    test_text(); test_page(); test_plan(); test_update(sys); test_waking(); test_one_call();
+    if (getenv("MOCK_TOPFLOW")) { test_topflow(); test_waking(); test_guest(); } else {
+    test_text(); test_page(); test_plan(); test_update(sys); test_waking(); test_guest(); test_one_call();
+    }
 #else
     check(!strstr(page_html(g_pages[sys]), "otanote\""), "the vendor firmware: no such note");
     subpage_open("wifi.html"); check(!strstr(page_html(active_page_path()), "wifiqr"), "nor the code");

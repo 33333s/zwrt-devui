@@ -36,8 +36,18 @@ typedef struct {
     char type[16], band[24], oper[32], sim_state[32], wwan[24];
     int  bars, lte_rsrp, nr_rsrp;
     char lte_snr[12], nr_snr[12];
+    char rsrq[12];                /* dB, shown where no SINR comes (TopFlow's external modules report RSRQ only) */
     long rx_speed, tx_speed;
     int  temp, has_temp;          /* thermal.modems[] matched by id */
+    /* TopFlow's external modules: the card in use (0 the SIM in the tray, 1 the device's built-in card, -1 unknown),
+     * a switch under way to card_sw (-1: none), work mode (0 data, 1 sms, 2 off, -1 n/a), this month's traffic on
+     * the card in use (usage_ok 0: none) */
+    int  card, card_sw, mode;
+    int  usage_ok;
+    double usage_rx, usage_tx;
+    char iface[16];               /* its interface in netifd, and the plan of that card (as usage_limit further down) */
+    double plan_limit;
+    int  plan_warn_pct, plan_reset_day;
 } devui_modem_t;
 
 /* One aggregation (bonding) path from /state.aggregation.paths[]. */
@@ -101,7 +111,7 @@ typedef struct {
     /* plain OpenWrt: the networks a phone can be given as a QR code, one per name: wifi_share[0..wifi_share_n-1]. band
      * is what the page's switch shows for it when there are several ("5G", "6G", later "访客"). wifi_on: Wi-Fi is
      * switched on (wifi_enabled: its access points are up). wifi_waking: it comes back from the idle sleep */
-    struct wifi_share { char band[12], ssid[64], key[132], enc[24]; int hidden; } wifi_share[4];
+    struct wifi_share { char band[12], ssid[64], key[132], enc[24]; int hidden; } wifi_share[5];
     int  wifi_share_n, wifi_on, wifi_waking;
 
     /* nfc tap-to-share; nfc_present: the system has the switch (plain OpenWrt: u60pro.wifi status reports nfc) */
@@ -155,6 +165,16 @@ typedef struct {
     char agg_state[20], agg_transport[12];
     devui_agg_path_t agg_path[DEVUI_AGG_PATH_MAX];
     int  agg_path_n;
+    /* TopFlow: this month's traffic through the aggregation (agg_usage_ok 0: none), the slot running ("a" / "b",
+     * "" unknown) */
+    int  agg_usage_ok;
+    double agg_usage_rx, agg_usage_tx;
+    char tf_slot[4];
+    /* TopFlow: the aggregation backend ("icg-v3" / "stock" / "none", "" when not reported) and, for the stock one, the
+     * cloud's quota (agg_quota_ok 0: none; bytes) */
+    char agg_backend[12];
+    int  agg_quota_ok;
+    double agg_today, agg_residual;
 
     /* cooling: cool_present is 0 when the block is absent */
     int  cool_present;
@@ -200,6 +220,7 @@ typedef struct {
      * starts again) and whether the service has taken mobile data down for it */
     double usage_limit;
     int  usage_warn_pct, usage_reset_day, usage_data_off;
+    char usage_modem[8];   /* TOPFLOW: whose count and plan these are, the modem the default route goes over ("4G1") */
 } devui_data_t;
 
 /* Start the backend transport and seed the first visible snapshot if available. */

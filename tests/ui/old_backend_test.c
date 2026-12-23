@@ -111,6 +111,10 @@ static int era(const char *name)
     if (none) check(!g_qr_text[0] && strstr(h, "没有可分享的 Wi-Fi"), "no Wi-Fi service: no code");
     else check(strstr(g_qr_text, "S:Demo-WiFi;") && !strstr(g_qr_text, "H:true"), "the hotspot's code");
 
+    /* a guest interface without its service: no entry, and not asked again and again */
+    if (!none) check(!strstr(h, "访客") && d.wifi_share_n == 1, "no guest network");
+    check(log_has("u60pro.clients") == !none, "asked for once");
+
     /* Wi-Fi changes: what r13 takes, else a refusal */
     datad_control_async("wifi.config.set", "{\"ssid\":\"New\",\"key\":\"example-pass2\",\"encryption\":\"sae-mixed\"}", NULL);
     check(answer(act, &ok, err) && !strcmp(act, "wifi.config.set") && ok == !none, "name and password: saved, or refused where there is no service");

@@ -11,6 +11,33 @@ static int g_fail, g_checks;
 static void check(int ok, const char *what) { g_checks++; if (!ok) { g_fail++; printf("FAIL %s\n", what); } }
 static int is(int x, int y, const char *act) { const char *a = tap_action(x, y); if (strcmp(a, act)) printf("     %d,%d: %s, not %s\n", x, y, a, act); return !strcmp(a, act); }
 
+#ifdef DEVUI_PLAIN_OPENWRT
+/* the MU5252's own pages (MOCK_TOPFLOW, DEVUI_MODEL_FILE), from the same program */
+static void topflow(drm_disp_t *D)
+{
+    devui_data_t d;
+    int x, y, w, h, n, link = -1;
+    for (int i = 0; i < 100; i++) { data_backend_commit_latest(); if (data_refresh(&d) && d.modem_n == 3) break; usleep(50000); }
+    check(!strcmp(d.model_tag, "MU5252") && d.modem_n == 3 && device_update(data_model_tag()) && dev_is_tf(), "a TOPFLOW by its model file");
+    scan_pages();
+    for (int i = 0; i < g_npages; i++) { render(D, g_pages[i]); check(!strstr(page_html(g_pages[i]), "{{"), g_pages[i]); if (strstr(g_pages[i], "03-link")) link = i; }
+    check(link >= 0 && strstr(g_pages[0], "mu5252"), "its own pages");
+    for (int k = 0; k < 2; k++) {
+        if (k) { subpage_open("mu5252.html"); render(D, active_page_path()); } else { g_cur = link; render(D, g_pages[link]); }
+        n = html_view_rect_nth(".seg", -1, &x, &y, &w, &h);
+        check(n >= (k ? 4 : 2), "its segments");
+        for (int i = 0; i < n; i++) { html_view_rect_nth(".seg", i, &x, &y, &w, &h); check(h >= 40 && w >= 270, "a segment 40 px high"); }
+        n = html_view_rect_nth("a.segc", -1, &x, &y, &w, &h);
+        html_view_rect_nth("a.segc", 0, &x, &y, &w, &h);
+        const char *a = tap_action(x + w / 2, y + h / 2); char want[80]; snprintf(want, sizeof want, "%s", a);
+        check(n > 3 && !strncmp(want, k ? "act:tfcard:" : "act:fan:", k ? 11 : 8) && is(x + w / 2, y - 1, want) && is(x + w / 2, y + h + 1, want), "answering 44 px");
+        check(!strstr(page_html(k ? active_page_path() : g_pages[link]), "WiFi"), "one spelling");
+    }
+    subpage_open("wifiedit.html"); render(D, active_page_path());
+    check(html_view_rect_nth("a.subr", 0, &x, &y, &w, &h) > 0 && w > 0 && y >= 26 && is(x + w / 2, y + h / 2, "act:wfrand"), "随机密码 there too");
+}
+#endif
+
 int main(void)
 {
     drm_disp_t D = { .fd = -1, .fb = g_test_fb, .width = 320, .height = 480, .pitch = 640, .pitch_px = 320 };
@@ -20,6 +47,14 @@ int main(void)
     html_view_init(g_test_fb, 320, 480, 320, 0, resolve_ui_font());
     html_view_set_uidir(UI_DIR);
     data_backend_init(); data_backend_commit_latest();
+#ifdef DEVUI_PLAIN_OPENWRT
+    if (getenv("MOCK_TOPFLOW")) {
+        g_dev_forced = 0; topflow(&D);
+        printf("polish_test (TOPFLOW): %d checks, %d failed\n", g_checks, g_fail); fflush(stdout); _exit(g_fail ? 1 : 0);
+    }
+    check(!strstr(page_html(g_pages[0]), "mu5252") && !strstr(page_html(active_page_path()), "act:sub:mu5252.html"), "nothing of the TOPFLOW's on a U60");
+    for (int i = 0; i < g_npages; i++) check(!strstr(page_html(g_pages[i]), "act:sub:mu5252.html") && !strstr(g_pages[i], ".mu5252."), "nor on its pages");
+#endif
     int sys = 0;
     for (int i = 0; i < g_npages; i++) if (strstr(g_pages[i], "system")) sys = i;
 

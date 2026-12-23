@@ -44,7 +44,8 @@ case "$ERA $obj $method" in
 "bare u60pro.cell status")
 	echo '{"connected":true,"net_select":"nr","operator":"China Mobile","rat":"5G","mode":"SA","bars":4,"band":"n78","nr":{"band":"n78","rsrp":-88,"pci":123}}';;
 "seq29 u60pro.cell control"|"bare u60pro.cell control") echo '{"ok":true}';;
+"seq29 u60pro.clients "*) exit 4;;   # not in SEQ 29
 "seq29 "*) missing 3;;
-"bare u60pro.usb "*|"bare u60pro.ota "*|"bare u60pro.slot "*) exit 4;;
+"bare u60pro.clients "*|"bare u60pro.usb "*|"bare u60pro.ota "*|"bare u60pro.slot "*) exit 4;;
 *) missing 3;;
 esac

@@ -276,6 +276,7 @@ static void parse_modems(devui_data_t *d, const char *buf)
     for (p = list; d->modem_n < DEVUI_MODEM_MAX && next_array_object(&p, obj, sizeof obj); ) {
         devui_modem_t *m = &d->modem[d->modem_n];
         memset(m, 0, sizeof *m);
+        m->card = m->card_sw = m->mode = -1;
         getstr(obj, "id", m->id, sizeof m->id);
         if (!m->id[0]) continue;
         if (json_get(obj, "net", sec, sizeof sec)) {

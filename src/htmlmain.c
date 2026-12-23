@@ -1200,7 +1200,7 @@ static const char *wifi_key_for(const char *ssid)
  * datad ~100 ms and iw / uci / ubus process spawns, so a worker thread collects
  * them every AUX_PERIOD_MS while the screen is on and the UI thread only takes
  * the latest sample. ---- */
-#define AUX_PERIOD_MS 1500
+#define AUX_PERIOD_MS (dev_is_tf() ? 4000 : 1500)
 #define AUX_CFG_MS    30000
 #define AUX_UCI_MS    60000
 typedef struct {
@@ -1242,7 +1242,7 @@ static void aux_collect(aux_sample_t *a, uint32_t now)
 {
     static uint32_t uci_at, cfg_at;
     static char pool[80];   /* "a.b.c.st - a.b.c.end" */
-    char v[64], cmd[512];
+    char v[64], cmd[1024];   /* room for a status query per access point */
     int o = 0;
 
     memset(a, 0, sizeof *a);
@@ -2173,6 +2173,17 @@ static const char *speedtest_function_tile_html(void)
            "</a>";
 }
 
+/* TOPFLOW: the MU5252 page (the three lines' cards and this month's traffic) */
+static const char *tf_function_tile_html(void)
+{
+    if (!dev_is_tf()) return "";
+    return "<a href='act:sub:mu5252.html' class='func-tile ft-signal'>"
+           "<span class='func-ic' id='fic-tf'></span><span class='func-go'>&gt;</span>"
+           "<span class='func-name'>MU5252</span>"
+           "<span class='func-desc'>三路切卡和本月流量</span>"
+           "</a>";
+}
+
 static const char *custom_function_tiles_html(void)
 {
     static char buf[8192];
@@ -3043,6 +3054,18 @@ static int      g_sim_stage;
 static uint32_t g_sim_busy_until;
 static int      g_sim_dual, g_sim_slot, g_simslot_pending;
 static uint32_t g_simslot_until;
+/* TOPFLOW's MU5252 page: a card switch is asked twice (the first tap arms it for 4 s: no switch by a stray or a double
+ * tap), then held as pending - the line's control greyed - until the device says the switch runs and then that it is
+ * over (or 15 s pass without it saying so).  Lines: 0 the built-in 5G (SIM slots 1 / 2), 1 module V3E1 (4G2),
+ * 2 module V3E2 (4G1) (cards 0 the tray's SIM / 1 the built-in card).  cur / dis as the page last showed them. */
+static char     g_tfcard_arm[8];
+static uint32_t g_tfcard_arm_until;
+static int      g_tfcard_pend[3] = { -1, -1, -1 }, g_tfcard_cur[3] = { -1, -1, -1 }, g_tfcard_dis[3] = { 1, 1, 1 };
+static uint32_t g_tfcard_pend_at[3];
+static char     g_tfmode_arm[8];
+static uint32_t g_tfmode_arm_until;
+static int      g_tfmode_pend[3] = { -1, -1, -1 }, g_tfmode_cur[3] = { -1, -1, -1 }, g_tfmode_dis[3] = { 1, 1, 1 };
+static uint32_t g_tfmode_pend_at[3];
 static void sim_entry_clear(void)
 {
     memset(g_sim_entry, 0, sizeof g_sim_entry);
@@ -3368,7 +3391,7 @@ static void draw_dials(void)
 }
 
 /* Function-list icons, drawn in the primary accent into the empty .func-ic
- * circles: #fic-wifi, #fic-sms, #fic-cell, #fic-lock, #fic-speed and a generic
+ * circles: #fic-wifi, #fic-sms, #fic-cell, #fic-lock, #fic-tf, #fic-speed and a generic
  * app grid for each #fic-custom-N. */
 static void draw_func_icons(void)
 {
@@ -3428,6 +3451,15 @@ static void draw_func_icons(void)
         html_view_line(cx - 5.5f, cy - 5.f, cx - 5.5f, cy - 1.f, t, RGB3(c), 255);
         html_view_line(cx + 5.5f, cy - 5.f, cx + 5.5f, cy - 1.f, t, RGB3(c), 255);
         html_view_fill_round_rect((int)(cx - 9.f), (int)(cy - 1.f), 18, 12, 3, RGB3(c), 255);
+    }
+    if (FIC("#fic-tf")) {                       /* TOPFLOW's MU5252 page: a SIM card (corner cut) with its chip */
+        float l = cx - 7.f, r = cx + 7.f, tp = cy - 10.f, bt = cy + 10.f;
+        html_view_line(l, tp, r - 5.f, tp, t, RGB3(c), 255);
+        html_view_line(r - 5.f, tp, r, tp + 5.f, t, RGB3(c), 255);
+        html_view_line(r, tp + 5.f, r, bt, t, RGB3(c), 255);
+        html_view_line(l, bt, r, bt, t, RGB3(c), 255);
+        html_view_line(l, tp, l, bt, t, RGB3(c), 255);
+        html_view_fill_round_rect((int)(cx - 4.f), (int)(cy - 1.f), 8, 7, 2, RGB3(c), 255);
     }
     if (FIC("#fic-speed")) {                    /* speedometer */
         html_view_arc(cx, cy + 3.f, 11.f, t, -120.f, 120.f, RGB3(c), 255);
@@ -3494,6 +3526,16 @@ static void draw_func_icons(void)
         int ys[3] = { (int)cy - 13, (int)cy + 2, (int)cy + 2 };
         html_view_fill_poly(xs, ys, 3, RGB3(k), 255);
         html_view_fill_circle(cx, cy + 4.f, 8.f, RGB3(k), 255);
+    }
+    if (FIC("#cc-qr")) {                         /* a QR code: three finders and a few modules (TOPFLOW's second row) */
+        static const signed char f[3][2] = { { -12, -12 }, { 2, -12 }, { -12, 2 } }, m[5][2] = { { 2, 2 }, { 9, 2 }, { 5, 5 }, { 2, 9 }, { 9, 9 } };
+        for (int i = 0; i < 3; i++) {
+            float l = cx + f[i][0] + 1.f, tp = cy + f[i][1] + 1.f, r = l + 8.f, b = tp + 8.f;
+            html_view_line(l, tp, r, tp, t, RGB3(cc_off), 255); html_view_line(l, b, r, b, t, RGB3(cc_off), 255);
+            html_view_line(l, tp, l, b, t, RGB3(cc_off), 255);  html_view_line(r, tp, r, b, t, RGB3(cc_off), 255);
+            html_view_fill_rect((int)l + 3, (int)tp + 3, 3, 3, RGB3(cc_off), 255);
+        }
+        for (int i = 0; i < 5; i++) html_view_fill_rect((int)cx + m[i][0], (int)cy + m[i][1], 3, 3, RGB3(cc_off), 255);
     }
     if (FIC("#cc-theme")) {                      /* the palette's two accents and green */
         html_view_fill_circle(cx - 8.f, cy - 6.f, 5.f, RGB3(theme_a()), 255);
@@ -3680,10 +3722,16 @@ static void build_chips_cls(char *buf, size_t cap, const char *uni, const char *
                             const char *act, const char *pfx, const char *on, const char *off)
 {
     char u[256]; snprintf(u, sizeof u, "%s", uni);
-    int o = 0;
+    size_t o = 0;
+    if (cap == 0) return;
+    buf[0] = 0;
     for (char *tk = strtok(u, ","); tk; tk = strtok(NULL, ",")) {
-        o += snprintf(buf + o, cap - o, "<a href='act:%s:%s' class='%s'>%s%s</a>",
-                      act, tk, band_in(sel, tk) ? on : off, pfx, tk);
+        if (o >= cap) break;   /* full: cap - o must never wrap */
+        int n = snprintf(buf + o, cap - o, "<a href='act:%s:%s' class='%s'>%s%s</a>",
+                         act, tk, band_in(sel, tk) ? on : off, pfx, tk);
+        if (n < 0) break;
+        o += (size_t)n;
+        if (o >= cap) { o = cap - 1; break; }   /* truncated */
     }
     if (o == 0) snprintf(buf, cap, "<span class='muted'>暂无可选频段</span>");
 }
@@ -3694,9 +3742,12 @@ static void band_summary(char *buf, size_t cap, const char *uni, const char *sel
     if (!sel[0]) { snprintf(buf, cap, "未选择频段"); return; }
     if (!strcmp(uni, sel)) { snprintf(buf, cap, "全部频段（未锁定）"); return; }
     char s[256]; snprintf(s, sizeof s, "%s", sel);
-    int o = 0;
-    for (char *tk = strtok(s, ","); tk; tk = strtok(NULL, ","))
-        o += snprintf(buf + o, cap - o, "%s%s%s", o ? " " : "已锁 ", pfx, tk);
+    size_t o = 0;
+    for (char *tk = strtok(s, ","); tk && o < cap; tk = strtok(NULL, ",")) {
+        int n = snprintf(buf + o, cap - o, "%s%s%s", o ? " " : "已锁 ", pfx, tk);
+        if (n < 0) break;
+        o += (size_t)n;
+    }
 }
 
 /* segmented-control cells (shared with the touch handler). */
@@ -6567,9 +6618,9 @@ static int build_kv(struct kv *t, const char *path)
 #endif
 
     /* ---- TopFlow: modems, aggregation, cooling (empty on other models) ---- */
-    static char s_modemcards[3200], s_aggpaths[1400], s_aggstate[64], s_aggsum[40];
-    static char s_fanseg[420], s_liqseg[420], s_fanstate[40], s_liqstate[40], s_temps[640], s_ccextra[720];
-    s_modemcards[0] = s_aggpaths[0] = s_aggsum[0] = s_temps[0] = s_ccextra[0] = 0;
+    static char s_modemcards[3600], s_aggpaths[1400], s_aggstate[64], s_aggsum[40], s_tfcards[4800];
+    static char s_fanseg[420], s_liqseg[420], s_fanstate[40], s_liqstate[40], s_temps[640], s_ccextra[900];
+    s_modemcards[0] = s_aggpaths[0] = s_aggsum[0] = s_temps[0] = s_ccextra[0] = s_tfcards[0] = 0;
     s_fanseg[0] = s_liqseg[0] = 0;
     snprintf(s_aggstate, sizeof s_aggstate, "—");
     snprintf(s_fanstate, sizeof s_fanstate, "—");
@@ -6593,18 +6644,24 @@ static int build_kv(struct kv *t, const char *path)
                 const devui_modem_t *m = &d.modem[k];
                 int nr = m->nr_rsrp != 0;
                 char rsrp[12], sinr[12], band[24], rx[20], tx[20], oper[40], temp[12];
-                const char *st, *stc;
+                const char *st, *stc, *qlab = "SINR", *cardtag = "";
                 snprintf(rsrp, sizeof rsrp, "%d", nr ? m->nr_rsrp : m->lte_rsrp);
                 if (!(nr ? m->nr_rsrp : m->lte_rsrp)) snprintf(rsrp, sizeof rsrp, "-");
                 snprintf(sinr, sizeof sinr, "%s", signal_value_present(nr ? m->nr_snr : m->lte_snr)
                                                   ? (nr ? m->nr_snr : m->lte_snr) : "-");
+                if (!strcmp(sinr, "-") && m->rsrq[0]) {   /* a modem that reports no SINR (TopFlow's 4G modules) */
+                    qlab = "RSRQ";
+                    snprintf(sinr, sizeof sinr, "%s", m->rsrq);
+                }
                 if (nr && !strcmp(m->id, "5G") && d.nr_band[0])
                     snprintf(band, sizeof band, "%s", d.nr_band);
                 else if (!strncmp(m->band, "LTE BAND ", 9))
                     snprintf(band, sizeof band, "B%s", m->band + 9);
                 else
                     snprintf(band, sizeof band, "%s", m->band[0] ? m->band : "-");
-                if (strstr(m->wwan, "connected") && !strstr(m->wwan, "dis")) { st = "在线"; stc = "ok"; }
+                if (m->mode == 2)                                             { st = "已关闭"; stc = "muted"; }
+                else if (m->mode == 1)                                        { st = "仅短信"; stc = "q-mid"; }
+                else if (strstr(m->wwan, "connected") && !strstr(m->wwan, "dis")) { st = "在线"; stc = "ok"; }
                 else if (!m->sim_state[0] || strstr(m->sim_state, "absent") || strstr(m->sim_state, "no_sim"))
                                                                               { st = "无卡"; stc = "muted"; }
                 else                                                          { st = "未连接"; stc = "q-mid"; }
@@ -6613,18 +6670,141 @@ static int build_kv(struct kv *t, const char *path)
                 html_esc(oper, sizeof oper, m->oper[0] ? m->oper : "--");
                 if (m->has_temp) snprintf(temp, sizeof temp, "%d°", m->temp);
                 else             snprintf(temp, sizeof temp, "--");
+                /* the card in use (switched on the MU5252 page): the modules' tray SIM / built-in card, the 5G's slot */
+                if (!strcmp(m->id, "5G"))
+                    cardtag = !d.sim_dual ? "" : d.sim_slot == 2 ? "<span class='mcard'>卡 2</span>" : "<span class='mcard'>卡 1</span>";
+                else
+                    cardtag = m->card_sw >= 0 ? "<span class='mcard'>切卡中</span>" :
+                              m->card == 1 ? "<span class='mcard'>内置卡</span>" :
+                              m->card == 0 ? "<span class='mcard'>实体卡</span>" : "";
                 o += snprintf(s_modemcards + o, sizeof s_modemcards - o,
                     "<div class='mrow'><div class='mh'><span class='chip %s'>%s</span>"
-                    "<span class='mo'>%s</span><span class='mst %s'>%s</span></div>"
+                    "<span class='mo'>%s</span>%s<span class='mst %s'>%s</span></div>"
                     "<div class='mm'><span class='ml'>%s</span><b class='%s'>%s</b>"
-                    "<span class='ml ml2'>SINR</span><b>%s</b><span class='mb'>%s · %s</span></div>"
+                    "<span class='ml ml2'>%s</span><b>%s</b><span class='mb'>%s · %s</span></div>"
                     "<div class='mr'><span class='acc'>↓</span>%s <span class='acc2'>↑</span>%s</div></div>",
-                    nr ? "g5" : "g4", m->id, oper, stc, st,
-                    nr ? "NR" : "RSRP", signal_rsrp_class(rsrp), rsrp, sinr, band, temp, rx, tx);
+                    nr ? "g5" : "g4", m->id, oper, cardtag, stc, st,
+                    nr ? "NR" : "RSRP", signal_rsrp_class(rsrp), rsrp, qlab, sinr, band, temp, rx, tx);
             }
             if (o < (int)sizeof s_modemcards)
                 snprintf(s_modemcards + o, sizeof s_modemcards - o, "</div>");
         }
+#ifdef DEVUI_PLAIN_OPENWRT
+        /* the MU5252 page: the three lines' cards (and 4G1/4G2 work mode: data / sms / off), each switched by two
+         * taps and greyed while a switch runs, with this month's traffic on the card in use; then the month through
+         * the aggregation */
+        {
+            static const char *const ln_id[3] = { "5G", "4G2", "4G1" };
+            int o = snprintf(s_tfcards, sizeof s_tfcards,
+                             "<div class='card'><div class='title'>切卡与开关<span class='sub'>点两次切换</span></div>");
+            for (int pass = 0; pass < 3 && o < (int)sizeof s_tfcards; pass++) {
+                int line = pass == 0 ? 0 : pass == 1 ? 2 : 1;   /* shown 5G, 4G1, 4G2 */
+                const devui_modem_t *m = NULL;
+                char used[24], lab0[40], lab1[40], cls0[24], cls1[24], key0[8], key1[8];
+                const char *sval, *chip = line == 0 ? "g5" : "g4";
+                int cur, sw, v0 = line == 0 ? 1 : 0, v1 = line == 0 ? 2 : 1, present;
+                int mcur = -1, msw = 0;
+                for (int k = 0; k < d.modem_n; k++)
+                    if (!strcmp(d.modem[k].id, ln_id[line])) m = &d.modem[k];
+                present = m != NULL;
+                if (line == 0) {
+                    cur = d.sim_dual ? (d.sim_slot == 2 ? 2 : 1) : -1;
+                    sw = g_simslot_pending > 0;
+                    if (sw) cur = g_simslot_pending;
+                } else {
+                    cur = m ? m->card : -1;
+                    /* pending: held while the device says a switch runs, else for 15 s after the tap */
+                    if (g_tfcard_pend[line] >= 0 && !(m && m->card_sw >= 0) && tnow - g_tfcard_pend_at[line] > 15000)
+                        g_tfcard_pend[line] = -1;
+                    sw = (m && m->card_sw >= 0) || g_tfcard_pend[line] >= 0;
+                    if (sw) cur = m && m->card_sw >= 0 ? m->card_sw : g_tfcard_pend[line];
+                    if (g_tfmode_pend[line] >= 0) {
+                        if ((m && m->mode == g_tfmode_pend[line]) || tnow - g_tfmode_pend_at[line] > 25000)
+                            g_tfmode_pend[line] = -1;
+                    }
+                    msw = g_tfmode_pend[line] >= 0;
+                    mcur = msw ? g_tfmode_pend[line] : (m ? m->mode : -1);
+                }
+                g_tfcard_cur[line] = cur;
+                g_tfcard_dis[line] = sw || msw || mcur == 2 || cur < 0 || !present;
+                g_tfmode_cur[line] = mcur;
+                g_tfmode_dis[line] = line == 0 || sw || msw || mcur < 0 || !present;
+                if (m && m->usage_ok) {
+                    char b[20];
+                    fmt_bytes(b, sizeof b, (long)(m->usage_rx + m->usage_tx));
+                    snprintf(used, sizeof used, "本月 %s", b);
+                } else snprintf(used, sizeof used, "本月 —");
+                if (!present) sval = "未接入";
+                else if (sw || msw) sval = "切换中…";
+                else if (line == 0) sval = cur < 0 ? "单卡" : (cur == 2 ? "当前卡 2" : "当前卡 1");
+                else if (mcur == 2) sval = "已关闭";
+                else if (mcur == 1) sval = cur == 1 ? "仅短信 · 内置卡" : cur == 0 ? "仅短信 · 实体卡" : "仅短信";
+                else sval = cur < 0 ? "读取中" : (cur == 1 ? "当前内置卡" : "当前实体卡");
+                o += snprintf(s_tfcards + o, sizeof s_tfcards - o,
+                              "<div class='tfline'><div class='srow'><span><span class='chip %s'>%s</span>"
+                              "<span class='tfu'>%s</span></span><span class='sval'>%s</span></div>",
+                              chip, ln_id[line], used, sval);
+                if (o >= (int)sizeof s_tfcards) break;
+                if (line == 0 && !d.sim_dual) {       /* one SIM slot: nothing to switch */
+                    o += snprintf(s_tfcards + o, sizeof s_tfcards - o, "</div>");
+                    continue;
+                }
+                snprintf(key0, sizeof key0, "%d:%d", line, v0);
+                snprintf(key1, sizeof key1, "%d:%d", line, v1);
+                snprintf(lab0, sizeof lab0, "%s", line == 0 ? "卡 1" : "实体卡");
+                snprintf(lab1, sizeof lab1, "%s", line == 0 ? "卡 2" : "内置卡");
+                snprintf(cls0, sizeof cls0, "%s", cur == v0 ? " seg-on" : "");
+                snprintf(cls1, sizeof cls1, "%s", cur == v1 ? " seg-on" : "");
+                if (!g_tfcard_dis[line] && tnow < g_tfcard_arm_until) {
+                    if (!strcmp(g_tfcard_arm, key0)) { snprintf(lab0, sizeof lab0, "再点一次"); snprintf(cls0, sizeof cls0, " seg-arm"); }
+                    if (!strcmp(g_tfcard_arm, key1)) { snprintf(lab1, sizeof lab1, "再点一次"); snprintf(cls1, sizeof cls1, " seg-arm"); }
+                }
+                if (o >= (int)sizeof s_tfcards) break;
+                if (g_tfcard_dis[line])
+                    o += snprintf(s_tfcards + o, sizeof s_tfcards - o,
+                                  "<div class='seg seg2 seg-dis'><span class='segc%s'>%s</span><span class='segc%s'>%s</span></div>",
+                                  cls0, lab0, cls1, lab1);
+                else
+                    o += snprintf(s_tfcards + o, sizeof s_tfcards - o,
+                                  "<div class='seg seg2'><a href='act:tfcard:%s' class='segc%s'>%s</a>"
+                                  "<a href='act:tfcard:%s' class='segc%s'>%s</a></div>",
+                                  key0, cls0, lab0, key1, cls1, lab1);
+                if (line != 0 && mcur >= 0 && o < (int)sizeof s_tfcards) {
+                    static const char *const mnames[3] = { "数据", "仅短信", "关闭" };
+                    char ml[3][24], mc[3][24], mk[3][8];
+                    for (int j = 0; j < 3; j++) {
+                        snprintf(mk[j], sizeof mk[j], "%d:%d", line, j);
+                        snprintf(ml[j], sizeof ml[j], "%s", mnames[j]);
+                        snprintf(mc[j], sizeof mc[j], "%s", mcur == j ? " seg-on" : "");
+                        if (!g_tfmode_dis[line] && tnow < g_tfmode_arm_until && !strcmp(g_tfmode_arm, mk[j])) {
+                            snprintf(ml[j], sizeof ml[j], "再点一次");
+                            snprintf(mc[j], sizeof mc[j], " seg-arm");
+                        }
+                    }
+                    if (g_tfmode_dis[line])
+                        o += snprintf(s_tfcards + o, sizeof s_tfcards - o,
+                                      "<div class='seg seg3 tfmode seg-dis'><span class='segc%s'>%s</span>"
+                                      "<span class='segc%s'>%s</span><span class='segc%s'>%s</span></div>",
+                                      mc[0], ml[0], mc[1], ml[1], mc[2], ml[2]);
+                    else
+                        o += snprintf(s_tfcards + o, sizeof s_tfcards - o,
+                                      "<div class='seg seg3 tfmode'><a href='act:tfmode:%s' class='segc%s'>%s</a>"
+                                      "<a href='act:tfmode:%s' class='segc%s'>%s</a>"
+                                      "<a href='act:tfmode:%s' class='segc%s'>%s</a></div>",
+                                      mk[0], mc[0], ml[0], mk[1], mc[1], ml[1], mk[2], mc[2], ml[2]);
+                }
+                if (o < (int)sizeof s_tfcards) o += snprintf(s_tfcards + o, sizeof s_tfcards - o, "</div>");
+            }
+            if (o < (int)sizeof s_tfcards) o += snprintf(s_tfcards + o, sizeof s_tfcards - o, "</div>");
+            if (o < (int)sizeof s_tfcards) {
+                char b[20] = "—";
+                if (d.agg_usage_ok) fmt_bytes(b, sizeof b, (long)(d.agg_usage_rx + d.agg_usage_tx));
+                snprintf(s_tfcards + o, sizeof s_tfcards - o,
+                         "<div class='card'><div class='srow'><span>本月走聚合</span><span class='sval'>%s</span></div>"
+                         "<div class='sec tfsec'>内置卡由云卡服务开通，不在服务区会一直搜网</div></div>", b);
+            }
+        }
+#endif
 
         if (d.agg_present) {
             int o = 0;
@@ -6642,6 +6822,13 @@ static int build_kv(struct kv *t, const char *path)
                 const devui_agg_path_t *a = &d.agg_path[k];
                 char lab[24], lat[16], loss[16];
                 html_esc(lab, sizeof lab, a->label);
+                if (a->latency_ms < 0 && a->loss_pct < 0) {
+                    /* no latency / loss reported (the stock backend keeps them to itself): the state only */
+                    o += snprintf(s_aggpaths + o, sizeof s_aggpaths - o,
+                        "<div class='aggp'><span class='ad %s'></span><span class='an'>%s</span>"
+                        "<span class='av'>%s</span></div>", a->online ? "on" : "off", lab, a->online ? "在线" : "离线");
+                    continue;
+                }
                 if (a->latency_ms >= 0) snprintf(lat, sizeof lat, "%.0f ms", a->latency_ms);
                 else                    snprintf(lat, sizeof lat, "-- ms");
                 if (a->loss_pct >= 0)   snprintf(loss, sizeof loss, "%.1f%%", a->loss_pct);
@@ -6650,6 +6837,15 @@ static int build_kv(struct kv *t, const char *path)
                     "<div class='aggp'><span class='ad %s'></span><span class='an'>%s</span>"
                     "<span class='av'>%s<span class='muted'> · 丢包 </span>%s</span></div>",
                     a->online ? "on" : "off", lab, lat, loss);
+            }
+            /* the stock backend: what ZTE's cloud says is left (and used today) */
+            if (d.agg_quota_ok && o < (int)sizeof s_aggpaths) {
+                char rb[20], tb[20] = "—";
+                fmt_bytes(rb, sizeof rb, (long)d.agg_residual);
+                if (d.agg_today >= 0) fmt_bytes(tb, sizeof tb, (long)d.agg_today);
+                o += snprintf(s_aggpaths + o, sizeof s_aggpaths - o,
+                    "<div class='srow aggq'><span>原厂聚合剩余</span><span class='sval'>%s<span class='muted'> · 今日 </span>%s</span></div>",
+                    rb, tb);
             }
         }
 
@@ -6693,6 +6889,9 @@ static int build_kv(struct kv *t, const char *path)
             "<a href='act:agg' class='ccb %s'><span class='ccc' id='cc-agg'></span><span class='ccl'>%s</span></a>"
             "<a href='act:fanon' class='ccb %s'><span class='ccc' id='cc-fan'></span><span class='ccl'>风扇常开</span></a>"
             "<a href='act:liqon' class='ccb %s'><span class='ccc' id='cc-liq'></span><span class='ccl'>液冷</span></a>"
+#ifdef DEVUI_PLAIN_OPENWRT
+            "<a href='act:wifiqr' class='ccb'><span class='ccc' id='cc-qr'></span><span class='ccl'>Wi-Fi 码</span></a>"
+#endif
             "</div>",
             g_dial.agg_on ? "on" : "off",
             (int32_t)(tnow - g_agg_armed_until) < 0 ? "再点关闭" : "聚合",
@@ -6799,7 +6998,9 @@ static int build_kv(struct kv *t, const char *path)
     static char s_cmpnum[64], s_cmptext[1100], s_kbd[4200], s_smsnew[160];
     /* today's traffic beside this month's, in the same card (u60pro-cell r38); a service without it: the card as before */
     static char s_factcls[8], s_todayfact[160], s_fact2l[16], s_fact2v[16], s_wifiqr[1400];
+    static char s_homeplan[160];
     const char *usedcls = "", *ccqr = "";
+    s_homeplan[0] = 0;
     static char s_wifiedit[800], s_wfencseg[512], s_wfssid[320], s_wfkey[700], s_wfkbd[4200];
     snprintf(s_usedlab, sizeof s_usedlab, "本次已用");
     s_factcls[0] = s_todayfact[0] = s_wifiqr[0] = 0;
@@ -6836,6 +7037,14 @@ static int build_kv(struct kv *t, const char *path)
             snprintf(s_usedlab, sizeof s_usedlab, "%s", d.usage_data_off ? "超量已断网" : left <= 0 ? "已超套餐" : "剩余流量");
             fmt_day_bytes(s_totb, 16, left < 0 ? -left : left);
             snprintf(s_factcls, sizeof s_factcls, " f2");
+            /* TOPFLOW's home page keeps its two cards: a line above them, with the modem's name */
+            if (d.usage_modem[0]) {
+                int o = snprintf(s_homeplan, sizeof s_homeplan, "<span class=\"hf%s\">%s %s", usedcls, d.usage_modem,
+                                 d.usage_data_off ? "超量已断网" : left <= 0 ? "已超" : "剩余");
+                if (!d.usage_data_off) o += snprintf(s_homeplan + o, sizeof s_homeplan - o, " %s", s_totb);
+                if (days > 0) o += snprintf(s_homeplan + o, sizeof s_homeplan - o, " · %d 天", days);
+                snprintf(s_homeplan + o, sizeof s_homeplan - o, "</span>");
+            }
             if (days > 0)
                 snprintf(s_todayfact, sizeof s_todayfact,
                          "<td class='fcol fday'><span class='fk'>距月结日</span><span class='fv'>%d 天</span></td>", days);
@@ -6940,7 +7149,7 @@ static int build_kv(struct kv *t, const char *path)
         snprintf(s_wifiedit + o, sizeof s_wifiedit - o,
                  "</div><table class='wf2'><tr><td class='wf2l'><a href='act:wifiqr' class='wfbtn'><span class='acc'>二维码</span></a></td>"
                  "<td class='wf2r'><a href='act:wifiedit' class='wfbtn'><span class='acc'>修改名称与密码</span></a></td></tr></table></div>");
-        ccqr = "<a href=\"act:wifiqr\" class=\"card valrow\"><span class=\"vk\">Wi-Fi 二维码</span><span class=\"vv muted\">手机扫码连接</span></a>";
+        if (!dev_is_tf()) ccqr = "<a href=\"act:wifiqr\" class=\"card valrow\"><span class=\"vk\">Wi-Fi 二维码</span><span class=\"vv muted\">手机扫码连接</span></a>";
         wifi_qr_page(s_wifiqr, sizeof s_wifiqr, &d);
         const char *ed_enc = wifi_enc_norm(g_wf_enc);
         o = snprintf(s_wfencseg, sizeof s_wfencseg, "<div class='seg seg4 wfseg'>");
@@ -7006,6 +7215,7 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "FACTCLS", s_factcls };
     t[i++] = (struct kv){ "TODAYFACT", s_todayfact };
     t[i++] = (struct kv){ "USEDCLS", usedcls };
+    t[i++] = (struct kv){ "HOMEPLAN", d.wifi_waking ? "<span class=\"hf\">Wi-Fi 正在恢复</span>" : s_homeplan };
     t[i++] = (struct kv){ "FACT2L", s_fact2l };
     t[i++] = (struct kv){ "FACT2V", s_fact2v };
     t[i++] = (struct kv){ "WIFIQR", s_wifiqr };
@@ -7092,6 +7302,7 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "STCHART", speedtest_lines_html() };
     t[i++] = (struct kv){ "STHOMEBTN", speedtest_home_button_html() };
     t[i++] = (struct kv){ "STHOMEINLINE", speedtest_home_inline_html() };
+    t[i++] = (struct kv){ "TFFUNCTIONTILE", tf_function_tile_html() };
     t[i++] = (struct kv){ "STFUNCTIONTILE", speedtest_function_tile_html() };
     t[i++] = (struct kv){ "CUSTOMFUNCTIONTILES", custom_function_tiles_html() };
     t[i++] = (struct kv){ "SIGADVSTATE", s_sigadvstate };
@@ -7142,6 +7353,7 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "DHCP_POOL", g_dhcp_pool[0] ? g_dhcp_pool : s_pool };
     t[i++] = (struct kv){ "DHCP_LEASE", s_lease };
     t[i++] = (struct kv){ "MODEMCARDS", s_modemcards };
+    t[i++] = (struct kv){ "TFCARDS", s_tfcards };
     t[i++] = (struct kv){ "AGGCLASS", g_dial.agg_on ? "on" : "off" };
     t[i++] = (struct kv){ "AGGSTATE", s_aggstate };
     t[i++] = (struct kv){ "AGGSUM", s_aggsum };
@@ -8284,9 +8496,14 @@ static void enter_lock(int setup)
     g_ota_confirm_until = 0;
     g_st_home_open = 0;
 #ifdef DEVUI_PLAIN_OPENWRT
+    g_tfcard_arm[0] = 0;            /* TOPFLOW: an armed card switch / mode / aggregation tap */
+    g_tfcard_arm_until = 0;
+    g_tfmode_arm[0] = 0;
+    g_tfmode_arm_until = 0;
     if (!strcmp(g_subpage, "wifiqr.html")) subpage_close();   /* the password is not left behind the lock */
     g_qr_text[0] = 0;
 #endif
+    g_agg_armed_until = 0;
     if (g_sheet) subpage_close();   /* a pulled sheet goes back where it came from */
     g_pull.active = 0;
     g_back.active = 0;
@@ -9547,7 +9764,23 @@ int main(void)
             static uint32_t dump_chk;
             if (now - dump_chk >= 500) {
                 dump_chk = now;
-                if (access("/tmp/fb.dump", F_OK) != 0) maybe_dump_fb(&disp);
+                if (access("/tmp/fb.dump", F_OK) != 0 && access("/tmp/u60-dumpfb", F_OK) == 0) {
+                    if (!backlight_is_on() && !g_charge_boot) {
+                        /* dark (the frame is black): what lighting up shows - the lock screen, or the page it wakes
+                         * to - drawn behind the backlight at 0 (no live wallpaper), dumped, and the black frame put
+                         * back; lighting up draws it anew (screen_on).  The web page's mirror of the screen. */
+                        int quiet = g_render_quiet;
+                        g_render_quiet = 1;
+                        render(&disp, CUR_PATH);
+                        g_render_quiet = quiet;
+                        maybe_dump_fb(&disp);
+                        tx_wait();
+                        memset(disp.fb, 0, (size_t)disp.pitch_px * disp.height * sizeof(uint16_t));
+                        html_view_bg_drop(disp.fb);
+                        drm_disp_dirty(&disp, 0, 0, disp.width - 1, disp.height - 1);
+                    } else
+                        maybe_dump_fb(&disp);
+                }
             }
         }
         if (live_changed) state_pending = 1;
@@ -9645,6 +9878,17 @@ int main(void)
                     }
                 } else if (!strcmp(ra, "sms.delete")) {
                     snprintf(g_toast, sizeof g_toast, "%s", rok ? "已删除" : "删除失败");
+                } else if (!strcmp(ra, "tf.card.set")) {
+                    /* refused (a switch already under way, no module): the line comes back at once */
+                    if (!rok) {
+                        g_tfcard_pend[1] = g_tfcard_pend[2] = -1;
+                        snprintf(g_toast, sizeof g_toast, "切卡失败");
+                    }
+                } else if (!strcmp(ra, "tf.mode.set")) {
+                    if (!rok) {
+                        g_tfmode_pend[1] = g_tfmode_pend[2] = -1;
+                        snprintf(g_toast, sizeof g_toast, "切换模式失败");
+                    }
                 } else if (!strcmp(ra, "sim.set_slot")) {
                     int target = g_simslot_pending;
                     if (!rok) g_simslot_pending = 0;
@@ -10450,6 +10694,69 @@ int main(void)
                                 datad_control_async("usb.net.set", params, NULL);
                                 snprintf(g_usbmode_pending, sizeof g_usbmode_pending, "%s", m);
                                 g_usbmode_until = now + 15000;
+                            }
+                            need_render = 1;
+                            goto action_done;
+                        }
+                        if (!strncmp(a, "tfcard:", 7)) {   /* the MU5252 page: asked twice, then sent */
+                            int line = a[7] - '0', v = a[8] == ':' ? atoi(a + 9) : -1;
+                            int ok_v = line == 0 ? (v == 1 || v == 2) : (v == 0 || v == 1);
+                            if (line >= 0 && line <= 2 && ok_v && !g_tfcard_dis[line] && v != g_tfcard_cur[line]) {
+                                char key[8];
+                                g_tfmode_arm[0] = 0;
+                                snprintf(key, sizeof key, "%d:%d", line, v);
+                                if (!strcmp(g_tfcard_arm, key) && now < g_tfcard_arm_until) {
+                                    char params[48];
+                                    g_tfcard_arm[0] = 0;
+                                    if (line == 0) {
+                                        snprintf(params, sizeof params, "{\"slot\":%d}", v);
+                                        datad_control_async("sim.set_slot", params, NULL);
+                                        g_simslot_pending = v;
+                                        g_simslot_until = now + 25000;
+                                        snprintf(g_toast, sizeof g_toast, "正在切换至卡 %d", v);
+                                    } else {
+                                        snprintf(params, sizeof params, "{\"id\":%d,\"slot\":%d}", line, v);
+                                        datad_control_async("tf.card.set", params, NULL);
+                                        g_tfcard_pend[line] = v;
+                                        g_tfcard_pend_at[line] = now;
+                                        g_tfcard_dis[line] = 1;
+                                        snprintf(g_toast, sizeof g_toast, "正在切卡，约一分钟");
+                                    }
+                                } else {
+                                    snprintf(g_tfcard_arm, sizeof g_tfcard_arm, "%s", key);
+                                    g_tfcard_arm_until = now + 4000;
+                                    snprintf(g_toast, sizeof g_toast, "再点一次确认切卡");
+                                }
+                                g_toast_until = now + 3000;
+                            }
+                            need_render = 1;
+                            goto action_done;
+                        }
+                        if (!strncmp(a, "tfmode:", 7)) {   /* the MU5252 page: 4G1/4G2 mode (data/sms/off), asked twice */
+                            int line = a[7] - '0', v = a[8] == ':' ? atoi(a + 9) : -1;
+                            if ((line == 1 || line == 2) && v >= 0 && v <= 2 && !g_tfmode_dis[line] && v != g_tfmode_cur[line]) {
+                                char key[8];
+                                g_tfcard_arm[0] = 0;
+                                snprintf(key, sizeof key, "%d:%d", line, v);
+                                if (!strcmp(g_tfmode_arm, key) && now < g_tfmode_arm_until) {
+                                    char params[48];
+                                    int gnum = 3 - line;   /* line 2 = 4G1, line 1 = 4G2 */
+                                    g_tfmode_arm[0] = 0;
+                                    snprintf(params, sizeof params, "{\"id\":%d,\"mode\":%d}", line, v);
+                                    datad_control_async("tf.mode.set", params, NULL);
+                                    g_tfmode_pend[line] = v;
+                                    g_tfmode_pend_at[line] = now;
+                                    g_tfmode_dis[line] = 1;
+                                    g_tfcard_dis[line] = 1;
+                                    snprintf(g_toast, sizeof g_toast, "%s 4G%d%s",
+                                             v == 2 ? "正在关闭" : v == 1 ? "正在切换" : "正在开启",
+                                             gnum, v == 1 ? " 至仅短信" : v == 0 ? " 数据模式" : "");
+                                } else {
+                                    snprintf(g_tfmode_arm, sizeof g_tfmode_arm, "%s", key);
+                                    g_tfmode_arm_until = now + 4000;
+                                    snprintf(g_toast, sizeof g_toast, "再点一次确认切换");
+                                }
+                                g_toast_until = now + 3000;
                             }
                             need_render = 1;
                             goto action_done;

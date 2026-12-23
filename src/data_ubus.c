@@ -51,6 +51,25 @@
 #ifndef DEVUI_UBUS_MODEL_TAG
 #define DEVUI_UBUS_MODEL_TAG "MU5250"
 #endif
+
+/* The model: MU5252 (TOPFLOW) when the image says so in /etc/u60pro-model (the
+ * TOPFLOW build writes it), the build's default otherwise.  It selects the
+ * pages (NN-name.mu5252.html) and the TOPFLOW data below. */
+static const char *ubus_model_tag(void)
+{
+    static char tag[16];
+    if (!tag[0]) {
+        char line[32] = "";
+        const char *mf = getenv("DEVUI_MODEL_FILE");   /* tests */
+        FILE *f = fopen(mf && mf[0] ? mf : "/etc/u60pro-model", "r");
+        if (f) {
+            if (fgets(line, sizeof line, f)) line[strcspn(line, "\r\n")] = 0;
+            fclose(f);
+        }
+        snprintf(tag, sizeof tag, "%s", !strcmp(line, "MU5252") ? "MU5252" : DEVUI_UBUS_MODEL_TAG);
+    }
+    return tag;
+}
 #ifndef DEVUI_UBUS_INTERVAL_MS
 #define DEVUI_UBUS_INTERVAL_MS 1000
 #endif
@@ -72,6 +91,7 @@ static volatile int g_stop;
 #ifndef DEVUI_UBUS_WIFI_INTERVAL_MS
 #define DEVUI_UBUS_WIFI_INTERVAL_MS 2000
 #endif
+#define DEVUI_UBUS_WIFI_INTERVAL_TF_MS 5000   /* TOPFLOW */
 static int g_wifi_ms = DEVUI_UBUS_WIFI_INTERVAL_MS;
 static volatile uint32_t g_wifi_fast_until;
 static pthread_t g_thread;
@@ -84,6 +104,13 @@ static pthread_mutex_t g_wake_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_wake_cv = PTHREAD_COND_INITIALIZER;
 static int g_asleep;
 static volatile int g_wake_kick;
+/* TOPFLOW: the ambient light sensor is on (the screen's auto brightness while it is lit): the sampler does not wait
+ * longer than ALS_MAX_WAIT_MS then, whatever the refresh setting, since the backlight follows the sampled lux */
+#define ALS_MAX_WAIT_MS 1000
+static volatile int g_als_on;
+/* bumped (under g_lock) whenever the screen switches the sensor: a sample round that began before the switch has read
+ * the sensor's old state and does not put it back */
+static unsigned g_als_gen;
 /* the firmware updater: asked every OTA_MS, every OTA_FAST_MS while it downloads, installs or restarts, and for a
  * while after an update action */
 #define OTA_MS 60000
@@ -457,13 +484,21 @@ struct sampler {
     long long rate_rx, rate_tx;
     uint32_t rate_t;
     int rate_valid;
+    /* TOPFLOW: per-modem rates by netdev (modem_rate) */
+    struct { char dev[20]; long long rx, tx; uint32_t t; } mrate[DEVUI_MODEM_MAX];
+    int mrate_valid;
     /* Wi-Fi as last asked (see sample_wifi) */
     int wifi_have, wifi_enabled, wifi_stations, wifi_nfc, wifi_nfc_present;
     uint32_t wifi_t;
     char wifi_ssid[sizeof ((devui_data_t *)0)->wifi_ssid], wifi_key[sizeof ((devui_data_t *)0)->wifi_key],
          wifi_enc[sizeof ((devui_data_t *)0)->wifi_enc];
-    struct wifi_share wifi_share[4];
+    struct wifi_share wifi_share[5];
     int wifi_share_n, wifi_on;
+    /* the guest network as last asked (share_guest) */
+    long long guest_idx;
+    uint32_t guest_t, guest_wait;
+    int guest_on;
+    char guest_ssid[64], guest_key[132];
     /* cpu */
     unsigned long long cpu_total, cpu_idle;
     int cpu_valid;
@@ -521,6 +556,9 @@ static void sample_hw(struct sampler *s, devui_data_t *d)
  * of host it is used for, and whether a switch is under way. */
 static void sample_usb(struct sampler *s, devui_data_t *d)
 {
+    /* TOPFLOW: its image has no u60pro.usb object (the USB function is u60usb and /sbin/u60pro-usb only), so the
+     * call would only fail every third round */
+    if (!strcmp(ubus_model_tag(), "MU5252")) return;
     if (s->round % 3 == 0) {
         s->usb_have = 0;
         if (ubus_call("u60pro.usb", "status", NULL, s->buf, sizeof s->buf)) {
@@ -581,12 +619,28 @@ static int last_update_failed(void)
 static void sample_ota(struct sampler *s, devui_data_t *d)
 {
     uint32_t now = mono_ms(), age = now - s->ota_t;
+    int tf = !strcmp(ubus_model_tag(), "MU5252");
     int fast = ota_busy(s->ota_state) || (int32_t)(g_ota_fast_until - now) > 0;
     if (!s->ota_have || age >= (uint32_t)(fast ? OTA_FAST_MS : OTA_MS)) {
         s->ota_t = now;
         s->ota_have = 1;
         s->ota_rolled_back = last_update_failed();
-        if (ubus_call("u60pro.ota", "status", NULL, s->buf, sizeof s->buf)) {
+        if (tf && ubus_call("topflow", "ota_status", NULL, s->buf, sizeof s->buf)) {
+            /* TOPFLOW's own A/B updates (tf-ota status): state while one runs, else on offer / an error / idle;
+             * nothing waits for a restart (an update restarts into the other slot at once and commits itself) */
+            char st[16] = "", err[8] = "";
+            s->ota_state[0] = s->ota_new[0] = s->ota_pending[0] = 0;
+            s->ota_fails = 0;
+            jstr(jfind(s->buf, "state"), st, sizeof st);
+            jstr(jfind(s->buf, "error"), err, sizeof err);
+            if (ota_busy(st)) snprintf(s->ota_state, sizeof s->ota_state, "%s", st);
+            else if (jbool(jfind(s->buf, "available"), 0)) {
+                snprintf(s->ota_state, sizeof s->ota_state, "available");
+                jstr(jpath(s->buf, "latest", "tag", NULL), s->ota_new, sizeof s->ota_new);
+            } else snprintf(s->ota_state, sizeof s->ota_state, "%s", err[0] ? "error" : "idle");
+        } else if (tf) {
+            if (++s->ota_fails >= OTA_FAILS_CLEAR) s->ota_state[0] = s->ota_new[0] = s->ota_pending[0] = 0;
+        } else if (ubus_call("u60pro.ota", "status", NULL, s->buf, sizeof s->buf)) {
             const char *av = jfind(s->buf, "available");
             s->ota_state[0] = s->ota_new[0] = s->ota_pending[0] = 0;
             s->ota_fails = 0;
@@ -610,6 +664,274 @@ static void sample_ota(struct sampler *s, devui_data_t *d)
     snprintf(d->ota_pending, sizeof d->ota_pending, "%s", s->ota_pending);
 }
 
+/* TOPFLOW: a modem's data rate from its netdev's byte counters, kept per netdev between samples
+ * (DEVUI_NET_DIR: another /sys/class/net, for the tests).  The first sample of a netdev, a counter that went
+ * back and the first one after a dark spell (mrate_valid 0) give no rate. */
+static int read_ll(const char *path, long long *v)
+{
+    FILE *fp = fopen(path, "r");
+    int ok = fp && fscanf(fp, "%lld", v) == 1;
+    if (fp) fclose(fp);
+    return ok;
+}
+
+static void modem_rate(struct sampler *s, const char *dev, devui_modem_t *m)
+{
+    const char *base = getenv("DEVUI_NET_DIR");
+    char path[160];
+    long long rx, tx;
+    uint32_t now = mono_ms();
+    int k, slot = -1;
+
+    if (!dev || !dev[0]) return;
+    if (!base || !base[0]) base = "/sys/class/net";
+    snprintf(path, sizeof path, "%s/%s/statistics/rx_bytes", base, dev);
+    if (!read_ll(path, &rx)) return;
+    snprintf(path, sizeof path, "%s/%s/statistics/tx_bytes", base, dev);
+    if (!read_ll(path, &tx)) return;
+    if (!s->mrate_valid) {
+        memset(s->mrate, 0, sizeof s->mrate);
+        s->mrate_valid = 1;
+    }
+    for (k = 0; k < DEVUI_MODEM_MAX && slot < 0; k++)
+        if (!strcmp(s->mrate[k].dev, dev)) slot = k;
+    if (slot >= 0 && now != s->mrate[slot].t && rx >= s->mrate[slot].rx && tx >= s->mrate[slot].tx) {
+        uint32_t dt = now - s->mrate[slot].t;
+        m->rx_speed = (long)((rx - s->mrate[slot].rx) * 1000 / dt);
+        m->tx_speed = (long)((tx - s->mrate[slot].tx) * 1000 / dt);
+    }
+    if (slot < 0) {   /* a new netdev: a free entry, else the next one in turn */
+        for (k = 0; k < DEVUI_MODEM_MAX && slot < 0; k++)
+            if (!s->mrate[k].dev[0]) slot = k;
+        if (slot < 0) slot = (int)(s->round % DEVUI_MODEM_MAX);
+        snprintf(s->mrate[slot].dev, sizeof s->mrate[slot].dev, "%s", dev);
+    }
+    s->mrate[slot].rx = rx;
+    s->mrate[slot].tx = tx;
+    s->mrate[slot].t = now;
+}
+
+/* TOPFLOW (MU5252): the two external modules (4G1 / 4G2), aggregation and the fan
+ * from the device layer's object "topflow" (tf-hw status).  Its "at" member is a
+ * module's cached AT summary (JSON in a string); agg "paths" the aggregation client's
+ * paths ({ id, dev, addr, online, rtt_ms, loss_pct, ... }; online and the numbers come
+ * from the client's status file and are missing without it). */
+static void sample_topflow(struct sampler *s, devui_data_t *d)
+{
+    const char *arr, *p, *it, *a, *f;
+    char at[768], mode[16];
+
+    if (strcmp(ubus_model_tag(), "MU5252")) return;
+    if (!ubus_call("topflow", "status", NULL, s->buf, sizeof s->buf)) return;
+    arr = jfind(s->buf, "modules");
+    for (p = arr; arr && d->modem_n < DEVUI_MODEM_MAX && (it = jnext(&p, NULL, 0)) != NULL; ) {
+        devui_modem_t *m = &d->modem[d->modem_n];
+        long csq = -1;
+        char ip[48], dev[20], name[12], sim[32], bands[24];
+        double v;
+        int up = jbool(jfind(it, "up"), 0), present = jbool(jfind(it, "present"), 0);
+        memset(m, 0, sizeof *m);
+        m->card = m->card_sw = m->mode = -1;
+        mode[0] = 0;
+        if (jstr(jfind(it, "mode"), mode, sizeof mode) && mode[0]) {
+            if (!strcmp(mode, "data"))     m->mode = 0;
+            else if (!strcmp(mode, "sms")) m->mode = 1;
+            else if (!strcmp(mode, "off")) m->mode = 2;
+        } else if (jfind(it, "power")) {
+            m->mode = jbool(jfind(it, "power"), 1) ? 0 : 2;
+        }
+        sim[0] = 0;
+        /* the device's names: tf-hw's label (V3E2 = 4G1, V3E1 = 4G2, as the stock screen) */
+        if (!jstr(jfind(it, "label"), m->id, sizeof m->id) || !m->id[0])
+            snprintf(m->id, sizeof m->id, "4G%d", (int)(3 - jlong(jfind(it, "id"), d->modem_n + 1) % 10));
+        /* the screen takes a modem for online by the word "connected" (datad's wwan status), not by an address */
+        ip[0] = 0;
+        jstr(jfind(it, "ipv4"), ip, sizeof ip);
+        snprintf(m->wwan, sizeof m->wwan, "%s", up && ip[0] ? "connected" : "disconnected");
+        if (jstr(jfind(it, "at"), at, sizeof at)) {
+            jstr(jfind(at, "operator"), m->oper, sizeof m->oper);
+            jstr(jfind(at, "rat"), m->type, sizeof m->type);
+            jstr(jfind(at, "sim"), sim, sizeof sim);
+            csq = jlong(jfind(at, "csq"), -1);
+            /* tf-hw's AT summary: +CESQ's RSRP / RSRQ, +ZBAND's bands ("3,8": shown "B3+B8") */
+            if (jnum(jfind(at, "rsrp_dbm"), &v) && v < 0) m->lte_rsrp = (int)v;
+            if (jnum(jfind(at, "rsrq_db"), &v) && v < 0 && v > -100) {
+                char q[32];
+                snprintf(q, sizeof q, "%g", v);
+                snprintf(m->rsrq, sizeof m->rsrq, "%.11s", q);
+            }
+            if (jstr(jfind(at, "bands"), bands, sizeof bands) && bands[0]) {
+                int o = 0;
+                char *sp = NULL;
+                for (char *t = strtok_r(bands, ", ", &sp); t && o < (int)sizeof m->band; t = strtok_r(NULL, ", ", &sp))
+                    o += snprintf(m->band + o, sizeof m->band - o, "%sB%s", o ? "+" : "", t);
+            }
+            /* the card in use: +ZRCARDSTA's field 10 (0 the tray's SIM, 1 the device's built-in card) */
+            if (jfind(at, "card")) {
+                long c = jlong(jfind(at, "card"), -1);
+                if (c == 0 || c == 1) m->card = (int)c;
+            }
+        }
+        /* a card switch under way (tf-hw card_switch, at most 3 minutes): the card it goes to */
+        if (jfind(it, "card_switching")) {
+            long c = jlong(jfind(it, "card_switching"), -1);
+            if (c == 0 || c == 1) m->card_sw = (int)c;
+        }
+        /* this month's traffic on the card in use (tf-usage: usage.m<id>.cards["0" | "1"]) */
+        {
+            char key[8], ck[4];
+            double ux, tx;
+            const char *mu, *cu;
+            snprintf(key, sizeof key, "m%ld", jlong(jfind(it, "id"), 0) % 10);
+            mu = jfind(jfind(s->buf, "usage"), key);
+            snprintf(ck, sizeof ck, "%s", (m->card >= 0 ? m->card == 1 : jlong(jfind(mu, "card"), 0) == 1) ? "1" : "0");
+            cu = jfind(jfind(mu, "cards"), ck);
+            if (cu && jnum(jfind(cu, "rx"), &ux) && jnum(jfind(cu, "tx"), &tx)) {
+                m->usage_ok = 1;
+                m->usage_rx = ux;
+                m->usage_tx = tx;
+                if (!jnum(jfind(cu, "limit"), &m->plan_limit) || m->plan_limit < 0) m->plan_limit = 0;
+                m->plan_warn_pct = (int)jlong(jfind(cu, "warn_pct"), 0);
+                m->plan_reset_day = (int)jlong(jfind(cu, "reset_day"), 1);
+                jstr(jfind(mu, "interface"), m->iface, sizeof m->iface);
+            }
+        }
+        /* the SIM: tf-hw's +CPIN answer ("READY", "SIM PIN", "NOT INSERTED"), else what the link says */
+        if (!present || strstr(sim, "NOT INSERTED") || strstr(sim, "not inserted"))
+            snprintf(m->sim_state, sizeof m->sim_state, "absent");
+        else if (sim[0]) {
+            for (size_t k = 0; sim[k]; k++) sim[k] = (char)(sim[k] >= 'A' && sim[k] <= 'Z' ? sim[k] + 32 : sim[k]);
+            snprintf(m->sim_state, sizeof m->sim_state, "%s", sim);
+        } else
+            snprintf(m->sim_state, sizeof m->sim_state, "%s", up ? "ready" : "searching");
+        if (!m->type[0]) snprintf(m->type, sizeof m->type, "LTE");
+        if (csq >= 0 && csq != 99)
+            m->bars = csq >= 20 ? 4 : csq >= 15 ? 3 : csq >= 10 ? 2 : csq >= 5 ? 1 : 0;
+        else if (m->lte_rsrp)
+            m->bars = m->lte_rsrp >= -90 ? 4 : m->lte_rsrp >= -100 ? 3 : m->lte_rsrp >= -110 ? 2 : m->lte_rsrp >= -120 ? 1 : 0;
+        /* its board temperature (tf-adb over the module's own ADB, as the stock reads it): temp_c when fresh */
+        if (jfind(it, "temp_c") && jnum(jfind(it, "temp_c"), &v) && v > -40 && v < 150) {
+            m->temp = (int)v;
+            m->has_temp = 1;
+        }
+        /* its data rate: the module's netdev (tf-hw's "dev", else V3E<n>net0 by its name) */
+        dev[0] = name[0] = 0;
+        if ((!jstr(jfind(it, "dev"), dev, sizeof dev) || !dev[0]) && jbool(jfind(it, "netdev"), 0) &&
+            jstr(jfind(it, "name"), name, sizeof name) && name[0])
+            snprintf(dev, sizeof dev, "%.11snet0", name);
+        modem_rate(s, dev, m);
+        d->modem_n++;
+    }
+    /* 4G1 first, as the stock screen lists them (tf-hw reports by module id) */
+    if (d->modem_n == 2 && strcmp(d->modem[0].id, d->modem[1].id) > 0) {
+        devui_modem_t t = d->modem[0];
+        d->modem[0] = d->modem[1];
+        d->modem[1] = t;
+    }
+    if ((a = jfind(s->buf, "agg")) != NULL) {
+        d->agg_present = 1;
+        d->agg_enabled = jbool(jfind(a, "enabled"), 0);
+        d->agg_online = jbool(jfind(a, "running"), 0);
+        /* backend (tf-f68 on): icg-v3 | stock | none; older reports have none and mean the plugin */
+        d->agg_backend[0] = 0;
+        jstr(jfind(a, "backend"), d->agg_backend, sizeof d->agg_backend);
+        snprintf(d->agg_state, sizeof d->agg_state, "%s",
+                 (d->agg_backend[0] ? !strcmp(d->agg_backend, "none") : !jbool(jfind(a, "plugin"), 0)) ? "unavailable" :
+                 d->agg_online ? "online" : d->agg_enabled ? "connecting" : "disabled");
+        /* the stock backend's quota from ZTE's cloud (bytes) */
+        d->agg_quota_ok = 0;
+        {
+            const char *q = jfind(a, "quota");
+            double rb, tb;
+            if (q && jnum(jfind(q, "residual_bytes"), &rb)) {
+                d->agg_quota_ok = 1;
+                d->agg_residual = rb;
+                d->agg_today = jnum(jfind(q, "today_bytes"), &tb) ? tb : -1.0;
+            }
+        }
+        arr = jfind(a, "paths");
+        d->agg_paths_online = 0;
+        for (p = arr; arr && d->agg_path_n < DEVUI_AGG_PATH_MAX && (it = jnext(&p, NULL, 0)) != NULL; ) {
+            devui_agg_path_t *ap = &d->agg_path[d->agg_path_n];
+            char dev[16] = "";
+            double v;
+            memset(ap, 0, sizeof *ap);
+            jstr(jfind(it, "dev"), dev, sizeof dev);
+            if (dev[0])
+                snprintf(ap->label, sizeof ap->label, "%s", !strcmp(dev, "V3E2net0") ? "4G1" :
+                         !strcmp(dev, "V3E1net0") ? "4G2" : !strcmp(dev, "eth0") ? "ETH" :
+                         !strcmp(dev, "rmnet_data0") ? "5G" : dev);
+            else
+                snprintf(ap->label, sizeof ap->label, "#%ld", jlong(jfind(it, "id"), d->agg_path_n + 1) % 1000);
+            /* without the client's status file a path has no flag: it is up while the client runs */
+            ap->online = jfind(it, "online") ? jbool(jfind(it, "online"), 0) : d->agg_online;
+            ap->latency_ms = ap->loss_pct = -1.0;
+            if (ap->online && jnum(jfind(it, "rtt_ms"), &v)) ap->latency_ms = v;
+            if (ap->online && jnum(jfind(it, "loss_pct"), &v)) ap->loss_pct = v;
+            d->agg_paths_online += ap->online != 0;
+            d->agg_path_n++;
+        }
+        d->agg_paths = d->agg_path_n;
+    }
+    /* this month's traffic through the aggregation (tf-usage: usage.agg) */
+    if ((f = jfind(jfind(s->buf, "usage"), "agg")) != NULL) {
+        double ux, tx;
+        if (jnum(jfind(f, "rx"), &ux) && jnum(jfind(f, "tx"), &tx)) {
+            d->agg_usage_ok = 1;
+            d->agg_usage_rx = ux;
+            d->agg_usage_tx = tx;
+        }
+    }
+    /* the version: the release's tag (TOPFLOW's own updates name it, e.g. tf-f65), and the slot running */
+    {
+        char tag[32] = "", build[32] = "", run[4] = "";
+        jstr(jpath(s->buf, "version", "tag", NULL), tag, sizeof tag);
+        jstr(jpath(s->buf, "version", "build", NULL), build, sizeof build);
+        jstr(jpath(s->buf, "slot", "running", NULL), run, sizeof run);
+        if (!strcmp(run, "a") || !strcmp(run, "b")) snprintf(d->tf_slot, sizeof d->tf_slot, "%s", run);
+        if (tag[0] || build[0])
+            snprintf(d->sw_version, sizeof d->sw_version, "%s%s%s", tag[0] ? tag : build,
+                     d->tf_slot[0] ? (!strcmp(d->tf_slot, "a") ? " · A 槽" : " · B 槽") : "", "");
+    }
+    /* the ambient light sensor (auto brightness): on only while the screen asks for it, lux while on */
+    if ((f = jfind(s->buf, "als")) != NULL && jbool(jfind(f, "present"), 0)) {
+        d->als_enabled = jbool(jfind(f, "enabled"), 0);
+        d->als_lux = d->als_enabled ? jlong(jfind(f, "lux"), -1) : -1;
+    }
+    /* the liquid cooling: the piezo pump's cooling device (level 0 off .. max) */
+    if ((f = jfind(s->buf, "liquid")) != NULL && jbool(jfind(f, "present"), 0)) {
+        long lv = jlong(jfind(f, "level"), 0), mx = jlong(jfind(f, "max"), 0);
+        mode[0] = 0;
+        jstr(jfind(f, "mode"), mode, sizeof mode);
+        snprintf(d->liquid_mode, sizeof d->liquid_mode, "%s", !strcmp(mode, "low") || !strcmp(mode, "high") ? mode : "automatic");
+        d->liquid_active = lv > 0;
+        d->liquid_pct = mx > 0 ? (int)(lv * 100 / mx) : 0;
+        d->cool_present = 1;
+    }
+    if ((f = jfind(s->buf, "fan")) != NULL && jbool(jfind(f, "present"), 0)) {
+        long pwm = jlong(jfind(f, "pwm"), 0);
+        const char *t, *tp;
+        d->cool_present = 1;
+        mode[0] = 0;
+        jstr(jfind(f, "mode"), mode, sizeof mode);
+        /* auto = the thermal zone's steps (the device tree's) = "automatic"; curve = the user's curve = "custom";
+         * manual at full speed = "always_on" (another fixed speed: none of the screen's three) */
+        snprintf(d->fan_mode, sizeof d->fan_mode, "%s", !strcmp(mode, "curve") ? "custom" :
+                 strcmp(mode, "manual") ? "automatic" : pwm >= 255 ? "always_on" : "manual");
+        d->fan_pct = (int)(pwm * 100 / 255);
+        /* beside the fan: the sensor that drives it (fan.temp_mc, sys-therm-4), else the hottest zone */
+        if (jlong(jfind(f, "temp_mc"), 0) > 0)
+            d->fan_temp = (int)((jlong(jfind(f, "temp_mc"), 0) + 500) / 1000);
+        else {
+            arr = jfind(s->buf, "temps");
+            for (tp = arr; arr && (t = jnext(&tp, NULL, 0)) != NULL; ) {
+                long mc = jlong(jfind(t, "mc"), 0);
+                if (mc / 1000 > d->fan_temp) d->fan_temp = (int)(mc / 1000);
+            }
+        }
+    }
+}
+
 static void sample_system(struct sampler *s, devui_data_t *d)
 {
     FILE *fp;
@@ -624,7 +946,9 @@ static void sample_system(struct sampler *s, devui_data_t *d)
     snprintf(d->fw, sizeof d->fw, "%s", s->fw);
     /* the version is the firmware build of the running image (the device's slot service), the kernel where
      * there is none */
-    if (!s->have_build && s->round % 30 == 0 && ubus_call("u60pro.slot", "status", NULL, s->buf, sizeof s->buf)) {
+    /* (TOPFLOW has no slots and no slot service: the kernel stands for the version there) */
+    if (!s->have_build && s->round % 30 == 0 && strcmp(ubus_model_tag(), "MU5252") &&
+        ubus_call("u60pro.slot", "status", NULL, s->buf, sizeof s->buf)) {
         /* the name of the release where the image has one, its build id otherwise */
         jstr(jfind(s->buf, "version"), s->build, sizeof s->build);
         if (!s->build[0]) jstr(jfind(s->buf, "build"), s->build, sizeof s->build);
@@ -813,9 +1137,7 @@ static int own_band_index(const char *band)
 
 /* A network for the QR page.  A name that is there already is the same network on another band: it stays one entry,
  * joinable without a password only when every band is open (a phone given none cannot join the others).
- * A guest network comes in here too: where the service reports one that is on, call
- *     share_add(d, "访客", <its name>, <its password>, <its security>, <hidden>)
- * at the end of sample_own_wifi(); the page then has a button for it and needs no change. */
+ * The guest network comes last (share_guest). */
 static void share_add(devui_data_t *d, const char *band, const char *ssid, const char *key, const char *enc, int hidden)
 {
     struct wifi_share *w;
@@ -837,6 +1159,36 @@ static void share_add(devui_data_t *d, const char *band, const char *ssid, const
     snprintf(w->key, sizeof w->key, "%s", key);
     snprintf(w->enc, sizeof w->enc, "%s", enc);
     w->hidden = hidden;
+}
+
+/* The guest network (u60pro.clients, sdx75-clients) while it is on the air.  The service samples faster for whoever asks
+ * it often, as for an open web page, so it is asked only where its interface is there: when that is new (a changed name
+ * or password makes it anew) and every GUEST_MS after, sooner while it says it is not up yet. */
+#define GUEST_MS      60000
+#define GUEST_WAIT_MS 10000
+static void share_guest(struct sampler *s, devui_data_t *d)
+{
+    const char *base = getenv("DEVUI_NET_DIR");
+    char path[160];
+    long long idx;
+    uint32_t now = mono_ms();
+
+    snprintf(path, sizeof path, "%s/guest0/ifindex", base && base[0] ? base : "/sys/class/net");
+    if (!read_ll(path, &idx)) { s->guest_idx = 0; s->guest_on = 0; return; }
+    if (idx != s->guest_idx || now - s->guest_t >= s->guest_wait) {
+        s->guest_idx = idx;
+        s->guest_t = now;
+        s->guest_on = 0;
+        s->guest_wait = GUEST_MS;
+        if (ubus_call("u60pro.clients", "guest_get", NULL, s->buf, sizeof s->buf)) {
+            s->guest_ssid[0] = s->guest_key[0] = 0;
+            jstr(jfind(s->buf, "ssid"), s->guest_ssid, sizeof s->guest_ssid);
+            jstr(jfind(s->buf, "key"), s->guest_key, sizeof s->guest_key);
+            s->guest_on = jbool(jfind(s->buf, "running"), 0) && s->guest_key[0];
+            if (!s->guest_on) s->guest_wait = GUEST_WAIT_MS;
+        }
+    }
+    if (s->guest_on) share_add(d, "访客", s->guest_ssid, s->guest_key, "sae-mixed", 0);
 }
 
 /* Wi-Fi from the own service; returns the number of stations, -1 when the service is not there */
@@ -882,6 +1234,7 @@ static int sample_own_wifi(struct sampler *s, devui_data_t *d)
                          !strcmp(band, "5gh") ? "5G 高频" : "5G", ssid, key, enc, jbool(jfind(it, "hidden"), hidden));
         }
     }
+    share_guest(s, d);
     return stations;
 }
 
@@ -1286,17 +1639,53 @@ static void sample_screen(struct sampler *s)
     pthread_mutex_unlock(&g_lock);
 }
 
+/* TOPFLOW: the built-in modem (u60pro.cell, filled into the top-level fields by sample_cell) is the
+ * device's "5G", listed before the external modules 4G1 / 4G2 as on the stock screen */
+static void topflow_cell_modem(struct sampler *s, devui_data_t *d)
+{
+    devui_modem_t *m = &d->modem[0];
+    const char *a, *p, *it;
+
+    if (strcmp(ubus_model_tag(), "MU5252") || d->modem_n >= DEVUI_MODEM_MAX) return;
+    memmove(&d->modem[1], &d->modem[0], (size_t)d->modem_n * sizeof d->modem[0]);
+    memset(m, 0, sizeof *m);
+    m->card = m->card_sw = m->mode = -1;
+    if (d->usage_ok) { m->usage_ok = 1; m->usage_rx = d->usage_rx; m->usage_tx = d->usage_tx; }
+    snprintf(m->id, sizeof m->id, "5G");
+    snprintf(m->type, sizeof m->type, "%.15s", d->net_type);
+    snprintf(m->band, sizeof m->band, "%.23s", d->band);
+    snprintf(m->oper, sizeof m->oper, "%.31s", d->operator_name);
+    snprintf(m->sim_state, sizeof m->sim_state, "%.31s", d->sim_state);
+    m->bars = d->bars;
+    m->lte_rsrp = d->lte_rsrp;
+    m->nr_rsrp = d->nr_rsrp;
+    snprintf(m->lte_snr, sizeof m->lte_snr, "%s", d->lte_snr);
+    snprintf(m->nr_snr, sizeof m->nr_snr, "%s", d->nr_snr);
+    /* the stock's 5G temperature is the X75's own (the modem is on the SoC) */
+    if (d->cpu_temp > 0) { m->temp = (int)d->cpu_temp; m->has_temp = 1; }
+    snprintf(m->wwan, sizeof m->wwan, "disconnected");
+    if (ubus_call("network.interface.wwan", "status", NULL, s->buf, sizeof s->buf)) {
+        char addr[48] = "", l3[20] = "";
+        if ((a = jfind(s->buf, "ipv4-address")) != NULL && (p = a, (it = jnext(&p, NULL, 0)) != NULL))
+            jstr(jfind(it, "address"), addr, sizeof addr);
+        if (jbool(jfind(s->buf, "up"), 0) && addr[0]) snprintf(m->wwan, sizeof m->wwan, "connected");
+        if (!jstr(jfind(s->buf, "l3_device"), l3, sizeof l3) || !l3[0]) jstr(jfind(s->buf, "device"), l3, sizeof l3);
+        modem_rate(s, l3, m);
+    }
+    d->modem_n++;
+}
+
 static void sample(struct sampler *s, devui_data_t *d)
 {
     char uplink[32], proto[16];
-    int stations;
+    int stations, cell;
 
     memset(d, 0, sizeof *d);
     d->als_enabled = -1;
     d->als_lux = -1;
     d->neighbor_enabled = -1;
     d->sim_pin_retries = d->sim_puk_retries = -1;
-    snprintf(d->model_tag, sizeof d->model_tag, "%s", DEVUI_UBUS_MODEL_TAG);
+    snprintf(d->model_tag, sizeof d->model_tag, "%s", ubus_model_tag());
     snprintf(d->datad_version, sizeof d->datad_version, "ubus");
     d->sample_interval_ms = g_interval_ms;
 
@@ -1304,14 +1693,28 @@ static void sample(struct sampler *s, devui_data_t *d)
     sample_usb(s, d);
     sample_ota(s, d);
     sample_system(s, d);
+    sample_topflow(s, d);
     sample_network(s, d, uplink, sizeof uplink, proto, sizeof proto);
     stations = sample_wifi(s, d);
     sample_clients(d, stations);
-    if (!sample_cell(s, d) && uplink[0]) {
+    cell = sample_cell(s, d);
+    if (!cell && uplink[0]) {
         /* no modem service: the uplink interface stands for the operator */
         snprintf(d->operator_name, sizeof d->operator_name, "%s", uplink);
         up_str(d->operator_name);
         d->bars = 4;
+    }
+    if (cell) topflow_cell_modem(s, d);
+    if (d->modem_n) {   /* TOPFLOW: the month and the plan of the modem in use (the built-in one: u60pro.cell's, as read) */
+        snprintf(d->usage_modem, sizeof d->usage_modem, "5G");
+        for (int i = 0; uplink[0] && i < d->modem_n; i++) {
+            const devui_modem_t *m = &d->modem[i];
+            if (!m->usage_ok || strcmp(m->iface, uplink)) continue;
+            snprintf(d->usage_modem, sizeof d->usage_modem, "%s", m->id);
+            d->usage_ok = 1; d->usage_today_ok = 0; d->usage_data_off = 0;
+            d->usage_rx = m->usage_rx; d->usage_tx = m->usage_tx;
+            d->usage_limit = m->plan_limit; d->usage_warn_pct = m->plan_warn_pct; d->usage_reset_day = m->plan_reset_day;
+        }
     }
     sample_dhcp(s, d);
     sample_screen(s);
@@ -1324,8 +1727,18 @@ static struct sampler g_sampler;
 static void sample_publish(void)
 {
     static devui_data_t d;
+    unsigned gen;
+    pthread_mutex_lock(&g_lock);
+    gen = g_als_gen;
+    pthread_mutex_unlock(&g_lock);
     sample(&g_sampler, &d);
     pthread_mutex_lock(&g_lock);
+    if (gen != g_als_gen) {   /* the sensor was switched during the round: what the switch said stands */
+        d.als_enabled = g_live.als_enabled;
+        d.als_lux = g_live.als_lux;
+    } else if (!strcmp(ubus_model_tag(), "MU5252")) {
+        g_als_on = d.als_enabled == 1;   /* the sensor as the device has it (a switch whose answer was lost) */
+    }
     g_live = d;
     g_live_valid = 1;
     g_version++;
@@ -1339,7 +1752,7 @@ static void *sampler_main(void *arg)
         uint32_t t0 = mono_ms();
         int wait;
         sample_publish();
-        wait = g_interval_ms - (int)(mono_ms() - t0);
+        wait = (g_als_on && g_interval_ms > ALS_MAX_WAIT_MS ? ALS_MAX_WAIT_MS : g_interval_ms) - (int)(mono_ms() - t0);
         if (wait < 100) wait = 100;
         while (wait > 0 && !g_stop && !g_wake_kick) {
             usleep(50000);
@@ -1355,7 +1768,7 @@ static void *sampler_main(void *arg)
         g_wake_kick = 0;
         pthread_mutex_unlock(&g_wake_mu);
         /* no data rate or CPU load averaged over the dark spell: the next two samples give them anew */
-        if (slept) g_sampler.rate_valid = g_sampler.cpu_valid = 0;
+        if (slept) g_sampler.rate_valid = g_sampler.cpu_valid = g_sampler.mrate_valid = 0;
     }
     return NULL;
 }
@@ -1376,6 +1789,7 @@ int data_backend_init(void)
     const char *wifi = getenv("DEVUI_UBUS_WIFI_MS");
     if (g_started) return 1;
     g_stop = 0;
+    if (!strcmp(ubus_model_tag(), "MU5252")) g_wifi_ms = DEVUI_UBUS_WIFI_INTERVAL_TF_MS;
     if (wifi && wifi[0]) g_wifi_ms = atoi(wifi);
     /* the first snapshot is taken here, so the first frame already has data;
      * DEVUI_UBUS_WARMUP_MS (the host preview) waits and takes a second one,
@@ -1429,13 +1843,18 @@ void data_backend_close(void)
     g_started = 0;
 }
 
+/* TOPFLOW: the ambient light sensor from the device layer (topflow status "als"); -1 elsewhere */
 long data_ambient_light(int *enabled)
 {
-    if (enabled) *enabled = -1;
-    return -1;
+    long lux;
+    pthread_mutex_lock(&g_lock);
+    if (enabled) *enabled = g_live.als_enabled;
+    lux = g_live.als_lux;
+    pthread_mutex_unlock(&g_lock);
+    return lux;
 }
 
-const char *data_model_tag(void) { return DEVUI_UBUS_MODEL_TAG; }
+const char *data_model_tag(void) { return ubus_model_tag(); }
 
 int data_refresh(devui_data_t *d)
 {
@@ -1808,6 +2227,25 @@ int datad_control(const char *action, const char *params_json,
             else snprintf(args, sizeof args, "{\"win\":\"%s\",\"other\":\"%s\"}", mode, mode);
             ok = ubus_call("u60pro.usb", "set", args, reply, sizeof reply) && own_ok(reply);
         }
+    } else if (!strcmp(action, "tf.card.set") && !strcmp(ubus_model_tag(), "MU5252")) {
+        /* TOPFLOW: an external module onto the tray's SIM (0) or the built-in card (1): topflow card {id, slot} */
+        long id = jlong(jfind(params, "id"), 0), slot = jlong(jfind(params, "slot"), -1);
+        if ((id == 1 || id == 2) && (slot == 0 || slot == 1)) {
+            snprintf(args, sizeof args, "{\"id\":%ld,\"slot\":%ld}", id, slot);
+            ok = ubus_call("topflow", "card", args, reply, sizeof reply) && own_ok(reply);
+        }
+    } else if (!strcmp(action, "tf.mode.set") && !strcmp(ubus_model_tag(), "MU5252")) {
+        /* TOPFLOW: an external module's work mode (0 data, 1 sms, 2 off): topflow module {id, action} */
+        long id = jlong(jfind(params, "id"), 0), mv = jlong(jfind(params, "mode"), -1);
+        static const char *const acts[3] = { "mode-data", "mode-sms", "mode-off" };
+        if ((id == 1 || id == 2) && mv >= 0 && mv <= 2) {
+            snprintf(args, sizeof args, "{\"id\":%ld,\"action\":\"%s\"}", id, acts[mv]);
+            ok = ubus_call("topflow", "module", args, reply, sizeof reply) && own_ok(reply);
+        }
+    } else if ((!strcmp(action, "ota.update") || !strcmp(action, "ota.check")) && !strcmp(ubus_model_tag(), "MU5252")) {
+        /* TOPFLOW: the web page's own calls (tf-ota install: download, the other slot, restart; tf-ota check) */
+        ok = ubus_call("topflow", !strcmp(action, "ota.update") ? "ota_install" : "ota_check", NULL, reply, sizeof reply) &&
+             own_ok(reply);
     } else if (!strcmp(action, "ota.update") || !strcmp(action, "ota.apply") || !strcmp(action, "ota.check")) {
         /* our own: the updater installs in the background, apply restarts into what it installed */
         ok = ubus_call("u60pro.ota", action + 4, NULL, reply, sizeof reply) && own_ok(reply);
@@ -1857,6 +2295,41 @@ int datad_control(const char *action, const char *params_json,
                                 !strcmp(action, "network.set_mode") ? 15 : 2);
         if (ok) put_reply(out, cap, reply);
         return ok;
+    } else if (!strcmp(action, "aggregation.set") && !strcmp(ubus_model_tag(), "MU5252")) {
+        /* TOPFLOW: the aggregation switch of the device layer (tf-hw agg) */
+        snprintf(args, sizeof args, "{\"enabled\":%s}", jbool(jfind(params, "enabled"), 0) ? "true" : "false");
+        ok = ubus_call("topflow", "agg", args, reply, sizeof reply) && own_ok(reply);
+    } else if (!strcmp(action, "cooling.fan.set_mode") && !strcmp(ubus_model_tag(), "MU5252")) {
+        /* TOPFLOW: always_on = full speed; custom = the user's curve (tf-hw fan curve: the saved points, else
+         * zwrt-datad's default); automatic = the thermal zone's steps */
+        char m[16] = "";
+        jstr(jfind(params, "mode"), m, sizeof m);
+        snprintf(args, sizeof args, "%s", !strcmp(m, "always_on") ? "{\"mode\":\"manual\",\"pwm\":255}" :
+                 !strcmp(m, "custom") ? "{\"mode\":\"curve\"}" : "{\"mode\":\"auto\"}");
+        ok = ubus_call("topflow", "fan", args, reply, sizeof reply) && own_ok(reply);
+    } else if (!strcmp(action, "ambient_light.set") && !strcmp(ubus_model_tag(), "MU5252")) {
+        /* TOPFLOW: the ambient light sensor on / off (tf-hw als) */
+        int on = jbool(jfind(params, "enabled"), 0);
+        snprintf(args, sizeof args, "{\"enabled\":%s}", on ? "true" : "false");
+        ok = ubus_call("topflow", "als", args, reply, sizeof reply) && own_ok(reply);
+        if (ok) {
+            /* the new state at once: the screen goes dark right after switching the sensor off, and a dark screen
+             * takes no sample that would read it back - the screen would see "on" and ask again every few seconds */
+            pthread_mutex_lock(&g_lock);
+            g_live.als_enabled = on;
+            if (!on) g_live.als_lux = -1;
+            g_als_gen++;
+            g_als_on = on;
+            pthread_mutex_unlock(&g_lock);
+            if (on) g_wake_kick = 1;   /* the first lux now, not after the rest of a long interval */
+        }
+    } else if (!strcmp(action, "cooling.liquid.set_mode") && !strcmp(ubus_model_tag(), "MU5252")) {
+        /* TOPFLOW: the piezo pump (tf-hw liquid): automatic = the thermal zones, low / high = fixed */
+        char m[16] = "";
+        jstr(jfind(params, "mode"), m, sizeof m);
+        if (strcmp(m, "automatic") && strcmp(m, "low") && strcmp(m, "high")) return 0;
+        snprintf(args, sizeof args, "{\"mode\":\"%s\"}", !strcmp(m, "automatic") ? "auto" : m);
+        ok = ubus_call("topflow", "liquid", args, reply, sizeof reply) && own_ok(reply);
     } else {
         fprintf(stderr, "data: action %s has no counterpart on this system\n", action);
         return 0;
@@ -1920,6 +2393,7 @@ static void *job_main(void *arg)
     else if (j->action && (!strcmp(j->action, "sms.send") || !strcmp(j->action, "sms.delete") ||
                            !strncmp(j->action, "sim.", 4) || !strcmp(j->action, "wifi.config.set") ||
                            !strcmp(j->action, "wifi.set_module") || !strcmp(j->action, "wifi.radio.set") ||
+                           !strcmp(j->action, "tf.card.set") || !strcmp(j->action, "tf.mode.set") ||
                            !strcmp(j->action, "nfc.set") || !strcmp(j->action, "network.set_mode") ||
                            !strcmp(j->action, "device.factory_reset"))) {
         char out[1024] = "";

@@ -26,6 +26,48 @@ if [ -n "$MOCK_STATE" ]; then
 	n=$(cat "$MOCK_STATE" 2>/dev/null || echo 0)
 fi
 case "$obj $method" in
+"u60pro.clients guest_get")
+	# the guest network's service (sdx75-clients): $MOCK_STATE.guest is its answer; without the file it is not there
+	[ -n "$MOCK_STATE" ] && [ -s "$MOCK_STATE.guest" ] || exit 4
+	cat "$MOCK_STATE.guest";;
+"topflow status")
+	# the TOPFLOW device layer (tf-hw status): two external modules, aggregation over both, the fan; the light
+	# sensor as the last "topflow als" left it ($MOCK_STATE.alsoff: switched off, no lux)
+	[ -n "$MOCK_TOPFLOW" ] || exit 4
+	# $MOCK_STATE.tfplan: 4G2 has a plan (its uplink is the default route)
+	if [ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.tfplan" ]; then
+		echo '{"model":"MU5252","modules":[{"id":1,"label":"4G2","mode":"data","present":true,"interface":"zte_mwan3","up":true,"ipv4":"10.1.1.2","at":"{\"sim\":\"READY\",\"card\":1}"}],"usage":{"m1":{"interface":"zte_mwan3","card":1,"cards":{"0":{"rx":1,"tx":1,"limit":0,"reset_day":1},"1":{"rx":8589934592,"tx":1073741824,"limit":10737418240,"warn_pct":80,"reset_day":5,"warn_reached":true}}}}}'
+		exit 0
+	fi
+	if [ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.alsoff" ]; then als='"als":{"present":true,"enabled":false}'; else als='"als":{"present":true,"enabled":true,"lux":120}'; fi
+	# $MOCK_STATE.stock: the stock aggregation backend (tf-stockagg: no plugin, ZTE's quota, paths without RTT / loss);
+	# $MOCK_STATE.none: no backend at all
+	agg='"agg":{"enabled":true,"plugin":true,' lat=
+	if [ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.stock" ]; then
+		agg='"agg":{"enabled":true,"plugin":false,"backend":"stock","state_detail":{"state":"online"},"quota":{"today_bytes":209223575,"residual_bytes":51975796045,"at":1},'
+		lat='s/"rtt_ms":[0-9.]*,"loss_pct":[0-9.]*/"rtt_ms":null,"loss_pct":null/g'
+	elif [ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.none" ]; then
+		agg='"agg":{"enabled":true,"plugin":true,"backend":"none","quota":null,'
+	fi
+	sed -e "s/\"als\":{\"present\":true,\"enabled\":true,\"lux\":120}/$als/" -e "s/\"agg\":{\"enabled\":true,\"plugin\":true,/$agg/" -e "${lat:-s/^//}" <<'EOF'
+{"model":"MU5252","modules":[{"id":1,"name":"V3E1","label":"4G2","power":true,"mode":"data","present":true,"usb":"19d2:0581 DEMO Mobile Boardband","netdev":true,"interface":"zte_mwan3","up":true,"ipv4":"10.107.192.140","gateway":"10.107.192.137","uptime":300,"at":"{ \"port\": \"ttyUSB4\", \"sim\": \"READY\", \"cfun\": 1, \"reg\": \"home\", \"plmn\": \"45412\", \"operator\": \"CMHK\", \"rat\": \"LTE\", \"rsrp_dbm\": -97, \"rsrq_db\": -11.5, \"bands\": \"3,8\", \"card\": 0, \"time\": 1795370839 }","temp_c":61},{"id":2,"name":"V3E2","label":"4G1","power":true,"mode":"sms","present":true,"usb":"19d2:1716 DEMO Mobile Boardband","netdev":true,"interface":"zte_mwan4","up":false,"ipv4":"","gateway":"","uptime":0,"card_switching":1}],"eth":{"role":"lan","carrier":false,"speed":0},"fan":{"mode":"manual","present":true,"pwm":255,"level":3,"max_level":3,"zone":"sys-therm-4","temp_mc":44262,"zone_enabled":false},"liquid":{"present":true,"mode":"auto","level":1,"max":2},"als":{"present":true,"enabled":true,"lux":120},"temps":[{"name":"sys-therm-1","mc":38500},{"name":"cpuss-0","mc":47100}],"backlight":{"brightness":180,"max":255},"agg":{"enabled":true,"plugin":true,"running":true,"paths":[{"id":3,"addr":"10.107.192.140","dev":"V3E1net0","online":true,"rtt_ms":35,"loss_pct":0.33,"rx_bps":0,"tx_bps":0},{"id":5,"addr":"192.168.57.12","dev":"V3E2net0","online":false,"rtt_ms":37,"loss_pct":0.79,"rx_bps":171,"tx_bps":171},{"id":7,"addr":"192.0.2.9","dev":"eth0"}]},"tunnel":{"enabled":true,"up":true},"version":{"tag":"tf-f65","build":"tf-0123456789a","date":"2026-12-01"},"slot":{"running":"b","committed":"b","trial":0},"usage":{"time":1795370839,"m1":{"dev":"V3E1net0","interface":"zte_mwan3","card":0,"cards":{"0":{"rx":1073741824,"tx":104857600,"active":true},"1":{"rx":5,"tx":5,"active":false}}},"m2":{"dev":"V3E2net0","interface":"zte_mwan4","card":0,"cards":{"0":{"rx":0,"tx":0,"active":true},"1":{"rx":0,"tx":0,"active":false}}},"agg":{"rx":2147483648,"tx":1073741824,"paths":{"1":{"rx":0,"tx":0}}}}}
+EOF
+	;;
+"topflow ota_status")
+	[ -n "$MOCK_TOPFLOW" ] || exit 4
+	echo '{"current":{"tag":"tf-f65","seq":65,"build":"tf-0123456789a"},"latest":{"tag":"tf-f66","seq":66,"build":"tf-x"},"available":true,"error":"","ab":true,"pending":false}'
+	;;
+"topflow card"|"topflow module"|"topflow ota_install"|"topflow ota_check")
+	[ -n "$MOCK_TOPFLOW" ] || exit 4
+	echo '{"ok":true}'
+	;;
+"topflow agg"|"topflow fan"|"topflow liquid"|"topflow als")
+	[ -n "$MOCK_TOPFLOW" ] || exit 4
+	if [ "$method" = als ] && [ -n "$MOCK_STATE" ]; then
+		case "$args" in *false*) : > "$MOCK_STATE.alsoff" ;; *) rm -f "$MOCK_STATE.alsoff" ;; esac
+	fi
+	echo '{"ok":true}'
+	;;
 "u60pro.hw status")
 	if [ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.pbblocked" ]; then
 		cat <<'EOF'
@@ -74,10 +116,18 @@ EOF
 	echo '{"localtime":1794293848,"uptime":93784,"load":[12000,9000,7000],"memory":{"total":1700000000,"free":900000000,"available":1190000000}}';;
 "system reboot") echo '{}';;
 "network.interface dump")
+	if [ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.tfplan" ]; then
+		echo '{"interface":[{"interface":"wan","up":true,"proto":"qmi","l3_device":"rmnet_data0","metric":10,"route":[{"target":"0.0.0.0","mask":0}]},{"interface":"zte_mwan3","up":true,"proto":"dhcp","l3_device":"V3E1net0","metric":5,"route":[{"target":"0.0.0.0","mask":0}]}]}'
+		exit 0
+	fi
 	cat <<'EOF'
 {"interface":[{"interface":"loopback","up":true,"proto":"static","device":"lo","route":[]},{"interface":"lan","up":true,"proto":"static","device":"br-lan","metric":0,"ipv4-address":[{"address":"192.168.25.1","mask":24}],"route":[]},{"interface":"wan6","up":true,"proto":"dhcpv6","device":"rmnet_data0","metric":5,"route":[{"target":"::","mask":0}]},{"interface":"wan","up":true,"proto":"qmi","device":"wwan0","l3_device":"rmnet_data0","metric":10,"ipv4-address":[{"address":"10.87.21.164","mask":29}],"route":[{"target":"0.0.0.0","mask":0,"nexthop":"10.87.21.165"}],"data":{"up":false}}]}
 EOF
 	;;
+"network.interface.wwan status")
+	# TOPFLOW's built-in modem ("5G") on its interface wwan
+	[ -n "$MOCK_TOPFLOW" ] || exit 4
+	echo '{"up":true,"proto":"qmi","device":"wwan0","l3_device":"rmnet_data0","ipv4-address":[{"address":"10.124.146.251","mask":29}]}';;
 "network.device status")
 	[ -n "$MOCK_STATE" ] && echo $((n + 1)) > "$MOCK_STATE"
 	echo "{\"up\":true,\"statistics\":{\"rx_bytes\":$((5000000000 + n * 3000000)),\"tx_bytes\":$((600000000 + n * 400000))}}";;

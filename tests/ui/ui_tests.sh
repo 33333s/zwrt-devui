@@ -9,7 +9,7 @@
 #   gesture_test        sheets open only from their edge strip, axis lock, release physics, armed sliders, back pill band
 #   speedtest_ui_test   the speed test page: binary path, its tile, option rows on one line, >= 4 px apart, armed and locked
 #   settings_test       factory reset (hold, let go, confirm; every way out), network modes, the keyboards, answers of the backend
-#   share_test          the Wi-Fi QR code (text, matrix, white field, lock, dark screen), the data plan and a failed update
+#   share_test          the Wi-Fi QR code (text, matrix, white field, lock, dark screen, guest network), the data plan and a failed update
 #   old_backend_test    services older than the screen program: nothing asked they do not have, entries hidden, refusals told
 #   polish_test         near misses of small controls, the random password button in reach, one spelling of Wi-Fi
 # Built with the preview's FreeType and litehtml (tests/ui/build_preview.sh builds them once).
@@ -70,13 +70,19 @@ run() {   # run <dir> <test>
     [ "$1" = ubus ] && e+=(DEVUI_UBUS="$O/mock_ubus.sh" DEVUI_UCI="$O/mock_uci.sh" DEVUI_UBUS_WARMUP_MS=1200)
     [ "$2" = sig_settings_test ] && e+=(SIG_TEST_UI="$O/ui-sig")
     [ "$2" = settings_test ] && { rm -f "$O"/st-"$1"*; e+=(MOCK_LOG="$O/st-$1.log" MOCK_STATE="$O/st-$1"); }
-    [ "$2" = share_test ] && { rm -f "$O"/sh-"$1"*; e+=(MOCK_LOG="$O/sh-$1.log" MOCK_STATE="$O/sh-$1" DEVUI_LAST_UPDATE="$O/sh-$1.lu" DEVUI_UBUS_WIFI_MS=300); }
-    [ "$2" = old_backend_test ] && { rm -f "$O"/ob-"$1"*; e+=(MOCK_LOG="$O/ob-$1.log" MOCK_STATE="$O/ob-$1" DEVUI_LAST_UPDATE="$O/ob-$1.lu" DEVUI_UBUS_WIFI_MS=300); }
+    [ "$2" = share_test ] && { rm -rf "$O"/sh-"$1"*; e+=(MOCK_LOG="$O/sh-$1.log" MOCK_STATE="$O/sh-$1" DEVUI_LAST_UPDATE="$O/sh-$1.lu" DEVUI_UBUS_WIFI_MS=300 DEVUI_NET_DIR="$O/sh-$1.net"); }
+    [ "$2" = old_backend_test ] && { rm -f "$O"/ob-"$1"*; e+=(MOCK_LOG="$O/ob-$1.log" MOCK_STATE="$O/ob-$1" DEVUI_LAST_UPDATE="$O/ob-$1.lu" DEVUI_UBUS_WIFI_MS=300 DEVUI_NET_DIR="$O/ob-net"); mkdir -p "$O/ob-net/guest0"; echo 9 > "$O/ob-net/guest0/ifindex"; }
+    [ "$2" = polish_test ] && { rm -f "$O"/po-"$1"*; e+=(MOCK_LOG="$O/po-$1.log" MOCK_STATE="$O/po-$1"); }
     env "${e[@]}" "$O/$1/$2" 2>/dev/null || { rc=1; echo "!! $2 ($1) failed"; }
 }
 
 echo "== ubus backend (plain OpenWrt)"
 for t in $TESTS; do run ubus "$t"; done
+echo "== ubus backend (TOPFLOW)"
+echo MU5252 > "$O/model"
+for t in $TESTS; do
+    case "$t" in share_test|polish_test) MOCK_TOPFLOW=1 DEVUI_MODEL_FILE="$O/model" run ubus "$t";; esac
+done
 
 echo "== datad backend"
 python3 "$ROOT/tests/mock_datad.py" "$PORT" "$O/calls.log" "$ROOT/tests/ui/sample_state.json" &
