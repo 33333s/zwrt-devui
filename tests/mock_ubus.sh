@@ -31,6 +31,11 @@ case "$obj $method" in
 EOF
 		exit 0
 	fi
+	# $MOCK_STATE.wifiwaking: Wi-Fi is coming back from the idle sleep
+	if [ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.wifiwaking" ]; then
+		echo '{"model":"MU5250","battery":{"available":true,"present":true,"capacity":62,"status":"Discharging"},"charger":{"available":true,"online":false},"power":{"wifi_idle":10,"wifi_asleep":false,"wifi_sleep":{"state":"waking","minutes":10,"tries":1}}}'
+		exit 0
+	fi
 	if [ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.onbattery" ]; then
 		echo '{"model":"MU5250","battery":{"available":true,"present":true,"capacity":62,"status":"Discharging"},"charger":{"available":true,"online":false},"powerbank":{"available":true,"enabled":false}}'
 		exit 0
@@ -89,7 +94,9 @@ EOF
 	echo '{"results":[{"mac":"02:11:22:33:44:55","signal":-48},{"mac":"02:11:22:33:44:56","signal":-61}]}';;
 "u60pro.wifi status")
 	[ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.ownwifi" ] || exit 4
-	if [ -e "$MOCK_STATE.ownwifi2" ]; then
+	# $MOCK_STATE.wifijson: the whole answer
+	if [ -s "$MOCK_STATE.wifijson" ]; then cat "$MOCK_STATE.wifijson"
+	elif [ -e "$MOCK_STATE.ownwifi2" ]; then
 		cat "$(dirname "$0")/fixtures/u60pro.wifi.status.dual.json"
 	else
 		cat "$(dirname "$0")/fixtures/u60pro.wifi.status.device.json"

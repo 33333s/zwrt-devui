@@ -459,6 +459,20 @@ a.kk.kn2 { width: 296px; height: 40px; font-size: 15px; }
 .wfseg .segc { font-size: 13px; padding: 8px 0; }
 .wfbtn { display: block; text-align: center; text-decoration: none; font-size: 14px; font-weight: 700;
          margin-top: 8px; padding: 9px 10px; border-radius: 12px; background: rgba(255,255,255,0.08); }
+.wf2 { width: 100%; border-collapse: collapse; }
+.wf2 td { padding: 0; }
+.wf2 .wf2l { width: 38%; padding-right: 4px; }
+.wf2 .wf2r { padding-left: 4px; }
+.qrbox { width: 292px; height: 292px; margin: 2px auto 0; background: #ffffff; }
+.qrcap { text-align: center; padding: 6px 12px 7px; margin-top: 6px; }
+.qrcap .seg { margin-top: 6px; }
+.qrname { font-size: 17px; font-weight: 700; overflow: hidden; }
+.qrsub { font-size: 12px; margin-top: 2px; color: #93a4b8; }
+.qrsub.open { color: #fbbf24; font-weight: 700; }
+.qrmsg { text-align: center; padding: 60px 12px; margin-top: 40px; font-size: 16px; }
+.card.otanote { text-align: center; font-size: 13px; color: #fbbf24; }
+.home-fact .fv.fwarn { color: #fbbf24; }
+.home-fact .fv.fbad { color: #f87171; }
 .wff { margin-top: 6px; }
 .wfdis { color: #5d6b7c; }
 .custom-page { margin: 0; padding: 0; }

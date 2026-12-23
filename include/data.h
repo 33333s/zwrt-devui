@@ -98,6 +98,11 @@ typedef struct {
     /* wifi (main SSID) */
     char wifi_ssid[64], wifi_key[64], wifi_enc[24];
     int  wifi_enabled;
+    /* plain OpenWrt: the networks a phone can be given as a QR code, one per name: wifi_share[0..wifi_share_n-1]. band
+     * is what the page's switch shows for it when there are several ("5G", "6G", later "访客"). wifi_on: Wi-Fi is
+     * switched on (wifi_enabled: its access points are up). wifi_waking: it comes back from the idle sleep */
+    struct wifi_share { char band[12], ssid[64], key[132], enc[24]; int hidden; } wifi_share[4];
+    int  wifi_share_n, wifi_on, wifi_waking;
 
     /* nfc tap-to-share; nfc_present: the system has the switch (plain OpenWrt: u60pro.wifi status reports nfc) */
     int  nfc_switch, nfc_present;
@@ -178,6 +183,7 @@ typedef struct {
      * only when confirmed on the web page, so the screen does not offer it. */
     char ota_state[16], ota_new[48], ota_pending[32];
     int ota_wipe;
+    int ota_rolled_back;   /* the last update did not work, the device went back to the version before it */
 
     /* plain OpenWrt, the modem service: the SIM ("" where unknown, else ready, pin, puk, blocked, absent, error,
      * illegal or busy) with its tries left (-1: unknown), and this month's traffic in bytes (usage_ok 0: none) */
@@ -190,6 +196,10 @@ typedef struct {
     /* today's traffic in bytes (u60pro-cell r38: usage.today_rx / today_tx); usage_today_ok 0: the service has none */
     int  usage_today_ok;
     double usage_today_rx, usage_today_tx;
+    /* its plan (usage.limit in bytes, 0: none; the share of it to warn at, 0: never; the day of the month the count
+     * starts again) and whether the service has taken mobile data down for it */
+    double usage_limit;
+    int  usage_warn_pct, usage_reset_day, usage_data_off;
 } devui_data_t;
 
 /* Start the backend transport and seed the first visible snapshot if available. */

@@ -17,6 +17,9 @@
 
 static int s_on_level = 255;   /* brightness to restore when turning on */
 static int s_is_on    = 1;
+static int s_least;            /* lit at least this bright (backlight_least), 0: as set */
+
+static int lit(int level) { return level > 0 && level < s_least ? s_least : level; }
 
 static int read_int(const char *path, int def)
 {
@@ -47,14 +50,14 @@ void backlight_init(void)
 void backlight_on(void)
 {
     if (s_on_level <= 0) s_on_level = read_int(BL_MAX, 255);
-    write_int(BL_BRIGHTNESS, s_on_level);
+    write_int(BL_BRIGHTNESS, lit(s_on_level));
     s_is_on = 1;
 }
 
 void backlight_off(void)
 {
     int cur = read_int(BL_BRIGHTNESS, 0);
-    if (cur > 0) s_on_level = cur;   /* remember the level we had */
+    if (cur > 0 && !s_least) s_on_level = cur;   /* remember the level we had */
     write_int(BL_BRIGHTNESS, 0);
     s_is_on = 0;
 }
@@ -73,7 +76,7 @@ void backlight_set(int level)
     int max = read_int(BL_MAX, 255);
     if (level < 0) level = 0;
     if (level > max) level = max;
-    write_int(BL_BRIGHTNESS, level);
+    write_int(BL_BRIGHTNESS, lit(level));
     if (level > 0) { s_on_level = level; s_is_on = 1; }
     else           { s_is_on = 0; }
 }
@@ -84,6 +87,15 @@ void backlight_set_saved(int level)
     if (level < 1) level = 1;
     if (level > max) level = max;
     s_on_level = level;
+}
+
+/* A page that needs light (a code for a phone's camera): while it shows, the panel is lit at least this bright. The
+ * user's level is neither changed nor reported differently; 0 goes back to it. */
+void backlight_least(int level)
+{
+    if (level == s_least) return;
+    s_least = level;
+    if (s_is_on && s_on_level > 0) write_int(BL_BRIGHTNESS, lit(s_on_level));
 }
 
 /* Report the remembered user level (not the live, possibly-mid-fade value) so
@@ -114,7 +126,7 @@ static void fade_to(int from, int to, int dur_ms)
 void backlight_fade_off(void)
 {
     int max = read_int(BL_MAX, 255); if (max <= 0) max = 255;
-    int lvl = s_on_level > 0 ? s_on_level : max;
+    int lvl = lit(s_on_level > 0 ? s_on_level : max);
     int dur = 60 * lvl / max; if (dur < 15) dur = 15;    /* about 60 ms at full, scaled */
     fade_to(lvl, 1, dur);
     write_int(BL_BRIGHTNESS, 0);
@@ -126,7 +138,7 @@ void backlight_predim(void) { write_int(BL_BRIGHTNESS, 1); }
 void backlight_fade_on(void)
 {
     int max = read_int(BL_MAX, 255); if (max <= 0) max = 255;
-    int lvl = s_on_level > 0 ? s_on_level : max;
+    int lvl = lit(s_on_level > 0 ? s_on_level : max);
     int dur = 40 * lvl / max; if (dur < 10) dur = 10;    /* about 40 ms at full, scaled */
     s_is_on = 1;
     write_int(BL_BRIGHTNESS, 1);   /* soft-start: enable boost at minimum... */
