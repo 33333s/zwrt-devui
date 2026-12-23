@@ -661,9 +661,9 @@ static void fmt_uptime(char *o, size_t n, long s) {
 }
 static void fmt_uptime_s(char *o, size_t n, long s) {   /* compact, for the grid */
     long d = s / 86400, hh = (s % 86400) / 3600, mm = (s % 3600) / 60;
-    if (d > 0)       snprintf(o, n, "%ldd %ldh", d, hh);
-    else if (hh > 0) snprintf(o, n, "%ldh %ldm", hh, mm);
-    else             snprintf(o, n, "%ldm", mm);
+    if (d > 0)       snprintf(o, n, "%ld天%ld小时", d, hh);
+    else if (hh > 0) snprintf(o, n, "%ld小时%ld分", hh, mm);
+    else             snprintf(o, n, "%ld分", mm);
 }
 /* compact speed for the status bar: 3.0M / 80K / 224B */
 static void fmt_speed_c(char *o, size_t n, long bps) {
@@ -2025,6 +2025,8 @@ static int subpage_name_ok(const char *name)
 #define SHEET_SMS     2
 static int g_sheet;
 
+static void render(drm_disp_t *disp, const char *path);
+
 static int subpage_open(const char *name)
 {
     char path[300];
@@ -2041,6 +2043,30 @@ static int subpage_open(const char *name)
     snprintf(g_subpage_path, sizeof g_subpage_path, "%s", path);
     g_scroll = 0;
     return 1;
+}
+
+/* The card of the firmware updater on the system page, from the line on the home page: that page, scrolled so that the
+ * card is in the middle of the screen. */
+static int update_card_open(drm_disp_t *disp)
+{
+    int x, y, w, h, maxs;
+    for (int i = 0; i < g_npages; i++) {
+        const char *base = strrchr(g_pages[i], '/');
+        if (!base || !strstr(base, "-system.")) continue;
+        g_sheet = 0;
+        g_subpage[0] = g_subpage_path[0] = 0;
+        g_cur = i;
+        g_scroll = 0;
+        render(disp, g_pages[i]);
+        if (html_view_rect_nth(".updbtn", 0, &x, &y, &w, &h)) {
+            maxs = g_page_h > disp->height ? g_page_h - disp->height : 0;
+            g_scroll = y + h / 2 - disp->height / 2;
+            if (g_scroll > maxs) g_scroll = maxs;
+            if (g_scroll < 0) g_scroll = 0;
+        }
+        return 1;
+    }
+    return 0;
 }
 
 static int function_page_open(const char *name)
@@ -3027,8 +3053,8 @@ static void wifi_err_zh(char *dst, size_t cap, const char *err, const char *fall
     if (err && err[0]) {
         if (strcasestr(err, "MLO") && strcasestr(err, "locked")) { snprintf(dst, cap, "MLO 开启时仅支持 WPA3"); return; }
         if (strcasestr(err, "MLO")) { snprintf(dst, cap, "请先设置 8 位以上密码"); return; }
-        if (strcasestr(err, "6 GHz") && strcasestr(err, "region")) { snprintf(dst, cap, "当前地区不支持 6G 频段"); return; }
-        if (strcasestr(err, "6 GHz")) { snprintf(dst, cap, "6G 频段需要设置密码"); return; }
+        if (strcasestr(err, "6 GHz") && strcasestr(err, "region")) { snprintf(dst, cap, "当前地区不支持 6 GHz"); return; }
+        if (strcasestr(err, "6 GHz")) { snprintf(dst, cap, "6 GHz 需要设置密码"); return; }
         if (strcasestr(err, "8 to 63") || strcasestr(err, "at least 8")) { snprintf(dst, cap, "密码需 8-63 位字符"); return; }
         if (strcasestr(err, "too long") && strcasestr(err, "name")) { snprintf(dst, cap, "名称不能超过 32 字节"); return; }
         if (strcasestr(err, "too long")) { snprintf(dst, cap, "密码需 8-63 位字符"); return; }
@@ -6881,7 +6907,7 @@ static int build_kv(struct kv *t, const char *path)
     s_w6row[0] = 0;
     if (g_w6 >= 0)
         snprintf(s_w6row, sizeof s_w6row,
-            "<div class=\"row\"><span class=\"lab\">6G 频段<span class=\"st\">%s</span></span>"
+            "<div class=\"row\"><span class=\"lab\">6 GHz<span class=\"st\">%s</span></span>"
             "<span class=\"ctrl\"><a href=\"act:wifi6\" class=\"sw %s\"><span class=\"kn\"></span></a></span></div>",
             g_w6 ? "已开启" : "已关闭", g_w6 == 1 ? "on" : "off");
     int i = 0;
@@ -6937,29 +6963,29 @@ static int build_kv(struct kv *t, const char *path)
     s_otacard[0] = 0;
 #ifdef DEVUI_PLAIN_OPENWRT
     if (d.ota_pending[0]) {
-        otahint = "<span class=\"hf\">更新待重启</span>";
-        snprintf(s_otacard, sizeof s_otacard, "<a href=\"act:otaapply\" class=\"card resetbtn2\">%s</a>",
+        otahint = "<a href=\"act:update\" class=\"hf acc\">更新待重启</a>";
+        snprintf(s_otacard, sizeof s_otacard, "<a href=\"act:otaapply\" class=\"card updbtn acc\">%s</a>",
                  now_ms < g_ota_confirm_until ? "再点一次重启" : "新固件已装好 · 点按重启");
     } else if (!strcmp(d.ota_state, "rebooting")) {
-        otahint = "<span class=\"hf\">正在重启</span>";
-        snprintf(s_otacard, sizeof s_otacard, "<div class=\"card resetbtn2\">新固件已装好 · 正在重启</div>");
+        otahint = "<a href=\"act:update\" class=\"hf acc\">正在重启</a>";
+        snprintf(s_otacard, sizeof s_otacard, "<div class=\"card updbtn acc\">新固件已装好 · 正在重启</div>");
     } else if (!strcmp(d.ota_state, "downloading") || !strcmp(d.ota_state, "installing") ||
                (now_ms < g_ota_hold_until && !strcmp(d.ota_state, "available"))) {
-        otahint = "<span class=\"hf\">正在更新</span>";
-        snprintf(s_otacard, sizeof s_otacard, "<div class=\"card resetbtn2\">%s</div>",
+        otahint = "<a href=\"act:update\" class=\"hf acc\">正在更新</a>";
+        snprintf(s_otacard, sizeof s_otacard, "<div class=\"card updbtn acc\">%s</div>",
                  !strcmp(d.ota_state, "installing") ? "正在安装新固件" : "正在下载新固件");
     } else if (!strcmp(d.ota_state, "available") && d.ota_wipe) {
         /* another channel / kernel line: the settings are not kept, and the updater installs it only when that is
          * confirmed on the web page (rpcd update refuses it without confirm_wipe) - no button here */
-        otahint = "<span class=\"hf\">有新固件</span>";
-        snprintf(s_otacard, sizeof s_otacard, "<div class=\"card resetbtn2\">新固件 %.24s<br>请前往网页端确认更新</div>",
+        otahint = "<a href=\"act:update\" class=\"hf acc\">有新固件</a>";
+        snprintf(s_otacard, sizeof s_otacard, "<div class=\"card updbtn acc\">新固件 %.24s<br>请前往网页端确认更新</div>",
                  !strncmp(d.ota_new, "mu5250-openwrt-", 15) ? d.ota_new + 15 : d.ota_new);
     } else if (!strcmp(d.ota_state, "available")) {
-        otahint = "<span class=\"hf\">有新固件</span>";
+        otahint = "<a href=\"act:update\" class=\"hf acc\">有新固件</a>";
         if (now_ms < g_ota_confirm_until)
-            snprintf(s_otacard, sizeof s_otacard, "<a href=\"act:otaupdate\" class=\"card resetbtn2\">再点一次 · 装好后立即重启</a>");
+            snprintf(s_otacard, sizeof s_otacard, "<a href=\"act:otaupdate\" class=\"card updbtn acc\">再点一次 · 装好后立即重启</a>");
         else   /* the release by its date: "mu5250-openwrt-2026-11-12-5" is too long for the card */
-            snprintf(s_otacard, sizeof s_otacard, "<a href=\"act:otaupdate\" class=\"card resetbtn2\">新固件 %.24s · 点按更新</a>",
+            snprintf(s_otacard, sizeof s_otacard, "<a href=\"act:otaupdate\" class=\"card updbtn acc\">新固件 %.24s · 点按更新</a>",
                      !strncmp(d.ota_new, "mu5250-openwrt-", 15) ? d.ota_new + 15 : d.ota_new);
     }
     g_ota_wipe = d.ota_wipe;
@@ -7234,7 +7260,7 @@ static int build_kv(struct kv *t, const char *path)
 #ifdef DEVUI_PLAIN_OPENWRT
     t[i++] = (struct kv){ "AMBRBTN", "" };   /* the modem service has no AMBR cache to refresh */
 #else
-    t[i++] = (struct kv){ "AMBRBTN", "<a href=\"act:refreshambr\" class=\"card resetbtn2\">刷新 AMBR 缓存</a>" };
+    t[i++] = (struct kv){ "AMBRBTN", "<a href=\"act:refreshambr\" class=\"card plainbtn\">刷新 AMBR 缓存</a>" };
 #endif
     t[i++] = (struct kv){ "USBPWRROW", s_usbpwrrow };
     t[i++] = (struct kv){ "USBNETROW", s_usbnetrow };
@@ -8330,7 +8356,8 @@ static const char *near_action(int x, int y)
 {
     static const struct { const char *sel; int side, up; } k[] = {
         { "a.sw", 8, 8 }, { "a.rev", 9, 12 }, { "a.slider", 0, 14 }, { "a.segc", 0, 4 }, { "a.wfeye", 0, 4 },
-        { "a.subr", 10, 6 }, { "a.aoff", 0, 6 }, { "a.aoff-on", 0, 6 } };
+        { "a.subr", 10, 6 }, { "a.aoff", 0, 6 }, { "a.aoff-on", 0, 6 },
+        { "a.hf", 6, 12 } };   /* the lines of the home page: an update, the SIM */
     int best = 1000, px = 0, py = 0;
     for (size_t i = 0; i < sizeof k / sizeof k[0]; i++)
         for (int j = 0, bx, by, bw, bh; html_view_rect_nth(k[i].sel, j, &bx, &by, &bw, &bh); j++) {
@@ -10860,6 +10887,12 @@ int main(void)
                         }
                         else if (!strcmp(a, "close"))     { menu = 0; g_pwr_confirm = 0; need_render = 1; }
                         else if (!strcmp(a, "menu"))      { backlight_on(); menu = 1; g_pwr_confirm = 0; need_render = 1; }
+                        else if (!strcmp(a, "update")) {
+                            menu = 0;
+                            update_card_open(&disp);
+                            last_act = now;
+                            need_render = 1;
+                        }
                         else if (!strncmp(a, "sub:", 4)) {
                             if (subpage_open(a + 4)) {
                                 menu = 0;

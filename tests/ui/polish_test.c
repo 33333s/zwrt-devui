@@ -75,6 +75,29 @@ int main(void)
     check(strncmp(tap_action(x + w / 2, y - 4), "act:", 4), "no near miss for the power row");
 
     render(&D, g_pages[sys]); subpage_close(); render(&D, g_pages[sys]);
+#ifdef DEVUI_PLAIN_OPENWRT
+    {   /* an update on offer: the line on the home page opens its card; the accent, red only for the factory reset */
+        devui_data_t d;
+        for (int i = 0; i < 100; i++) { data_backend_commit_latest(); if (data_refresh(&d) && !strcmp(d.ota_state, "available")) break; usleep(50000); }
+        g_cur = 0; render(&D, g_pages[0]);
+        check(strstr(page_html(g_pages[0]), "act:update") != NULL && html_view_rect_nth("a.hf", 0, &x, &y, &w, &h) > 0, "有新固件 on the home page is a link");
+        check(is(x + w / 2, y + h / 2, "act:update") && is(x + w / 2, y - 10, "act:update") && is(x + w / 2, y + h + 9, "act:update"), "answering 44 px");
+        g_ota_confirm_until = 0;
+        check(update_card_open(&D) && g_cur == sys && !g_subpage[0], "it opens the system page");
+        render(&D, active_page_path());
+        check(html_view_rect_nth("a.updbtn", 0, &x, &y, &w, &h) > 0 && y > 40 && y + h < 440 && is(x + w / 2, y + h / 2, "act:otaupdate"), "with the card on the screen");
+        check(g_ota_confirm_until == 0, "nothing is asked of the updater by that");
+        g_scroll = 0; render(&D, g_pages[sys]);
+        int n = html_view_rect_nth("a.resetbtn2", -1, &x, &y, &w, &h);
+        check(n == 1, "red: the factory reset alone");
+    }
+    {
+        char t[32];
+        fmt_uptime_s(t, sizeof t, 93784); check(!strcmp(t, "1天2小时"), t);
+        fmt_uptime_s(t, sizeof t, 7500); check(!strcmp(t, "2小时5分"), t);
+        fmt_uptime_s(t, sizeof t, 59); check(!strcmp(t, "0分"), t);
+    }
+#endif
     const char *html = page_html(g_pages[sys]);
 #ifdef DEVUI_PLAIN_OPENWRT
     check(strstr(html, "act:sub:factory.html") && !strstr(html, "act:factory"), "恢复出厂 opens its page, never resets");

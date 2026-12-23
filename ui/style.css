@@ -254,7 +254,10 @@ a.rev.r { float: right; }
 .card.lockcard { display: block; text-decoration: none; color: #f2f6fa; }
 .lc-t { font-size: 15px; font-weight: 700; }
 .lc-b { font-size: 13px; color: #93a4b8; margin-top: 2px; }
-.card.resetbtn2 { padding: 12px; display: block; text-align: center; text-decoration: none; font-size: 14px; color: #f87171; }
+.card.resetbtn2, .card.updbtn, .card.plainbtn { padding: 12px; display: block; text-align: center; text-decoration: none; font-size: 14px; }
+.card.resetbtn2 { color: #f87171; }   /* red: only what clears the device; an update has the accent (.acc) */
+.card.updbtn { font-weight: 700; }
+.card.plainbtn { color: #f2f6fa; }
 .card.valrow { padding: 12px; display: block; text-decoration: none; color: #f2f6fa; overflow: hidden; }
 .valrow .vk { font-size: 14px; }
 .valrow .vv { float: right; font-size: 14px; font-weight: 700; }
@@ -510,7 +513,8 @@ a.kp.kpx { font-size: 15px; font-weight: 400; }   /* 取消 key */
 .simwrap a.kp { width: 60px; height: 60px; line-height: 59px; border-radius: 30px; }
 .pin-slots.tight .ps { margin: 0 4px; }
 .sim-left { text-align: center; font-size: 13px; color: #93a4b8; }
-.home-foot a.hf { text-decoration: none; color: #f87171; }
+.home-foot a.hf { text-decoration: none; }
+.home-foot a.simhint { color: #f87171; }
 .lock-err { position: absolute; left: 48px; right: 48px; top: 210px; text-align: center;
             font-size: 16px; font-weight: 700; padding: 12px; border-radius: 22px;
             background: #f87171; color: #ffffff; }
