@@ -6557,7 +6557,7 @@ static int build_kv(struct kv *t, const char *path)
         " u60only", "USB网络共享", usb_net_state, "usbnet", usb_net_on ? "on" : "off");
     snprintf(s_psmrow, sizeof s_psmrow, "<div class=\"row%s\"><span class=\"lab\">%s<span class=\"st\">%s</span></span>"
             "<span class=\"ctrl\"><a href=\"act:%s\" class=\"sw %s\"><span class=\"kn\"></span></a></span></div>",
-        "", "WiFi 节能模式", g_wpsm < 0 ? "—" : g_wpsm ? "已开启（省电）" : "已关闭（高性能）", "psm", g_wpsm == 1 ? "on" : "off");
+        "", "Wi-Fi 节能模式", g_wpsm < 0 ? "—" : g_wpsm ? "已开启（省电）" : "已关闭（高性能）", "psm", g_wpsm == 1 ? "on" : "off");
     snprintf(s_nfcrow, sizeof s_nfcrow, "<div class=\"row%s\"><span class=\"lab\">%s<span class=\"st\">%s</span></span>"
             "<span class=\"ctrl\"><a href=\"act:%s\" class=\"sw %s\"><span class=\"kn\"></span></a></span></div>",
         "", "NFC 碰一碰", d.nfc_switch ? "已开启" : "已关闭", "nfc", d.nfc_switch ? "on" : "off");
@@ -8135,11 +8135,36 @@ static int subback_hit(int x, int y)
            y >= DEVUI_EXT_STATUSBAR_H && y < by + bh + SUBBACK_SLOP_Y;
 }
 
-/* The link a tap at x, y means: what it hit, else a near miss of the back pill. */
+/* Small controls answer a near miss: drawn 14 to 40 px tall, they take a tap up to `up` px above and below them (about
+ * 44 px in all). Only where the tap hit nothing itself; the nearest one wins. Keys, cards and the buttons that ask or
+ * reset are not here: they keep their drawn size. */
+static const char *near_action(int x, int y)
+{
+    static const struct { const char *sel; int side, up; } k[] = {
+        { "a.sw", 8, 8 }, { "a.rev", 9, 12 }, { "a.slider", 0, 14 }, { "a.segc", 0, 4 }, { "a.wfeye", 0, 4 },
+        { "a.subr", 10, 6 }, { "a.aoff", 0, 6 }, { "a.aoff-on", 0, 6 } };
+    int best = 1000, px = 0, py = 0;
+    for (size_t i = 0; i < sizeof k / sizeof k[0]; i++)
+        for (int j = 0, bx, by, bw, bh; html_view_rect_nth(k[i].sel, j, &bx, &by, &bw, &bh); j++) {
+            if (bw <= 0 || bh <= 0 || x < bx - k[i].side || x >= bx + bw + k[i].side) continue;
+            int d = y < by ? by - y : y >= by + bh ? y - by - bh + 1 : 0;
+            if (d > k[i].up || d >= best) continue;
+            best = d;
+            px = x < bx ? bx : x >= bx + bw ? bx + bw - 1 : x;
+            py = by + bh / 2;
+        }
+    return best < 1000 ? html_view_click((float)px, (float)py) : "";
+}
+
+/* The link a tap at x, y means: what it hit, else a near miss of the back pill or of a small control. */
 static const char *tap_action(int x, int y)
 {
     const char *act = html_view_click((float)x, (float)y);
     if (strncmp(act, "act:", 4) && subback_hit(x, y)) return "act:backfunc";
+    if (strncmp(act, "act:", 4) && y >= DEVUI_EXT_STATUSBAR_H) {
+        const char *near = near_action(x, y);
+        if (!strncmp(near, "act:", 4)) return near;
+    }
     return act;
 }
 

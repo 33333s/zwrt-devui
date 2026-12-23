@@ -10,6 +10,8 @@
 #   speedtest_ui_test   the speed test page: binary path, its tile, option rows on one line, >= 4 px apart, armed and locked
 #   settings_test       factory reset (hold, let go, confirm; every way out), network modes, the keyboards, answers of the backend
 #   share_test          the Wi-Fi QR code (text, matrix, white field, lock, dark screen), the data plan and a failed update
+#   old_backend_test    services older than the screen program: nothing asked they do not have, entries hidden, refusals told
+#   polish_test         near misses of small controls, the random password button in reach, one spelling of Wi-Fi
 # Built with the preview's FreeType and litehtml (tests/ui/build_preview.sh builds them once).
 # usage: bash tests/ui/ui_tests.sh [test ...]   (gcc/g++, git, python3, a CJK font as for preview.sh)
 set -e
@@ -17,7 +19,7 @@ set -e
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PORT="${DEVUI_PREVIEW_PORT:-29463}"
 CACHE="${DEVUI_PREVIEW_CACHE:-$HOME/.cache/devui-preview}"
-TESTS="${*:-lock_overlay_test sheet_bar_test sig_settings_test carrier_rows_test sms_modal_test gesture_test speedtest_ui_test settings_test share_test}"
+TESTS="${*:-lock_overlay_test sheet_bar_test sig_settings_test carrier_rows_test sms_modal_test gesture_test speedtest_ui_test settings_test share_test old_backend_test polish_test}"
 for f in /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc \
          /usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf; do
     [ -n "${DEVUI_FONT:-}" ] || { [ -f "$f" ] && export DEVUI_FONT="$f"; }
@@ -38,6 +40,7 @@ trap cleanup EXIT
 # the mocks are run as programs (a checkout or an archive may not keep their mode)
 install -m 755 "$ROOT/tests/mock_ubus.sh" "$O/mock_ubus.sh"
 install -m 755 "$ROOT/tests/mock_uci.sh" "$O/mock_uci.sh"
+install -m 755 "$ROOT/tests/mock_ubus_old.sh" "$O/mock_ubus_old.sh"
 cp -R "$ROOT/tests/fixtures" "$O/fixtures"
 # the ui with a 01a-cell.html (the decoded signalling page of datad builds; the U60's ui has none)
 cp -a "$ROOT/ui" "$O/ui-sig"
@@ -68,6 +71,7 @@ run() {   # run <dir> <test>
     [ "$2" = sig_settings_test ] && e+=(SIG_TEST_UI="$O/ui-sig")
     [ "$2" = settings_test ] && { rm -f "$O"/st-"$1"*; e+=(MOCK_LOG="$O/st-$1.log" MOCK_STATE="$O/st-$1"); }
     [ "$2" = share_test ] && { rm -f "$O"/sh-"$1"*; e+=(MOCK_LOG="$O/sh-$1.log" MOCK_STATE="$O/sh-$1" DEVUI_LAST_UPDATE="$O/sh-$1.lu" DEVUI_UBUS_WIFI_MS=300); }
+    [ "$2" = old_backend_test ] && { rm -f "$O"/ob-"$1"*; e+=(MOCK_LOG="$O/ob-$1.log" MOCK_STATE="$O/ob-$1" DEVUI_LAST_UPDATE="$O/ob-$1.lu" DEVUI_UBUS_WIFI_MS=300); }
     env "${e[@]}" "$O/$1/$2" 2>/dev/null || { rc=1; echo "!! $2 ($1) failed"; }
 }
 

@@ -29,7 +29,7 @@ body.wp { background: #070c15 url(wallpaper); }
 /* over a wallpaper, text that would sit on it bare gets glass under it */
 .wp .home-ring { background: url(glass-thin); border-radius: 134px; }
 .wp .home-foot .hf { padding: 1px 10px; border-radius: 12px; background: url(glass); }
-.wp .ccl { display: inline-block; margin-top: 5px; padding: 0 7px; height: 16px; line-height: 16px;
+.wp .ccl { display: inline-block; margin-top: 5px; padding: 0 7px; height: 17px; line-height: 17px;
            border-radius: 8px; background: url(glass); }
 .modal.wp { background: url(glass); border-color: transparent; }
 .wp .custom-page > p.note { padding: 7px 10px; border-radius: 12px; background: url(glass-thin); }
@@ -95,7 +95,7 @@ body.wp { background: #070c15 url(wallpaper); }
                 background: linear-gradient(145deg, rgba(139,92,246,0.30), rgba(76,29,149,0.18)); }
 .card.hsrmode .title { color: #f5f3ff; }
 .hsrmode-note { margin-top: 2px; margin-bottom: 4px; font-size: 11px; line-height: 14px; letter-spacing: 1px; color: #c4b5fd; }
-.title { font-size: 15px; font-weight: 700; overflow: hidden; }
+.title { font-size: 15px; font-weight: 700; overflow: hidden; padding-bottom: 3px; }
 .title .sub { font-size: 12px; font-weight: 400; color: #93a4b8; margin-left: 6px; }
 .ok { color: #4ade80; }
 .r { float: right; }
@@ -112,8 +112,8 @@ td.kv-l { width: 96px; color: #93a4b8; white-space: nowrap; }
 .sigtab .val.sm { font-size: 12px; line-height: 1.25; }
 .sysrow { overflow: hidden; padding: 4px 0; line-height: 18px; }
 .sysrow .sk { float: left; font-size: 13px; color: #93a4b8; white-space: nowrap; }
-.sysrow .sv { float: right; font-size: 11px; color: #f2f6fa; text-align: right; white-space: nowrap; }
-a.rev { text-decoration: none; font-size: 12px; padding: 1px 9px; border-radius: 10px;
+.sysrow .sv { float: right; font-size: 12px; color: #f2f6fa; text-align: right; white-space: nowrap; }
+a.rev { display: inline-block; text-decoration: none; font-size: 12px; padding: 1px 9px; border-radius: 10px;
         background: rgba(255,255,255,0.10); color: #f2f6fa; }
 a.rev.r { float: right; }
 
@@ -136,24 +136,24 @@ a.rev.r { float: right; }
 .home-rate { margin-top: 10px; font-size: 0; white-space: nowrap; }
 .home-rate .hr { display: inline-block; margin: 0 8px; font-size: 16px; font-weight: 700; vertical-align: middle; }
 .home-rate .ar { font-size: 14px; margin-right: 3px; }
-.home-foot { margin-top: 16px; text-align: center; font-size: 0; white-space: nowrap; }
+.home-foot { margin-top: 18px; text-align: center; font-size: 0; white-space: nowrap; }
 .home-foot .hf { display: inline-block; margin: 0 9px; font-size: 15px; vertical-align: middle; }
 .ico-wifi { display: inline-block; width: 22px; height: 14px; margin-right: 5px; vertical-align: middle; }
 .ico-bolt { display: inline-block; width: 9px; height: 13px; margin-left: 5px; vertical-align: middle; }
-.home-facts { margin: 16px 10px 0; font-size: 0; text-align: center; }
-.home-fact { display: inline-block; box-sizing: border-box; width: 145px; margin: 0 2px; padding: 8px 4px; vertical-align: top;
+.home-facts { margin: 18px 10px 0; font-size: 0; text-align: center; }
+.home-fact { display: inline-block; box-sizing: border-box; width: 146px; margin: 0; padding: 10px 4px; vertical-align: top;
              white-space: nowrap; overflow: hidden;
              border-radius: 14px; background: url(glass); border: 1px solid transparent; }
-.home-fact:first-child { width: 174px; }
+.home-fact:first-child { width: 176px; margin-right: 8px; }   /* 176 + 8 + 116: the 300px of the other cards */
 .home-fact:last-child { width: 116px; }
-.home-fact .fk { display: block; font-size: 11px; color: #93a4b8; }
-.home-fact .fv { display: block; margin-top: 2px; font-size: 13px; font-weight: 700; }
+.home-fact .fk { display: block; font-size: 12px; color: #93a4b8; }
+.home-fact .fv { display: block; margin-top: 3px; font-size: 15px; font-weight: 700; }
 /* this month and today side by side in the one card (f2): a table of two equal cells (litehtml shrinks an inline-block
    of width 50% inside an inline-block to its text), no line between, each centred; no side padding, so the cells'
    centres are the card's quarters */
 .home-fact .ftbl { width: 100%; border-collapse: collapse; }
 .home-fact .ftbl td { padding: 0; text-align: center; vertical-align: top; }
-.home-fact.f2 { padding: 8px 0; }
+.home-fact.f2 { padding: 10px 0; }
 .home-fact.f2 .ftbl td { width: 50%; }
 .home-qos { margin: 6px 10px 0; padding: 5px 8px; border-radius: 12px; background: url(glass); border: 1px solid transparent;
             text-align: center; font-size: 11px; color: #93a4b8; white-space: nowrap; overflow: hidden; }
@@ -239,7 +239,8 @@ a.rev.r { float: right; }
 /* ---- two-column data grid with a centre divider ---- */
 .grid2 { width: 100%; border-collapse: collapse; }
 .grid2 td { width: 50%; padding: 5px 9px; font-size: 13px; vertical-align: middle; color: #93a4b8; }
-.grid2 td b { color: #f2f6fa; font-weight: 700; }
+.grid2 td b { float: right; color: #f2f6fa; font-weight: 700; }
+.grid2 td:first-child { padding-left: 0; } .grid2 td:last-child { padding-right: 0; }   /* flush with the rows under it */
 .grid2 td.gl { border-right: 1px solid rgba(255,255,255,0.08); }
 
 .memrow { font-size: 13px; padding: 7px 0 4px; margin-top: 2px; color: #93a4b8; overflow: hidden;
@@ -269,17 +270,17 @@ a.rev.r { float: right; }
 .seg2 .segc { width: 50%; font-size: 14px; padding: 10px 0; }
 .seg3 .segc { width: 33.33%; font-size: 14px; padding: 10px 0; }
 .seg4 .segc { width: 25%; }            /* explicit widths = equal cells */
-.seg5 .segc { width: 20%; font-size: 13px; padding: 10px 0; }
+.seg5 .segc { width: 20%; font-size: 13px; padding: 11px 0; }
 .seg6 { margin-top: 6px; }
-.seg6 .segc { width: 16.66%; font-size: 13px; padding: 10px 0; }
+.seg6 .segc { width: 16.66%; font-size: 13px; padding: 11px 0; }
 .segc.seg-on { font-weight: 700; border-radius: 14px; }
 
 /* tappable summary cards */
 .card.lockcard { display: block; text-decoration: none; color: #f2f6fa; }
 .lc-t { font-size: 15px; font-weight: 700; }
-.lc-b { font-size: 12px; color: #93a4b8; margin-top: 4px; }
-.card.resetbtn2 { display: block; text-align: center; text-decoration: none; font-size: 14px; color: #f87171; }
-.card.valrow { display: block; text-decoration: none; color: #f2f6fa; overflow: hidden; }
+.lc-b { font-size: 13px; color: #93a4b8; margin-top: 2px; }
+.card.resetbtn2 { padding: 12px; display: block; text-align: center; text-decoration: none; font-size: 14px; color: #f87171; }
+.card.valrow { padding: 12px; display: block; text-decoration: none; color: #f2f6fa; overflow: hidden; }
 .valrow .vk { font-size: 14px; }
 .valrow .vv { float: right; font-size: 14px; font-weight: 700; }
 
@@ -309,7 +310,7 @@ body.mo { margin: 0; padding: 0; background: transparent; }   /* litehtml keeps 
          background: #1c2a3d; border: 1px solid rgba(255,255,255,0.14); color: #f2f6fa; }
 
 /* ---- brightness slider ---- */
-.srow { overflow: hidden; font-size: 13px; padding-bottom: 2px; }
+.srow { overflow: hidden; font-size: 14px; padding-bottom: 2px; }
 .srow .sval { float: right; color: #93a4b8; }
 .slider { display: block; height: 14px; border-radius: 7px; margin: 3px 0 5px;
           position: relative; text-decoration: none; overflow: hidden; background: rgba(255,255,255,0.10); }
@@ -366,7 +367,7 @@ a.kk.kn2 { width: 296px; height: 40px; font-size: 15px; }
 .row { display: table; width: 100%; padding: 8px 0; text-decoration: none; color: #f2f6fa; }
 .row + .row { border-top: 1px solid rgba(255,255,255,0.07); }
 .row .lab { display: table-cell; vertical-align: middle; font-size: 14px; }
-.row .lab .st { display: block; font-size: 11px; color: #93a4b8; margin-top: 1px; }
+.row .lab .st { display: block; font-size: 12px; color: #93a4b8; margin-top: 1px; }
 .row .ctrl { display: table-cell; vertical-align: middle; text-align: right; width: 58px; }
 .sw { display: inline-block; width: 50px; height: 28px; border-radius: 14px;
       position: relative; text-decoration: none; vertical-align: middle; }
@@ -422,19 +423,19 @@ a.kk.kn2 { width: 296px; height: 40px; font-size: 15px; }
            background: rgba(255,255,255,0.10); }
 .func-go { float: right; height: 40px; line-height: 39px; font-size: 16px; color: #56677a; }
 .func-name { display: block; padding-top: 1px; font-size: 16px; line-height: 22px; font-weight: 700; }
-.func-desc { display: block; font-size: 11px; line-height: 16px; color: #93a4b8; }
+.func-desc { display: block; font-size: 12px; line-height: 16px; color: #93a4b8; }
 
 /* ---- control center (pulled sheet): round toggles, icons drawn natively ---- */
 .cc-grid { padding: 10px 10px 2px; font-size: 0; text-align: center; }
 .ccb { display: inline-block; width: 75px; text-decoration: none; color: #f2f6fa; vertical-align: top; }
 .ccc { display: block; width: 56px; height: 56px; margin: 0 auto; border-radius: 28px; background: url(glass); }
-.ccl { display: block; margin-top: 6px; font-size: 12px; color: #c7d2de; white-space: nowrap; overflow: hidden; }
+.ccl { display: block; margin-top: 6px; font-size: 13px; color: #c7d2de; white-space: nowrap; overflow: hidden; }
 .ccb.dis .ccl { color: #56677a; }
 .th-ocean  .ccb.on .ccc { background: #38d0ff; }
 .th-aurora .ccb.on .ccc { background: #4ade80; }
 .th-sunset .ccb.on .ccc { background: #ff9f43; }
 .th-violet .ccb.on .ccc { background: #a78bfa; }
-.sheet-hint { display: none; margin-top: 14px; padding-bottom: 6px; text-align: center; font-size: 11px; color: #56677a; }
+.sheet-hint { display: none; margin-top: 14px; padding-bottom: 6px; text-align: center; font-size: 12px; color: #93a4b8; }
 /* a pulled sheet ({{SHEETCLASS}} = sheet) closes by the reverse pull, a page opened with act:sub by its back button;
    its grabber pill sits on the edge it closes toward (control center: bottom, SMS list: top strip) */
 .grab { display: none; }
@@ -451,14 +452,15 @@ a.kk.kn2 { width: 296px; height: 40px; font-size: 15px; }
            line-height: 32px; margin-top: 5px; padding: 0 12px; border-radius: 16px;
            text-align: center; text-decoration: none; font-size: 14px; font-weight: 700;
            vertical-align: top; background: url(glass); color: #f2f6fa; }
-.subr { float: right; font-size: 12px; padding: 0 9px; }
+/* placed, not floated: a float dropped below the 42px strip, under the card */
+.subr { position: absolute; right: 0; top: 5px; margin-top: 0; font-size: 13px; padding: 0 10px; }
 .subname { position: absolute; left: 70px; right: 70px; top: 0; text-align: center;
            font-size: 17px; font-weight: 700; overflow: hidden; white-space: nowrap; }
 .wfbar { margin: 8px 0 6px; padding-top: 8px; border-top: 1px solid rgba(255,255,255,0.07); }
 .wfseg { margin-top: 0; }
-.wfseg .segc { font-size: 13px; padding: 8px 0; }
+.wfseg .segc { font-size: 13px; padding: 11px 0; }
 .wfbtn { display: block; text-align: center; text-decoration: none; font-size: 14px; font-weight: 700;
-         margin-top: 8px; padding: 9px 10px; border-radius: 12px; background: rgba(255,255,255,0.08); }
+         margin-top: 8px; padding: 12px 10px; border-radius: 12px; background: rgba(255,255,255,0.08); }
 .wf2 { width: 100%; border-collapse: collapse; }
 .wf2 td { padding: 0; }
 .wf2 .wf2l { width: 38%; padding-right: 4px; }
@@ -498,7 +500,7 @@ a.kk.kn2 { width: 296px; height: 40px; font-size: 15px; }
         border: 3px solid #93a4b8; vertical-align: middle; }
 .ring .ri { display: none; }
 .pin-slots .dot { display: inline-block; width: 16px; height: 16px; border-radius: 50%; vertical-align: middle; }
-.pin-del { display: inline-block; vertical-align: middle; margin-left: 16px; font-size: 14px;
+.pin-del { display: inline-block; vertical-align: middle; position: relative; top: -7px; margin-left: 16px; font-size: 14px;
            text-decoration: none; padding: 7px 14px; border-radius: 16px;
            background: url(glass); color: #f2f6fa; }
 /* keypad: round keys */
@@ -531,7 +533,7 @@ a.kp.kpx { font-size: 15px; font-weight: 400; }   /* 取消 key */
 .pmc { display: block; width: 76px; height: 76px; margin: 0 auto; }
 .pmlab { display: block; text-align: center; font-size: 14px; margin-top: 10px; color: #c7d2de; }
 .pmbtn.armed .pmlab { font-weight: 700; color: #f2f6fa; }
-.pm-hint { margin-top: 34px; text-align: center; font-size: 12px; color: #56677a; }
+.pm-hint { margin-top: 34px; text-align: center; font-size: 13px; color: #93a4b8; }
 
 /* ---- speedtest (subpages/speedtest.html; the home panel shares it) ----
    The card's content is 278 px wide (320 - 2 x 10 margin - 2 x 10 padding - 2 x 1 border): the option rows are table

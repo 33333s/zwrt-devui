@@ -1,0 +1,65 @@
+/*
+ * polish_test.c - the details of the built-in look: near misses of small controls, the header's second button, spelling.
+ * SPDX-License-Identifier: MIT
+ */
+#define main devui_main
+#include "../../src/htmlmain.c"
+#undef main
+
+static uint16_t g_test_fb[320 * 480];
+static int g_fail, g_checks;
+static void check(int ok, const char *what) { g_checks++; if (!ok) { g_fail++; printf("FAIL %s\n", what); } }
+static int is(int x, int y, const char *act) { const char *a = tap_action(x, y); if (strcmp(a, act)) printf("     %d,%d: %s, not %s\n", x, y, a, act); return !strcmp(a, act); }
+
+int main(void)
+{
+    drm_disp_t D = { .fd = -1, .fb = g_test_fb, .width = 320, .height = 480, .pitch = 640, .pitch_px = 320 };
+    int x, y, w, h, bx, by, bw, bh;
+    paths_init(); g_dev = DEV_U60; g_dev_forced = 1; scan_pages();
+    g_panel_rot = 0;
+    html_view_init(g_test_fb, 320, 480, 320, 0, resolve_ui_font());
+    html_view_set_uidir(UI_DIR);
+    data_backend_init(); data_backend_commit_latest();
+    int sys = 0;
+    for (int i = 0; i < g_npages; i++) if (strstr(g_pages[i], "system")) sys = i;
+
+    subpage_open("wifi.html"); render(&D, active_page_path());
+    check(!strstr(page_html(active_page_path()), "WiFi "), "one spelling: Wi-Fi");
+    check(html_view_rect_nth("a.sw", 0, &x, &y, &w, &h) > 0 && w > 0, "the main switch");
+    check(is(x + w / 2, y + h / 2, "act:wifi") && is(x + w / 2, y - 7, "act:wifi") && is(x + w / 2, y + h + 6, "act:wifi"), "a switch answers 44 px");
+    check(!strcmp(tap_action(60, y + h / 2), html_view_click(60, (float)(y + h / 2))), "its label does not switch it");
+    check(html_view_rect_nth("a.rev", 0, &x, &y, &w, &h) > 0 && is(x + w / 2, y + h + 8, "act:revealkey"), "显示密码 answers a near miss");
+    check(is(8, 40, "act:backfunc"), "the back pill as before");
+
+    subpage_open("control.html"); render(&D, active_page_path());
+    check(html_view_rect("#bright-bar", &x, &y, &w, &h) && is(x + w / 2, y - 10, "act:bright"), "the brightness bar above its line");
+    check(html_view_rect_nth("a.valrow", -1, &x, &y, &w, &h) > 0, "rows");
+    int n = html_view_rect_nth("a.valrow", -1, &x, &y, &w, &h);
+    html_view_rect_nth("a.valrow", n - 1, &x, &y, &w, &h);
+    check(h >= 44 && y + h < 480, "电源 44 px, on the first screen");
+    check(strncmp(tap_action(x + w / 2, y - 4), "act:", 4), "no near miss for the power row");
+
+    render(&D, g_pages[sys]); subpage_close(); render(&D, g_pages[sys]);
+    const char *html = page_html(g_pages[sys]);
+#ifdef DEVUI_PLAIN_OPENWRT
+    check(strstr(html, "act:sub:factory.html") && !strstr(html, "act:factory"), "恢复出厂 opens its page, never resets");
+    subpage_open("wifiedit.html"); render(&D, active_page_path());
+    check(html_view_rect_nth("a.subr", 0, &x, &y, &w, &h) > 0 && w > 0, "随机密码 is there");
+    check(html_view_rect_nth(".card", 0, &bx, &by, &bw, &bh) > 0 && y + h <= by && y >= 26 && x + w <= 311, "in the header, clear of the card");
+    check(is(x + w / 2, y + h / 2, "act:wfrand") && is(x + w / 2, y - 4, "act:wfrand") && is(x + w / 2, y + h + 3, "act:wfrand"), "and answers");
+    check(is(160, 45, ""), "the title does nothing");
+#else
+    (void)html; (void)bx; (void)by; (void)bw; (void)bh;
+#endif
+    subpage_close();
+    for (int i = 0; i < 1; i++) {
+        char p[300]; snprintf(p, sizeof p, "%s/lockscreen.html", UI_DIR);
+        g_lock_state = 3; render(&D, p);
+        check(html_view_rect_nth("a.pin-del", 0, &x, &y, &w, &h) > 0 && html_view_rect_nth(".ring", 0, &bx, &by, &bw, &bh) > 0 &&
+              abs((2 * y + h) - (2 * by + bh)) <= 4 && is(x + w / 2, y + h / 2, "act:pin:del"), "删除 level with the dots");
+        g_lock_state = 0;
+    }
+    printf("polish_test: %d checks, %d failed\n", g_checks, g_fail);
+    fflush(stdout);
+    _exit(g_fail ? 1 : 0);
+}

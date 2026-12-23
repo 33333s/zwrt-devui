@@ -19,6 +19,8 @@ while [ $# -gt 0 ] && [ "$1" != call ]; do shift; done
 [ "$1" = call ] || exit 1
 obj=$2; method=$3; args=$4
 [ -n "$MOCK_LOG" ] && printf '%s %s %s\n' "$obj" "$method" "$args" >> "$MOCK_LOG"
+# $MOCK_STATE.era: an older system answers instead (tests/mock_ubus_old.sh)
+[ -n "$MOCK_STATE" ] && [ -s "$MOCK_STATE.era" ] && ERA=$(cat "$MOCK_STATE.era") exec sh "$(dirname "$0")/mock_ubus_old.sh" "$obj" "$method" "$args"
 n=0
 if [ -n "$MOCK_STATE" ]; then
 	n=$(cat "$MOCK_STATE" 2>/dev/null || echo 0)

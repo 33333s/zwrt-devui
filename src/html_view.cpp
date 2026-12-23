@@ -248,6 +248,29 @@ static int read_file_text(const char *path, std::string &out)
     return ok;
 }
 
+/* A style sheet without its comments and with each run of blanks as one, quoted text as it is: it is parsed again for every
+ * page drawn, so this is done once, when the file is read. */
+static void css_squash(std::string &t)
+{
+    std::string o;
+    char q = 0;
+    o.reserve(t.size());
+    for (size_t i = 0; i < t.size(); i++) {
+        char c = t[i];
+        if (q) { if (c == q) q = 0; o += c; continue; }
+        if (c == '/' && i + 1 < t.size() && t[i + 1] == '*') {
+            size_t e = t.find("*/", i + 2);
+            if (e == std::string::npos) break;
+            i = e + 1;
+            c = ' ';
+        }
+        if (c == '"' || c == '\'') q = c;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { if (!o.empty() && o.back() != ' ') o += ' '; }
+        else o += c;
+    }
+    t.swap(o);
+}
+
 static void css_get_cached(std::string &out, const std::string &path)
 {
     long long mtime = css_file_mtime_ns(path);
@@ -261,6 +284,7 @@ static void css_get_cached(std::string &out, const std::string &path)
             return;
         }
         if (read_file_text(path.c_str(), e.text)) {
+            css_squash(e.text);
             e.mtime = mtime;
             out = e.text;
             return;
@@ -279,6 +303,7 @@ static void css_get_cached(std::string &out, const std::string &path)
     }
     std::string next;
     if (!read_file_text(path.c_str(), next)) return;
+    css_squash(next);
     e->path = path;
     e->text = std::move(next);
     e->mtime = mtime;
