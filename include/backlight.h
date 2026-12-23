@@ -25,6 +25,7 @@ void backlight_predim(void);  /* force live brightness to 1 (before a wake rende
 
 void backlight_set(int level); /* set brightness directly (remembers on-level) */
 void backlight_set_saved(int level); /* remember on-level without turning backlight on */
+void backlight_least(int level); /* while a page needs light: at least this bright, the user's level kept (0: over) */
 int  backlight_get(void);      /* current brightness */
 int  backlight_max(void);      /* max_brightness */
 

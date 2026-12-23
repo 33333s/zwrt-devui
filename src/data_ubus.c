@@ -472,7 +472,7 @@ struct sampler {
     /* the updater as last asked, when, and how many times in a row it did not answer */
     char ota_state[16], ota_new[48], ota_pending[32];
     uint32_t ota_t;
-    int ota_have, ota_fails, ota_wipe;
+    int ota_have, ota_fails, ota_wipe, ota_rolled_back;
     /* the USB service as last asked */
     int usb_have, usb_busy, usb_uplink, usb_uplink_up;
     char usb_mode[8], usb_host[12], usb_dir[4], usb_uplink_ip[48];
@@ -491,6 +491,8 @@ struct sampler {
     uint32_t wifi_t;
     char wifi_ssid[sizeof ((devui_data_t *)0)->wifi_ssid], wifi_key[sizeof ((devui_data_t *)0)->wifi_key],
          wifi_enc[sizeof ((devui_data_t *)0)->wifi_enc];
+    struct wifi_share wifi_share[4];
+    int wifi_share_n, wifi_on;
     /* cpu */
     unsigned long long cpu_total, cpu_idle;
     int cpu_valid;
@@ -530,6 +532,8 @@ static void sample_hw(struct sampler *s, devui_data_t *d)
         d->dps = !strcmp(st, "bypass") || jbool(jfind(g, "paused"), 0);
     }
     if (jnum(jfind(t, "soc_c"), &v)) d->cpu_temp = (long)(v + 0.5);
+    /* the Wi-Fi idle sleep (power.wifi_sleep.state: off, awake, entering, asleep, waking); a service without it: 0 */
+    if (jstr(jpath(s->buf, "power", "wifi_sleep", "state", NULL), st, sizeof st)) d->wifi_waking = !strcmp(st, "waking");
     {
         const char *p = jfind(s->buf, "powerbank");
         d->usb_pb_present = jbool(jfind(p, "available"), 0);
@@ -586,6 +590,26 @@ static int ota_busy(const char *st)
     return !strcmp(st, "downloading") || !strcmp(st, "installing") || !strcmp(st, "rebooting");
 }
 
+/* How the last update went, kept across the restart: {result, from, to, reason, time} in /etc/u60pro/last-update.json
+ * (DEVUI_LAST_UPDATE: another file, for tests).  1 when it failed or was taken back; no file, no answer in it or an
+ * update that worked: 0, the pages as without it. */
+static int last_update_failed(void)
+{
+    static const char *const bad[] = { "fail", "roll", "revert", "fallback", "error" };
+    const char *path = getenv("DEVUI_LAST_UPDATE");
+    char buf[2048], res[32];
+    size_t n;
+    FILE *fp = fopen(path && path[0] ? path : "/etc/u60pro/last-update.json", "r");
+    if (!fp) return 0;
+    n = fread(buf, 1, sizeof buf - 1, fp);
+    fclose(fp);
+    buf[n] = 0;
+    if (!jstr(jfind(buf, "result"), res, sizeof res)) return 0;
+    for (char *p = res; *p; p++) *p = (char)tolower((unsigned char)*p);
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) if (strstr(res, bad[i])) return 1;
+    return 0;
+}
+
 static void sample_ota(struct sampler *s, devui_data_t *d)
 {
     uint32_t now = mono_ms(), age = now - s->ota_t;
@@ -594,6 +618,7 @@ static void sample_ota(struct sampler *s, devui_data_t *d)
     if (!s->ota_have || age >= (uint32_t)(fast ? OTA_FAST_MS : OTA_MS)) {
         s->ota_t = now;
         s->ota_have = 1;
+        s->ota_rolled_back = last_update_failed();
         if (tf && ubus_call("topflow", "ota_status", NULL, s->buf, sizeof s->buf)) {
             /* TOPFLOW's own A/B updates (tf-ota status): state while one runs, else on offer / an error / idle;
              * nothing waits for a restart (an update restarts into the other slot at once and commits itself) */
@@ -627,6 +652,7 @@ static void sample_ota(struct sampler *s, devui_data_t *d)
         }
     }
     d->ota_wipe = s->ota_wipe;
+    d->ota_rolled_back = s->ota_rolled_back;
     snprintf(d->ota_state, sizeof d->ota_state, "%s", s->ota_state);
     snprintf(d->ota_new, sizeof d->ota_new, "%s", s->ota_new);
     snprintf(d->ota_pending, sizeof d->ota_pending, "%s", s->ota_pending);
@@ -1099,17 +1125,51 @@ static int own_band_index(const char *band)
     return band[0] == '2' ? 0 : band[0] == '5' ? 1 : band[0] == '6' ? 2 : -1;
 }
 
+/* A network for the QR page.  A name that is there already is the same network on another band: it stays one entry,
+ * joinable without a password only when every band is open (a phone given none cannot join the others).
+ * A guest network comes in here too: where the service reports one that is on, call
+ *     share_add(d, "访客", <its name>, <its password>, <its security>, <hidden>)
+ * at the end of sample_own_wifi(); the page then has a button for it and needs no change. */
+static void share_add(devui_data_t *d, const char *band, const char *ssid, const char *key, const char *enc, int hidden)
+{
+    struct wifi_share *w;
+    if (!ssid[0]) return;
+    for (int i = 0; i < d->wifi_share_n; i++) {
+        w = &d->wifi_share[i];
+        if (strcmp(w->ssid, ssid)) continue;
+        if (!strcmp(w->enc, "none") && strcmp(enc, "none")) {
+            snprintf(w->enc, sizeof w->enc, "%s", enc);
+            snprintf(w->key, sizeof w->key, "%s", key);
+        }
+        w->hidden = w->hidden && hidden;
+        return;
+    }
+    if (d->wifi_share_n >= (int)(sizeof d->wifi_share / sizeof d->wifi_share[0])) return;
+    w = &d->wifi_share[d->wifi_share_n++];
+    snprintf(w->band, sizeof w->band, "%s", band);
+    snprintf(w->ssid, sizeof w->ssid, "%s", ssid);
+    snprintf(w->key, sizeof w->key, "%s", key);
+    snprintf(w->enc, sizeof w->enc, "%s", enc);
+    w->hidden = hidden;
+}
+
 /* Wi-Fi from the own service; returns the number of stations, -1 when the service is not there */
 static int sample_own_wifi(struct sampler *s, devui_data_t *d)
 {
     const char *arr, *ap, *it;
-    int stations = 0, first = 1;
+    int stations = 0, first = 1, hidden;
+    char mssid[sizeof d->wifi_ssid], mkey[sizeof d->wifi_share[0].key] = "", menc[sizeof d->wifi_enc];
 
     if (!own_wifi_status_recent(s->buf, sizeof s->buf, 1000)) return -1;
     d->wifi_enabled = jbool(jfind(s->buf, "up"), jbool(jfind(s->buf, "enabled"), 0));
     jstr(jfind(s->buf, "ssid"), d->wifi_ssid, sizeof d->wifi_ssid);
     jstr(jfind(s->buf, "key"), d->wifi_key, sizeof d->wifi_key);
     jstr(jfind(s->buf, "encryption"), d->wifi_enc, sizeof d->wifi_enc);
+    snprintf(mssid, sizeof mssid, "%s", d->wifi_ssid);
+    snprintf(menc, sizeof menc, "%s", d->wifi_enc);
+    jstr(jfind(s->buf, "key"), mkey, sizeof mkey);
+    hidden = jbool(jfind(s->buf, "hidden"), 0);
+    d->wifi_on = jbool(jfind(s->buf, "enabled"), 0);
     /* the NFC switch, where the service has it (the tag carries the hotspot) */
     if (jfind(s->buf, "nfc")) {
         d->nfc_present = 1;
@@ -1126,6 +1186,15 @@ static int sample_own_wifi(struct sampler *s, devui_data_t *d)
             first = 0;
         }
         if (jbool(jfind(it, "up"), 0)) stations += (int)jlong(jfind(it, "stations"), 0);
+        if (!jbool(jfind(it, "needs_key"), 0)) {   /* (an open hotspot does not run on 6 GHz) */
+            char band[8] = "", key[sizeof mkey];
+            jstr(jfind(it, "band"), band, sizeof band);
+            if (!jstr(jfind(it, "ssid"), ssid, sizeof ssid) || !ssid[0]) snprintf(ssid, sizeof ssid, "%s", mssid);
+            if (!jstr(jfind(it, "encryption"), enc, sizeof enc) || !enc[0]) snprintf(enc, sizeof enc, "%s", menc);
+            if (!jstr(jfind(it, "key"), key, sizeof key) || !key[0]) snprintf(key, sizeof key, "%s", mkey);
+            share_add(d, band[0] == '2' ? "2.4G" : band[0] == '6' ? "6G" : !strcmp(band, "5gl") ? "5G 低频" :
+                         !strcmp(band, "5gh") ? "5G 高频" : "5G", ssid, key, enc, jbool(jfind(it, "hidden"), hidden));
+        }
     }
     return stations;
 }
@@ -1144,6 +1213,9 @@ static int sample_wifi(struct sampler *s, devui_data_t *d)
         s->wifi_enabled = d->wifi_enabled;
         s->wifi_nfc_present = d->nfc_present;
         s->wifi_nfc = d->nfc_switch;
+        s->wifi_on = d->wifi_on;
+        s->wifi_share_n = d->wifi_share_n;
+        memcpy(s->wifi_share, d->wifi_share, sizeof s->wifi_share);
         snprintf(s->wifi_ssid, sizeof s->wifi_ssid, "%s", d->wifi_ssid);
         snprintf(s->wifi_key, sizeof s->wifi_key, "%s", d->wifi_key);
         snprintf(s->wifi_enc, sizeof s->wifi_enc, "%s", d->wifi_enc);
@@ -1153,6 +1225,9 @@ static int sample_wifi(struct sampler *s, devui_data_t *d)
         d->wifi_enabled = s->wifi_enabled;
         d->nfc_present = s->wifi_nfc_present;
         d->nfc_switch = s->wifi_nfc;
+        d->wifi_on = s->wifi_on;
+        d->wifi_share_n = s->wifi_share_n;
+        memcpy(d->wifi_share, s->wifi_share, sizeof d->wifi_share);
         snprintf(d->wifi_ssid, sizeof d->wifi_ssid, "%s", s->wifi_ssid);
         snprintf(d->wifi_key, sizeof d->wifi_key, "%s", s->wifi_key);
         snprintf(d->wifi_enc, sizeof d->wifi_enc, "%s", s->wifi_enc);
@@ -1382,6 +1457,10 @@ static int sample_cell(struct sampler *s, devui_data_t *d)
             jstr(jfind(u, "since"), d->usage_since, sizeof d->usage_since);
             a = jnum(jfind(u, "today_rx"), &d->usage_today_rx); b = jnum(jfind(u, "today_tx"), &d->usage_today_tx);
             d->usage_today_ok = d->usage_ok && (a || b);
+            if (!jnum(jfind(u, "limit"), &d->usage_limit) || d->usage_limit < 0) d->usage_limit = 0;
+            d->usage_warn_pct = (int)jlong(jfind(u, "warn_pct"), 0);
+            d->usage_reset_day = (int)jlong(jfind(u, "reset_day"), 1);
+            d->usage_data_off = jbool(jfind(u, "data_off"), 0);
         }
     }
     {   /* the messages, newest first: {id, number, date, text, unread} */
@@ -2029,6 +2108,7 @@ int datad_control(const char *action, const char *params_json,
         reply[0] = 0;
         ok = ubus_call_wait(OWNWIFI, "set", params, reply, sizeof reply, 10) && own_ok(reply);
         own_wifi_forget();
+        g_wifi_fast_until = mono_ms() + 20000;   /* the pages (and the QR code) show the new name and password soon */
         if (reply[0]) { put_reply(out, cap, reply); return ok; }
     } else if (!strcmp(action, "nfc.set")) {
         /* the NFC switch of the own service, alone (the access points stay up, only the tag is written); nothing

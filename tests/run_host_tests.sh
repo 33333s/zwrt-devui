@@ -23,6 +23,10 @@ ${CC:-cc} -std=c11 -O1 -Wall -Wextra -Wno-unused-parameter -Werror -D_GNU_SOURCE
     "$ROOT/tests/psy_panel_test.c" -o "$WORK/psy_panel_test"
 "$WORK/psy_panel_test"
 
+# the backlight, on a directory instead of the panel
+(cd "$WORK" && ${CC:-cc} -std=c11 -O1 -Wall -Wextra -Werror -D_GNU_SOURCE -DBL_DIR='"bl"' -I"$ROOT/include" \
+    "$ROOT/src/backlight.c" "$ROOT/tests/backlight_test.c" -o backlight_test && ./backlight_test)
+
 ${CC:-cc} -std=c11 -O1 -Wall -Wextra -Wno-unused-parameter -Werror -D_GNU_SOURCE \
     -DDEVUI_BACKEND_PORT="$PORT" -I"$ROOT/include" -pthread \
     "$ROOT/src/data.c" "$ROOT/src/json.c" "$ROOT/tests/datad_client_test.c" \

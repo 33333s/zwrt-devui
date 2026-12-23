@@ -19,6 +19,7 @@
 #include "psy_path.h"
 #include "panel_policy.h"
 #include "hold_confirm.h"
+#include "qr.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -2067,6 +2068,29 @@ static void subpage_close(void)
     g_toast_until = 0;
 }
 
+#ifdef DEVUI_PLAIN_OPENWRT
+/* ---- the Wi-Fi as a QR code (wifiqr.html) ---- */
+static int g_qr_sel, g_qr_from_wifi;       /* the network shown; opened from the Wi-Fi page: back goes there */
+static char g_qr_text[700];                /* what the code says, "" for none (built with the page) */
+static int wifi_qr_open(void)
+{
+    int from = !strcmp(g_subpage, "wifi.html");
+    if (!subpage_open("wifiqr.html")) return 0;
+    g_qr_from_wifi = from;
+    g_qr_sel = 0;
+    return 1;
+}
+/* Bright enough for a camera while the code shows, the user's level when it goes.  A screen gone dark takes the code
+ * with it: a password is not what the next one to press the key should see. */
+static void wifi_qr_tick(void)
+{
+    int on = !strcmp(g_subpage, "wifiqr.html");
+    if (on && !backlight_is_on()) { subpage_close(); on = 0; }
+    if (on) { int m = backlight_max(); on = (m > 0 ? m : 255) * 85 / 100; }
+    backlight_least(on);
+}
+#endif
+
 static const char *active_page_path(void)
 {
     if (g_subpage[0]) return g_subpage_path;
@@ -2965,6 +2989,7 @@ static uint32_t g_cmp_sending_until;
 /* Wi-Fi settings editor (wifiedit.html): SSID, password, encryption, active field (0 SSID, 1 password),
  * keyboard layer (0 lower, 1 upper, 2 digits/symbols), and save-in-flight guard */
 static char     g_wf_ssid[64], g_wf_key[68], g_wf_enc[16];
+static char     g_wf_key0[68];      /* the password as loaded */
 static int      g_wf_field, g_wf_layer;
 static int      g_wf_show;            /* the password in clear (off each time the page opens) */
 static uint32_t g_wf_peek_until;      /* the character just typed stays readable until then */
@@ -3004,6 +3029,7 @@ static void wifi_edit_load(const devui_data_t *d, const char *enc_override, int 
 {
     snprintf(g_wf_ssid, sizeof g_wf_ssid, "%s", d && d->wifi_ssid[0] ? d->wifi_ssid : "");
     snprintf(g_wf_key, sizeof g_wf_key, "%s", d && d->wifi_key[0] ? d->wifi_key : "");
+    snprintf(g_wf_key0, sizeof g_wf_key0, "%s", g_wf_key);
     snprintf(g_wf_enc, sizeof g_wf_enc, "%s", enc_override ? enc_override : wifi_enc_norm(d ? d->wifi_enc : ""));
     g_wf_field = field;
     g_wf_layer = 0;
@@ -3373,6 +3399,24 @@ static void draw_func_icons(void)
     int x, y, w, h;
     float cx, cy;
     const float t = 2.2f;
+
+#ifdef DEVUI_PLAIN_OPENWRT
+    /* the QR code: black on white whatever the theme, whole pixels, a quiet zone of four modules at least */
+    if (g_qr_text[0] && html_view_rect("#wifi-qr", &x, &y, &w, &h)) {
+        static qr_t q;
+        static char of[sizeof g_qr_text];
+        if (strcmp(of, g_qr_text)) { qr_encode(&q, g_qr_text); snprintf(of, sizeof of, "%s", g_qr_text); }
+        html_view_fill_rect(x, y, w, h, 255, 255, 255, 255);
+        if (q.size) {
+            int px = (w < h ? w : h) / (q.size + 8), x0 = x + (w - q.size * px) / 2, y0 = y + (h - q.size * px) / 2;
+            for (int r = 0; r < q.size; r++)
+                for (int k = 0, e; k < q.size; k = e + 1) {
+                    for (e = k; e < q.size && q.m[r][e]; e++) { }
+                    if (e > k) html_view_fill_rect(x0 + k * px, y0 + r * px, (e - k) * px, px, 0, 0, 0, 255);
+                }
+        }
+    }
+#endif
 
 #define FIC(sel) (html_view_rect(sel, &x, &y, &w, &h) && \
                   ((cx = (float)x + (float)w / 2.f), (cy = (float)y + (float)h / 2.f), 1))
@@ -5500,6 +5544,58 @@ static const char *signal_neighbors_html(const struct signal_bundle *sig)
 }
 
 /* Fill a kv table from the current device state. Buffers are static. */
+#ifdef DEVUI_PLAIN_OPENWRT
+/* Days until the traffic count starts again: the next date (after today) with that day of the month, as u60pro-celld
+ * counts it - a month without that day has none.  0: unknown (no such day, or the clock is not set yet). */
+static int days_to_reset(time_t now, int day)
+{
+    struct tm b;
+    localtime_r(&now, &b);
+    if (day < 1 || day > 31 || b.tm_year < 125) return 0;
+    for (int n = 1; n <= 62; n++) {
+        struct tm t = b;
+        t.tm_mday += n; t.tm_hour = 12; t.tm_isdst = -1;
+        if (mktime(&t) != (time_t)-1 && t.tm_mday == day) return n;
+    }
+    return 0;
+}
+
+/* wifiqr.html: the code, the network's name, and a button per network where there are several (a guest network has
+ * its own as soon as the backend hands it over: share_add in data_ubus.c) */
+static void wifi_qr_page(char *dst, size_t cap, const devui_data_t *d)
+{
+    int n = d->wifi_share_n, sel = g_qr_sel >= 0 && g_qr_sel < n ? g_qr_sel : 0, open, o;
+    const struct wifi_share *w = &d->wifi_share[sel];
+    static qr_t q;
+    char name[300];
+
+    g_qr_text[0] = 0;
+    if (strcmp(g_subpage, "wifiqr.html")) return;
+    if (!n || !d->wifi_on) {
+        snprintf(dst, cap, "<div class='card qrmsg'>%s</div>", d->wifi_waking ? "Wi-Fi 正在恢复" : n ? "Wi-Fi 已关闭" : "没有可分享的 Wi-Fi");
+        return;
+    }
+    open = !strcmp(wifi_enc_norm(w->enc), "none");
+    if (!open && !w->key[0]) { snprintf(dst, cap, "<div class='card qrmsg'>还没有设置密码</div>"); return; }
+    if (open || strlen(w->key) < sizeof w->key - 1) qr_wifi_text(g_qr_text, sizeof g_qr_text, w->ssid, w->key, open, w->hidden);
+    if (!qr_encode(&q, g_qr_text)) {
+        g_qr_text[0] = 0;
+        o = snprintf(dst, cap, "<div class='card qrmsg'>密码太长，无法生成二维码</div>");
+    } else o = snprintf(dst, cap, "<div id='wifi-qr' class='qrbox'></div>");
+    html_esc(name, sizeof name, w->ssid);
+    o += snprintf(dst + o, cap - (size_t)o, "<div class='card qrcap'><div class='qrname'>%s</div><div class='qrsub%s'>%s</div>", name,
+                  open ? " open" : "", d->wifi_waking ? "Wi-Fi 正在恢复" : !d->wifi_enabled ? "Wi-Fi 正在启动" :
+                  open ? "未加密，任何人都能连接" : w->hidden ? "隐藏网络 · 相机扫码连接" : "相机扫码连接");
+    if (n > 1) {
+        o += snprintf(dst + o, cap - (size_t)o, "<div class='seg seg%d'>", n);
+        for (int k = 0; k < n; k++)
+            o += snprintf(dst + o, cap - (size_t)o, "<a href='act:wifiqr:%d' class='segc%s'>%s</a>", k, k == sel ? " seg-on" : "", d->wifi_share[k].band);
+        o += snprintf(dst + o, cap - (size_t)o, "</div>");
+    }
+    snprintf(dst + o, cap - (size_t)o, "</div>");
+}
+#endif
+
 static int build_kv(struct kv *t, const char *path)
 {
     int is_cellinfo = path_is_signal_detail(path);
@@ -6879,17 +6975,22 @@ static int build_kv(struct kv *t, const char *path)
     }
     g_ota_wipe = d.ota_wipe;
 #endif
+    if (d.wifi_waking) otahint = "<span class=\"hf\">Wi-Fi 正在恢复</span>";   /* a few seconds, then the update's again */
     t[i++] = (struct kv){ "OTAHINT", otahint };
     t[i++] = (struct kv){ "OTACARD", s_otacard };
+    t[i++] = (struct kv){ "OTANOTE", d.ota_rolled_back ? "<div class=\"card otanote\">更新没有成功，已退回原版本，设置没有丢</div>" : "" };
 
     /* plain OpenWrt: this month's traffic on the home page, the SIM page, writing a message */
     static char s_usedlab[16], s_simhint[96], s_simtitle[48], s_simdots[640], s_simmsg[96], s_simpad[2400];
     static char s_cmpnum[64], s_cmptext[1100], s_kbd[4200], s_smsnew[160];
     /* today's traffic beside this month's, in the same card (u60pro-cell r38); a service without it: the card as before */
-    static char s_factcls[8], s_todayfact[160];
-    static char s_wifiedit[640], s_wfencseg[512], s_wfssid[320], s_wfkey[700], s_wfkbd[4200];
+    static char s_factcls[8], s_todayfact[160], s_fact2l[16], s_fact2v[16], s_wifiqr[1400];
+    const char *usedcls = "", *ccqr = "";
+    static char s_wifiedit[800], s_wfencseg[512], s_wfssid[320], s_wfkey[700], s_wfkbd[4200];
     snprintf(s_usedlab, sizeof s_usedlab, "本次已用");
-    s_factcls[0] = s_todayfact[0] = 0;
+    s_factcls[0] = s_todayfact[0] = s_wifiqr[0] = 0;
+    snprintf(s_fact2l, sizeof s_fact2l, "已运行");
+    snprintf(s_fact2v, sizeof s_fact2v, "%s", s_upshort);
     s_simhint[0] = s_simtitle[0] = s_simdots[0] = s_simmsg[0] = s_simpad[0] = 0;
     s_cmpnum[0] = s_cmptext[0] = s_kbd[0] = s_smsnew[0] = 0;
     s_wifiedit[0] = s_wfencseg[0] = s_wfssid[0] = s_wfkey[0] = s_wfkbd[0] = 0;
@@ -6909,6 +7010,24 @@ static int build_kv(struct kv *t, const char *path)
             snprintf(s_factcls, sizeof s_factcls, " f2");
             snprintf(s_todayfact, sizeof s_todayfact,
                      "<td class='fcol fday'><span class='fk'>本日已用</span><span class='fv'>%s</span></td>", tb);
+            if (d.usage_limit > 0) {   /* a plan: today's count moves over, the run time is on the system page */
+                snprintf(s_fact2l, sizeof s_fact2l, "本日已用");
+                snprintf(s_fact2v, sizeof s_fact2v, "%s", tb);
+            }
+        }
+        if (d.usage_limit > 0) {       /* what is left of it, and the days until the count starts again */
+            double used = d.usage_rx + d.usage_tx, left = d.usage_limit - used;
+            int days = days_to_reset(time(NULL), d.usage_reset_day);
+            usedcls = left <= 0 ? " fbad" : d.usage_warn_pct > 0 && used * 100 >= d.usage_limit * d.usage_warn_pct ? " fwarn" : "";
+            snprintf(s_usedlab, sizeof s_usedlab, "%s", d.usage_data_off ? "超量已断网" : left <= 0 ? "已超套餐" : "剩余流量");
+            fmt_day_bytes(s_totb, 16, left < 0 ? -left : left);
+            snprintf(s_factcls, sizeof s_factcls, " f2");
+            if (days > 0)
+                snprintf(s_todayfact, sizeof s_todayfact,
+                         "<td class='fcol fday'><span class='fk'>距月结日</span><span class='fv'>%d 天</span></td>", days);
+            else
+                snprintf(s_todayfact, sizeof s_todayfact,
+                         "<td class='fcol fday'><span class='fk'>月结日</span><span class='fv'>%d 日</span></td>", d.usage_reset_day);
         }
     }
     snprintf(s_smsnew, sizeof s_smsnew, "<a href='act:smsnew' class='card cmpbtn'><span class='acc'>写短信</span></a>");
@@ -7005,7 +7124,10 @@ static int build_kv(struct kv *t, const char *path)
                           "<a href='act:wifienc:%s' class='segc%s'>%s</a>",
                           encs[k].v, !strcmp(cur_enc, encs[k].v) ? " seg-on" : "", encs[k].lab);
         snprintf(s_wifiedit + o, sizeof s_wifiedit - o,
-                 "</div><a href='act:wifiedit' class='wfbtn'><span class='acc'>修改名称与密码</span></a></div>");
+                 "</div><table class='wf2'><tr><td class='wf2l'><a href='act:wifiqr' class='wfbtn'><span class='acc'>二维码</span></a></td>"
+                 "<td class='wf2r'><a href='act:wifiedit' class='wfbtn'><span class='acc'>修改名称与密码</span></a></td></tr></table></div>");
+        ccqr = "<a href=\"act:wifiqr\" class=\"card valrow\"><span class=\"vk\">Wi-Fi 二维码</span><span class=\"vv muted\">手机扫码连接</span></a>";
+        wifi_qr_page(s_wifiqr, sizeof s_wifiqr, &d);
         const char *ed_enc = wifi_enc_norm(g_wf_enc);
         o = snprintf(s_wfencseg, sizeof s_wfencseg, "<div class='seg seg4 wfseg'>");
         for (int k = 0; k < 4; k++)
@@ -7069,6 +7191,11 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "USEDLABEL", s_usedlab };
     t[i++] = (struct kv){ "FACTCLS", s_factcls };
     t[i++] = (struct kv){ "TODAYFACT", s_todayfact };
+    t[i++] = (struct kv){ "USEDCLS", usedcls };
+    t[i++] = (struct kv){ "FACT2L", s_fact2l };
+    t[i++] = (struct kv){ "FACT2V", s_fact2v };
+    t[i++] = (struct kv){ "WIFIQR", s_wifiqr };
+    t[i++] = (struct kv){ "CCQR", ccqr };
     t[i++] = (struct kv){ "SIMHINT", s_simhint };
     t[i++] = (struct kv){ "SIMTITLE", s_simtitle };
     t[i++] = (struct kv){ "SIMDOTS", s_simdots };
@@ -7187,7 +7314,7 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "NFCCLASS", d.nfc_switch ? "on" : "off" };
     t[i++] = (struct kv){ "NFCSTATE", d.nfc_switch ? "已开启" : "已关闭" };
     t[i++] = (struct kv){ "WIFICLASS", wifi_master ? "on" : "off" };
-    t[i++] = (struct kv){ "WIFISTATE", (g_w24 < 0 && g_w5 < 0 && g_w6 < 0) ? "—" : wifi_master ? "已开启" : "已关闭" };
+    t[i++] = (struct kv){ "WIFISTATE", d.wifi_waking ? "Wi-Fi 正在恢复" : (g_w24 < 0 && g_w5 < 0 && g_w6 < 0) ? "—" : wifi_master ? "已开启" : "已关闭" };
     t[i++] = (struct kv){ "WIFI6ROW", s_w6row };
     t[i++] = (struct kv){ "WIFI24CLASS", g_w24 == 1 ? "on" : "off" };
     t[i++] = (struct kv){ "WIFI24STATE", g_w24 < 0 ? "—" : g_w24 ? "已开启" : "已关闭" };
@@ -8324,6 +8451,8 @@ static void enter_lock(int setup)
     g_tfcard_arm_until = 0;
     g_tfmode_arm[0] = 0;
     g_tfmode_arm_until = 0;
+    if (!strcmp(g_subpage, "wifiqr.html")) subpage_close();   /* the password is not left behind the lock */
+    g_qr_text[0] = 0;
 #endif
     g_agg_armed_until = 0;
     if (g_sheet) subpage_close();   /* a pulled sheet goes back where it came from */
@@ -9291,6 +9420,9 @@ static void wf_key(const char *k, uint32_t now)
             json_body(es, sizeof es, g_wf_ssid);
             if (!strcmp(enc, "none")) {
                 snprintf(params, sizeof params, "{\"ssid\":\"%s\",\"encryption\":\"none\"}", es);
+            } else if (kn == 63 && !strcmp(g_wf_key, g_wf_key0)) {
+                /* untouched, and maybe the start of a longer WPA3 one set on the web page: the service keeps its own */
+                snprintf(params, sizeof params, "{\"ssid\":\"%s\",\"encryption\":\"%s\"}", es, enc);
             } else {
                 json_body(ek, sizeof ek, g_wf_key);
                 snprintf(params, sizeof params, "{\"ssid\":\"%s\",\"encryption\":\"%s\",\"key\":\"%s\"}", es, enc, ek);
@@ -10607,6 +10739,12 @@ int main(void)
                             need_render = 1;
                             goto action_done;
                         }
+                        if (!strcmp(a, "wifiqr") || !strncmp(a, "wifiqr:", 7)) {   /* the code; another network's */
+                            if (a[6]) g_qr_sel = atoi(a + 7);
+                            else if (wifi_qr_open()) { g_modal = 0; g_sms_open = -1; invalidate_render_html_cache(); }
+                            need_render = 1;
+                            goto action_done;
+                        }
                         if (!strcmp(a, "wifiedit")) {
                             devui_data_t snap;
                             if (!data_refresh(&snap)) memset(&snap, 0, sizeof snap);
@@ -10723,7 +10861,8 @@ int main(void)
                         else if (!strcmp(a, "backfunc")) {
 #ifdef DEVUI_PLAIN_OPENWRT
                             if (!strcmp(g_subpage, "smsnew.html") && subpage_open("sms.html")) { /* back to the list */ }
-                            else if (!strcmp(g_subpage, "wifiedit.html") && subpage_open("wifi.html")) { /* back to wifi */ } else
+                            else if (!strcmp(g_subpage, "wifiedit.html") && subpage_open("wifi.html")) { /* back to wifi */ }
+                            else if (!strcmp(g_subpage, "wifiqr.html") && g_qr_from_wifi && subpage_open("wifi.html")) { } else
 #endif
                             subpage_close();
                             menu = 0;
@@ -11187,6 +11326,7 @@ action_done:
 #ifdef DEVUI_PLAIN_OPENWRT
         factory_tick(backlight_is_on() && !g_lock_state && !menu && !modal_visible() && !sms_dialog_visible() &&
                      !(ext_ok && devui_ext_active(&ext)) && !strcmp(g_subpage, "factory.html"), now, &need_render);
+        wifi_qr_tick();
         if (netmode_expired(now)) {
             snprintf(g_toast, sizeof g_toast, "切换未生效"); g_toast_until = now + 2000;
             need_render = 1;
