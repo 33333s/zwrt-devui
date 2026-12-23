@@ -424,8 +424,8 @@ int main(void)
         /* 5G SA carriers as u60pro-cell r42 gives them (the primary one always with bw / pci / rsrp / sinr):
          * 2CC active, 2CC with the SCell deactivated, 1CC without nr.bw; LTE without lte.bw */
         {
-            static const char *const sfix[] = { "sa2cc", "sa-off", "sa1cc-nobw", "lte-nobw" };
-            for (int k = 0; k < 4; k++) {
+            static const char *const sfix[] = { "sa2cc", "sa-off", "sa1cc-nobw", "lte-nobw", "sa-off-rsrp" };
+            for (int k = 0; k < 5; k++) {
                 snprintf(path, sizeof path, "%s/fixtures/u60pro.cell.%s.json", getenv("TEST_DIR") ? getenv("TEST_DIR") : "tests", sfix[k]);
                 if ((fp = fopen(flag, "w"))) { fputs(path, fp); fclose(fp); }
                 usleep(900000);
@@ -438,6 +438,8 @@ int main(void)
                     CHECK_STR(d.nrca, "1,321,-,41,504990,40,-,-96,-,12.5,-");   /* the primary one not repeated */
                 } else if (k == 1) {
                     CHECK_STR(d.nrca, "1,500,-,79,723360,80,-,-140,-,-,-");     /* deactivated: -140, shown as not active */
+                } else if (k == 4) {
+                    CHECK_STR(d.nrca, "1,500,-,79,723360,80,off,-97,-,8.0,-");     /* deactivated, yet measured: said by its state */
                 } else if (k == 2) {
                     CHECK_STR(d.nr_bw, "");                                     /* none: the page shows "-" */
                     CHECK(d.nr_pci == 428 && d.nr_channel == 627264);

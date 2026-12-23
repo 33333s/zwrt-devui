@@ -4,7 +4,7 @@
 #   lock_overlay_test   locking leaves no dialog over the lock screen
 #   sheet_bar_test      a pulled sheet (SMS list, control center) keeps one status bar, in place
 #   sig_settings_test   the signalling switches (高级设置) only where they do something: hidden on plain OpenWrt
-#   carrier_rows_test   the signal page lists every carrier (SA secondary ones without a bandwidth too), no "· 0 MHz"
+#   carrier_rows_test   the signal page lists every carrier (SA secondary ones without a bandwidth too), the bandwidth in use, those standing by apart, lines that fit
 #   sms_modal_test      a long message (CR LF line ends) stays inside its view at every scroll; buttons untouched
 #   gesture_test        sheets open only from their edge strip, axis lock, release physics, armed sliders, back pill band
 #   speedtest_ui_test   the speed test page: binary path, its tile, option rows on one line, >= 4 px apart, armed and locked
@@ -81,7 +81,7 @@ for t in $TESTS; do run ubus "$t"; done
 echo "== ubus backend (TOPFLOW)"
 echo MU5252 > "$O/model"
 for t in $TESTS; do
-    case "$t" in share_test|polish_test) MOCK_TOPFLOW=1 DEVUI_MODEL_FILE="$O/model" run ubus "$t";; esac
+    case "$t" in share_test|polish_test|carrier_rows_test) MOCK_TOPFLOW=1 DEVUI_MODEL_FILE="$O/model" run ubus "$t";; esac
 done
 
 echo "== datad backend"

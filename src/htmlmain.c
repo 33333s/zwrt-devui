@@ -2683,118 +2683,141 @@ static const char *signal_carrier_val(const char *v)
     return signal_value_present(v) ? v : "-";
 }
 
-static void carrier_metric_html(char *dst, size_t cap,
-                                const struct signal_carrier_metric *m,
-                                int is_nr)
+/* "RB 100/20": one figure, or a downlink / uplink pair, where there is any */
+static int metric_item(char *dst, size_t cap, int o, const char *name, const char *v, const char *v2)
 {
-    char a[64], b[64], c[64], d[64], e[64], f[64];
-    size_t off;
+    char a[64], b[64] = "";
+    int n;
+    if (!signal_value_present(v) && !(v2 && signal_value_present(v2))) return o;
+    html_esc(a, sizeof a, signal_carrier_val(v));
+    if (v2) html_esc(b, sizeof b, signal_carrier_val(v2));
+    n = snprintf(dst + o, cap - (size_t)o, "%s%s %s%s%s", o ? " · " : "", name, a, v2 ? "/" : "", b);
+    if (n < 0 || (size_t)n >= cap - (size_t)o) { dst[o] = 0; return o; }   /* whole figures only */
+    return o + n;
+}
+
+/* the extra figures of the signalling reader: one quiet line under the carrier, only what there is */
+static void carrier_metric_html(char *dst, size_t cap, const struct signal_carrier_metric *m, int is_nr)
+{
+    char t[600] = "";
+    int o = 0;
 
     if (!dst || cap == 0) return;
     dst[0] = 0;
     if (!m || !m->valid) return;
-
+    if (is_nr) o = metric_item(t, sizeof t, o, "MIMO", m->mimo, NULL);
+    else       o = metric_item(t, sizeof t, o, "MCS", signal_value_present(m->modulation) ? m->modulation : m->mcs, NULL);
+    o = metric_item(t, sizeof t, o, "L", m->layers, NULL);
     if (is_nr) {
-        const char *ssb = signal_value_present(m->serving_ssb) ? m->serving_ssb : m->ssb;
-        html_esc(a, sizeof a, signal_carrier_val(m->mimo));
-        html_esc(b, sizeof b, signal_carrier_val(m->layers));
-        html_esc(c, sizeof c, signal_carrier_val(m->dl_grants));
-        html_esc(d, sizeof d, signal_carrier_val(m->ul_grants));
-        html_esc(e, sizeof e, signal_carrier_val(m->dl_rb));
-        html_esc(f, sizeof f, signal_carrier_val(m->ul_rb));
-        snprintf(dst, cap,
-                 "<div class='cx'><span>MIMO %s</span><span>L %s</span>"
-                 "<span>G %s/%s</span><span>RB %s/%s</span>",
-                 a, b, c, d, e, f);
-        html_esc(a, sizeof a, signal_carrier_val(m->bler));
-        html_esc(b, sizeof b, signal_carrier_val(ssb));
-        snprintf(dst + strlen(dst), cap - strlen(dst),
-                 "<span>BLER %s</span><span>SSB %s</span></div>", a, b);
+        o = metric_item(t, sizeof t, o, "G", m->dl_grants, m->ul_grants);
+        o = metric_item(t, sizeof t, o, "RB", m->dl_rb, m->ul_rb);
     } else {
-        const char *mod = signal_value_present(m->modulation) ? m->modulation : m->mcs;
-        html_esc(a, sizeof a, signal_carrier_val(mod));
-        html_esc(b, sizeof b, signal_carrier_val(m->layers));
-        html_esc(c, sizeof c, signal_carrier_val(m->grants));
-        html_esc(d, sizeof d, signal_carrier_val(m->rb));
-        html_esc(e, sizeof e, signal_carrier_val(m->bler));
-        snprintf(dst, cap,
-                 "<div class='cx'><span>MCS %s</span><span>L %s</span>"
-                 "<span>G %s</span><span>RB %s</span><span>BLER %s</span></div>",
-                 a, b, c, d, e);
+        o = metric_item(t, sizeof t, o, "G", m->grants, NULL);
+        o = metric_item(t, sizeof t, o, "RB", m->rb, NULL);
     }
-    if (signal_value_present(m->ml1_rsrp) ||
-        signal_value_present(m->ml1_rsrq) ||
-        signal_value_present(m->ml1_sinr)) {
-        html_esc(a, sizeof a, signal_carrier_val(m->ml1_rsrp));
-        html_esc(b, sizeof b, signal_carrier_val(m->ml1_rsrq));
-        html_esc(c, sizeof c, signal_carrier_val(m->ml1_sinr));
-        off = strlen(dst);
-        snprintf(dst + off, cap - off,
-                 "<div class='cx sigsrc'><span>ML1 RSRP %s</span><span>RSRQ %s</span>",
-                 a, b);
-        if (signal_value_present(m->ml1_sinr)) {
-            off = strlen(dst);
-            snprintf(dst + off, cap - off, "<span>SINR %s</span>", c);
-        }
-        off = strlen(dst);
-        snprintf(dst + off, cap - off, "</div>");
+    o = metric_item(t, sizeof t, o, "BLER", m->bler, NULL);
+    if (is_nr) o = metric_item(t, sizeof t, o, "SSB", signal_value_present(m->serving_ssb) ? m->serving_ssb : m->ssb, NULL);
+    o = metric_item(t, sizeof t, o, "ML1 RSRP", m->ml1_rsrp, NULL);
+    o = metric_item(t, sizeof t, o, "ML1 RSRQ", m->ml1_rsrq, NULL);
+    o = metric_item(t, sizeof t, o, "ML1 SINR", m->ml1_sinr, NULL);
+    if (o) snprintf(dst, cap, "<div class='car-x'>%s</div>", t);
+}
+
+/* ---- the carriers of the signal page ----
+ * As the web page's card (luci-app-u60pro, carriers.js): the bandwidth in use in the title, then a line for each: band,
+ * role and bandwidth, RSRP and SINR, four bars.  A carrier the network keeps configured but switched off (state
+ * deactivated, or the -140 dBm floor) stands by: grey, no figures, not in the sum. */
+struct carrier {
+    char band[12], rsrp[12], sinr[12];     /* "": not known */
+    int  mhz;                              /* 0: not known */
+    int  first, standby, hsr;              /* first: the serving cell of its network */
+    const struct signal_carrier_metric *metric;
+};
+static struct carrier g_cars[SIGNAL_MAX_CARRIERS];
+static int g_cars_n;
+
+static void car_add(const char *band, const char *bw, const char *rsrp, const char *sinr, int first, int standby, int hsr,
+                    const struct signal_carrier_metric *metric)
+{
+    struct carrier *c;
+    if (g_cars_n >= SIGNAL_MAX_CARRIERS) return;
+    c = &g_cars[g_cars_n++];
+    memset(c, 0, sizeof *c);
+    snprintf(c->band, sizeof c->band, "%s", band);
+    if (signal_value_present(rsrp) && atof(rsrp) < 0 && atof(rsrp) > -140.0)
+        snprintf(c->rsrp, sizeof c->rsrp, "%.4g", atof(rsrp));
+    if (signal_value_present(sinr)) snprintf(c->sinr, sizeof c->sinr, "%.3g", atof(sinr));
+    c->mhz = bw && atoi(bw) > 0 ? atoi(bw) : 0;
+    c->first = first;
+    c->standby = standby;
+    c->hsr = hsr;
+    c->metric = metric;
+}
+
+/* 3 good, 2 fair, 1 poor, 0 not known: the worse of RSRP and SINR (carriers.js grade) */
+static int car_grade(const struct carrier *c)
+{
+    int a = 0, b = 0;
+    if (c->standby) return 0;
+    if (c->rsrp[0]) { double v = atof(c->rsrp); a = v >= -85 ? 3 : v >= -105 ? 2 : 1; }
+    if (c->sinr[0]) { double v = atof(c->sinr); b = v >= 13 ? 3 : v >= 0 ? 2 : 1; }
+    return !a ? b : !b ? a : a < b ? a : b;
+}
+
+/* how many of the four bars, from RSRP (carriers.js bars) */
+static int car_bars(const struct carrier *c)
+{
+    double v = atof(c->rsrp);
+    return c->standby || !c->rsrp[0] ? 0 : v >= -80 ? 4 : v >= -95 ? 3 : v >= -110 ? 2 : 1;
+}
+
+/* the bars, at the right end of each line of the page just drawn: a part of the page, kept with it */
+static void draw_carriers(void)
+{
+    int x, y, w, h;
+    for (int i = 0; i < g_cars_n && html_view_rect_nth(".car", i, &x, &y, &w, &h); i++) {
+        int grade = car_grade(&g_cars[i]), n = car_bars(&g_cars[i]);
+        unsigned col = grade == 3 ? C_OK : grade == 2 ? C_WARN : C_BAD;
+        for (int k = 0; k < 4; k++)
+            html_view_fill_round_rect(x + w - 22 + k * 6, y + 39 - (6 + k * 4), 4, 6 + k * 4, 1,
+                                      RGB3(k < n ? col : C_TXT), k < n ? 255 : g_cars[i].standby ? 26 : 44);
     }
 }
 
-/* Append one carrier card (band/bw + PCI, then RSRP/SINR colored by quality).
- * A carrier reporting the floor sentinel (RSRP <= -140) is "configured but not
- * active"; its values are grayed out and tagged inactive. */
-static int car_row(char *buf, int o, int cap, const char *band, const char *bw,
-                    const char *arfcn, const char *pci, const char *rsrp, const char *sinr,
-                    int hsr_hint, const struct signal_carrier_metric *metric)
+static int car_row(char *buf, size_t cap, const struct carrier *c, int both)
 {
-    const char *rsrp_show = signal_value_present(rsrp) ? rsrp : "-";
-    const char *sinr_show = signal_value_present(sinr) ? sinr : "-";
-    int has_rsrp;
-    int has_sinr;
-    int n;
-    double rp;
-    double sn;
-    int inactive;
-    const char *rq;
-    const char *sq;
-    const char *tag;
-    /* the high-speed-rail tag: a bullet train seen from the side (rows of 1 px, as the renderer clamps a corner radius to
-     * half the box; windows, the cockpit, the rail below: ui/style.css .chsr-i) and the words */
-    const char *hsr = hsr_hint ? "<span class='chsr'>"
-        "<span class='chsr-i'><i class='w7'></i><i class='w9'></i><i class='w10'></i><i class='w12'></i><i class='w13'></i><i class='w14'></i><i class='w15'></i><i class='w14'></i><b class='k1'></b><b class='k2'></b><b class='k3'></b><b class='k4'></b><u></u></span>"
-        "高铁专网</span>" : "";
-    int is_nr_metric = band && band[0] == 'n';
-    const char *al = is_nr_metric ? "ARFCN" : "EARFCN";
-    char bw_text[20];
-    char extra[768];
+    int nr = c->band[0] == 'n', n;
+    char sub[120], fig[120], extra[700];
 
-    has_rsrp = signal_value_present(rsrp_show);
-    has_sinr = signal_value_present(sinr_show);
-    rp = has_rsrp ? atof(rsrp_show) : -150.0;
-    sn = has_sinr ? atof(sinr_show) : -99.0;
-    inactive = has_rsrp && rp <= -140.0;
-    rq = !has_rsrp || inactive ? "q-off" : rp >= -85 ? "q-good" : rp >= -105 ? "q-mid" : "q-bad";
-    sq = !has_sinr || inactive ? "q-off" : sn >= 13  ? "q-good" : sn >= 0    ? "q-mid" : "q-bad";
-    tag = inactive ? "<span class='coff'>未激活</span>" : "";
-    if (inactive) rsrp_show = sinr_show = "-";   /* the -140 dBm floor is no measurement: the tag says why */
-    carrier_metric_html(extra, sizeof extra, metric, is_nr_metric);
-    if (signal_value_present(bw))
-        snprintf(bw_text, sizeof bw_text, "%sM", bw);
-    else
-        snprintf(bw_text, sizeof bw_text, "-");
-    if (o < 0 || o >= cap - 1) return o < 0 ? 0 : cap - 1;   /* full: nothing more, and never past the end */
-    n = snprintf(buf + o, cap - o,
-        "<div class='ccd%s%s'><span class='cb'>%s</span><span class='cbw'> %s</span>%s%s"
-        "<span class='cinfo'><span class='carfcn'>%s %s</span><span class='cpci'>PCI %s</span></span>"
-        "<div class='cm'><span class='ml'>RSRP</span><span class='%s'>%s</span>"
-        "<span class='ml ml2'>SINR</span><span class='%s'>%s</span></div>%s</div>",
-        inactive ? " off" : "", hsr_hint ? " hsrhint" : "",
-        band, bw_text, tag, hsr,
-        al, (arfcn && arfcn[0]) ? arfcn : "-", (pci && pci[0]) ? pci : "-",
-        rq, rsrp_show, sq, sinr_show,
-        extra);
-    return n < 0 ? o : n >= cap - o ? cap - 1 : o + n;
+    n = snprintf(sub, sizeof sub, "%s%s", !both ? "" : nr ? "5G " : "4G ", c->first ? "主载波" : "辅载波");
+    if (c->mhz) n += snprintf(sub + n, sizeof sub - (size_t)n, " · %d MHz", c->mhz);
+    if (c->hsr) snprintf(sub + n, sizeof sub - (size_t)n, both ? " · 高铁" : " · 高铁专网");   /* (short beside the network) */
+    if (c->standby)      snprintf(fig, sizeof fig, "<div class='car-n one'>待命</div>");
+    else if (!c->rsrp[0] && !c->sinr[0]) snprintf(fig, sizeof fig, "<div class='car-n one'>—</div>");
+    else if (!c->sinr[0]) snprintf(fig, sizeof fig, "<div class='car-n one'>%s dBm</div>", c->rsrp);
+    else snprintf(fig, sizeof fig, "<div class='car-n'>%s%s<div class='car-s'>SINR %s</div></div>",
+                  c->rsrp[0] ? c->rsrp : "—", c->rsrp[0] ? " dBm" : "", c->sinr);
+    carrier_metric_html(extra, sizeof extra, c->metric, nr);
+    n = snprintf(buf, cap, "<div class='car%s'>%s<div class='car-b'>%s</div><div class='car-s'>%s</div>%s</div>",
+                 c->standby ? " idle" : "", fig, c->band, sub, extra);
+    if (n < 0 || (size_t)n >= cap) { buf[0] = 0; return 0; }   /* a whole line or none */
+    return n;
+}
+
+static void carriers_html(char *buf, size_t cap)
+{
+    int nr = 0, lte = 0, sum = 0;
+    size_t o;
+
+    for (int i = 0; i < g_cars_n; i++) {
+        if (g_cars[i].band[0] == 'n') nr = 1; else lte = 1;
+        if (!g_cars[i].standby) sum += g_cars[i].mhz;
+    }
+    o = (size_t)snprintf(buf, cap, "<div class='car-top'>载波");
+    if (!g_cars_n) o += (size_t)snprintf(buf + o, cap - o, "<span>无载波</span>");
+    else if (sum)  o += (size_t)snprintf(buf + o, cap - o, "<span>正在使用 <b>%d MHz</b></span>", sum);
+    o += (size_t)snprintf(buf + o, cap - o, "</div>");
+    for (int i = 0; i < g_cars_n; i++) o += (size_t)car_row(buf + o, cap - o, &g_cars[i], nr && lte);
 }
 
 static int carrier_is_inactive(const char *rsrp)
@@ -5625,7 +5648,7 @@ static int build_kv(struct kv *t, const char *path)
         static char s_last_nrports[64] = "-";
         static char s_last_nrbeam[128] = "-";
         static char s_last_nrvendor[64] = "-";
-        static char s_nrrows[4096], s_lterows[4096], s_carriers[9000], s_nr_block[6000], s_lte_block[5000], s_sigcards[11000], s_gen[8];
+        static char s_carriers[9000], s_sigcards[9800], s_gen[8];
 
     static devui_data_t d;
     static struct signal_bundle sig;
@@ -5757,8 +5780,7 @@ static int build_kv(struct kv *t, const char *path)
         snprintf(s_siggauges + go, sizeof s_siggauges - go, "</div>");
     }
     int show_nr_nas = is_sa;
-    int nr_cc = 0, nr_bw = 0, lte_cc = 0, lte_bw = 0;
-    int nr_show_cc = 0, nr_show_bw = 0, lte_show_cc = 0, lte_show_bw = 0, no = 0, lo = 0;
+    int lte_cc = 0, nr_show_cc = 0, nr_show_bw = 0, lte_show_cc = 0;   /* (the badge counts those standing by too) */
     char rp[12] = "-", pc[12] = "-", ac[16] = "-";
     const char *nr_band = d.nr_band[0] ? d.nr_band : d.band;
 
@@ -6077,17 +6099,15 @@ static int build_kv(struct kv *t, const char *path)
     }
 
     /* NR carriers: PCell from main fields + nrca SCells */
-    s_nrrows[0] = 0;
+    g_cars_n = 0;
     if (show_nr && nr_band[0]) {   /* also without a bandwidth (SA: QMI may give none): "-" then */
         struct signal_carrier_metric *metric;
         int pbw = atoi(d.nr_bw) > 0 ? atoi(d.nr_bw) : 0;
         snprintf(rp, sizeof rp, "%d", d.nr_rsrp); snprintf(pc, sizeof pc, "%d", d.nr_pci);
         snprintf(ac, sizeof ac, "%ld", d.nr_channel);
         metric = signal_pick_carrier_metric(sig.nr_carriers, sig.nr_carrier_n, pc, ac, 1);
-        no = car_row(s_nrrows, no, sizeof s_nrrows, nr_band, pbw ? d.nr_bw : "-", ac, pc, rp, d.nr_snr,
-                     hsr_freq_hint(d.mcc, ac), metric);
+        car_add(nr_band, d.nr_bw, rp, d.nr_snr, 1, carrier_is_inactive(rp), hsr_freq_hint(d.mcc, ac), metric);
         nr_show_cc = 1; nr_show_bw = pbw;
-        if (!carrier_is_inactive(rp)) { nr_cc = 1; nr_bw = pbw; }
     }
     if (show_nr) {
         char nrca[256]; strncpy(nrca, d.nrca, sizeof nrca - 1); nrca[sizeof nrca - 1] = 0;
@@ -6104,17 +6124,14 @@ static int build_kv(struct kv *t, const char *path)
                 struct signal_carrier_metric *metric =
                     signal_pick_carrier_metric(sig.nr_carriers, sig.nr_carrier_n,
                                                nr_pci, nr_ac, 0);
-                no = car_row(s_nrrows, no, sizeof s_nrrows, bn, sbw ? f[5] : "-", nr_ac,
-                             nr_pci, nf > 7 ? f[7] : "-", nf > 9 ? f[9] : "-",
-                             hsr_freq_hint(d.mcc, nr_ac), metric);
+                car_add(bn, f[5], nf > 7 ? f[7] : "-", nf > 9 ? f[9] : "-", 0,
+                        rpv <= -140.0 || (nf > 6 && !strcmp(f[6], "off")), hsr_freq_hint(d.mcc, nr_ac), metric);
                 nr_show_cc++;
                 nr_show_bw += sbw;
-                if (rpv > -140.0) { nr_cc++; nr_bw += sbw; }
             }
         }
     }
     /* LTE carriers: support both legacy 5-field and newer 11-field groups. */
-    s_lterows[0] = 0;
     if (show_lte) {
         char lteca[256]; strncpy(lteca, d.lteca, sizeof lteca - 1); lteca[sizeof lteca - 1] = 0;
         char ltecasig[256]; strncpy(ltecasig, d.ltecasig, sizeof ltecasig - 1); ltecasig[sizeof ltecasig - 1] = 0;
@@ -6149,7 +6166,6 @@ static int build_kv(struct kv *t, const char *path)
             if ((!f_sn || !f_sn[0]) && sig_sn_buf[0]) f_sn = sig_sn_buf;
             /* with a band; the bandwidth may be "-" (the serving cell without one from the service) */
             if (f_band && f_band[0] && strcmp(f_band, "-") && f_bw && (atoi(f_bw) > 0 || !strcmp(f_bw, "-"))) {
-                int lbw = atoi(f_bw) > 0 ? atoi(f_bw) : 0;
                 char bn[12];
                 if (f_band && (f_band[0] == 'B' || f_band[0] == 'b')) snprintf(bn, sizeof bn, "%s", f_band);
                 else snprintf(bn, sizeof bn, "B%s", (f_band && f_band[0]) ? f_band : "-");
@@ -6164,64 +6180,24 @@ static int build_kv(struct kv *t, const char *path)
                     signal_pick_carrier_metric(sig.lte_carriers, sig.lte_carrier_n,
                                                f_pci ? f_pci : "-", f_arfcn ? f_arfcn : "-",
                                                gi == 0);
-                lo = car_row(s_lterows, lo, sizeof s_lterows, bn, f_bw, f_arfcn ? f_arfcn : "-",
-                             f_pci ? f_pci : "-", lr, ls, hsr_freq_hint(d.mcc, f_arfcn),
-                             metric);
+                car_add(bn, f_bw, lr, ls, lte_show_cc == 0,
+                        carrier_is_inactive(lr) || (nf >= 11 && !strcmp(f[6], "off")), hsr_freq_hint(d.mcc, f_arfcn), metric);
                 lte_show_cc++;
-                lte_show_bw += lbw;
-                if (!carrier_is_inactive(lr)) { lte_cc++; lte_bw += lbw; }
+                if (!carrier_is_inactive(lr)) lte_cc++;
             }
         }
     }
-    (void)no; (void)lo; (void)pc; (void)ac;
 
-    /* Display summary includes inactive/configured carriers; generation badge
-     * still uses active carrier stats above. */
-    int total_bw, total_show_bw; const char *cmode;
-    if (is_endc)     { total_bw = nr_bw + lte_bw; total_show_bw = nr_show_bw + lte_show_bw; cmode = "EN-DC"; }
-    else if (is_nsa) { total_bw = nr_bw + lte_bw; total_show_bw = nr_show_bw + lte_show_bw; cmode = "5G NSA"; }
-    else if (is_sa)  { total_bw = nr_bw;          total_show_bw = nr_show_bw;               cmode = "5G SA"; }
-    else if (is_lte) { total_bw = lte_bw;         total_show_bw = lte_show_bw;              cmode = "4G LTE"; }
-    else             { total_bw = 0;              total_show_bw = 0;                         cmode = d.net_type[0] ? d.net_type : "No Service"; }
-    /* " · N MHz" only when a bandwidth is known (SA carriers from the band list have none) */
-    char mhz_all[24] = "", mhz_lte[24] = "";
-    if (total_show_bw > 0) snprintf(mhz_all, sizeof mhz_all, " · %d MHz", total_show_bw);
-    if (lte_show_bw > 0) snprintf(mhz_lte, sizeof mhz_lte, " · %d MHz", lte_show_bw);
-    { char cnt[48];
-      if (lte_show_cc && nr_show_cc) snprintf(cnt, sizeof cnt, "%d LTE + %d NR 载波", lte_show_cc, nr_show_cc);
-      else if (nr_show_cc)           snprintf(cnt, sizeof cnt, "%d NR 载波", nr_show_cc);
-      else if (lte_show_cc)          snprintf(cnt, sizeof cnt, "%d LTE 载波", lte_show_cc);
-      else                 snprintf(cnt, sizeof cnt, "无载波");
-      snprintf(s_carriers, sizeof s_carriers, "<div class='sec'>%s · %s%s</div>%s%s",
-               cmode, cnt, mhz_all, s_nrrows, s_lterows); }
-    const char *hsr_card_cls = d.hsr ? " hsrmode" : "";
-    const char *hsr_mode_note = d.hsr ? "<div class='hsrmode-note'>高铁模式</div>" : "";
-    if ((is_endc || is_nsa) && s_nrrows[0] && s_lterows[0]) {
-        snprintf(s_nr_block, sizeof s_nr_block,
-                 "<div class='card%s'>"
-                 "<div class='title'>%s <span class='sub'>%s</span>"
-                 "<span class='qa'><b>QCI %s</b><br>AMBR %s</span></div>"
-                 "%s"
-                 "<div class='sec'>%s · %d LTE + %d NR 载波%s</div>"
-                 "<div class='ctitle'>NR</div>%s"
-                 "</div>",
-                 hsr_card_cls, s_oper, d.net_type, s_qci, s_ambr, hsr_mode_note,
-                 cmode, lte_show_cc, nr_show_cc, mhz_all, s_nrrows);
-        snprintf(s_lte_block, sizeof s_lte_block,
-                 "<div class='card'><div class='ctitle'>LTE</div>"
-                 "<div class='sec'>%d LTE 载波%s</div>%s</div>",
-                 lte_show_cc, mhz_lte, s_lterows);
-        snprintf(s_sigcards, sizeof s_sigcards, "%s%s", s_nr_block, s_lte_block);
-    } else {
-        snprintf(s_sigcards, sizeof s_sigcards,
-                 "<div class='card%s'>"
-                 "<div class='title'>%s <span class='sub'>%s</span>"
-                 "<span class='qa'><b>QCI %s</b><br>AMBR %s</span></div>"
-                 "%s"
-                 "%s"
-                 "</div>",
-                 hsr_card_cls, s_oper, d.net_type, s_qci, s_ambr, hsr_mode_note, s_carriers);
-    }
+    carriers_html(s_carriers, sizeof s_carriers);
+    snprintf(s_sigcards, sizeof s_sigcards,
+             "<div class='card%s'>"
+             "<div class='title'>%s <span class='sub'>%s</span>"
+             "<span class='qa'><b>QCI %s</b><br>AMBR %s</span></div>"
+             "%s"
+             "%s"
+             "</div>",
+             d.hsr ? " hsrmode" : "", s_oper, d.net_type, s_qci, s_ambr,
+             d.hsr ? "<div class='hsrmode-note'>高铁模式</div>" : "", s_carriers);
 
     /* generation badge: 5GA / 5G+ / 5G / 4G+ / 4G / LTE-A / LTE / 3G */
     int gen_nr_cc = nr_show_cc;
@@ -8568,6 +8544,7 @@ static void render(drm_disp_t *disp, const char *path)
         html_view_bg_copy(disp->fb, g_render_base);
     } else {
         g_page_h = html_view_render_html(html);
+        draw_carriers();
         if (cacheable) {
             memcpy(g_render_html_cache, html, html_len + 1);
             g_render_html_cache_len = html_len;
@@ -8695,6 +8672,7 @@ static int render_page_to_pair_buf(uint16_t *buf, const char *path, const char *
     if (!html) return 0;
     int h = html_view_render_to_scroll(buf, html, scroll);
     html_view_target_begin(buf, scroll);
+    draw_carriers();
     draw_charts();
     draw_dials();
     draw_func_icons();
@@ -8846,6 +8824,7 @@ static void scroll_blit(drm_disp_t *d, int scroll)
      * status bar */
     html_view_target_begin(g_next, scroll);
     html_view_set_clip_top(SBAR_H);
+    draw_carriers();
     draw_charts();
     draw_dials();
     draw_func_icons();

@@ -162,7 +162,7 @@ static inline float clampf01(float v) { return v < 0.f ? 0.f : (v > 1.f ? 1.f : 
 static FT_Library g_ft;
 static FT_Face    g_face;
 
-struct ft_font { int size; int ascent, descent, height; };
+struct ft_font { int size; int ascent, descent, height; bool bold = false; };
 
 /* Rendered glyphs by (pixel size, code point). Loading and rasterizing a glyph
  * through FreeType costs far more than drawing it, and a page uses the same few
@@ -1655,6 +1655,7 @@ public:
     uint_ptr create_font(const font_description &d, const document *, font_metrics *fm) override {
         auto *f = new ft_font();
         f->size = (int)d.size;
+        f->bold = d.weight == 650;   /* 600 and up have always been drawn plain: bold only where a page asks for this */
         FT_Set_Pixel_Sizes(g_face, 0, f->size);
         f->height = (int)(g_face->size->metrics.height >> 6);
         if (f->height <= 0) f->height = f->size;
@@ -1692,7 +1693,7 @@ public:
             const glyph &gl = glyph_get(utf8_next(s), f->size);
             int ox = pen + gl.left, oy = base - gl.top;
             shadow_glyph(gl, ox, oy, color.alpha, t.shadow, cx1, cy1, cx2, cy2);
-            for (int pass = 0; pass < (t.wall ? 2 : 1); pass++)   /* bare on the wallpaper: a weight bolder */
+            for (int pass = 0; pass < (t.wall || f->bold ? 2 : 1); pass++)   /* bare on the wallpaper: a weight bolder */
                 blit_glyph(gl, ox + pass, oy, t.r, t.g, t.b, color.alpha, cx1, cy1, cx2, cy2);
             pen += gl.adv;
         }
