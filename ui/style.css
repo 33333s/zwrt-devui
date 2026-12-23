@@ -53,15 +53,12 @@ body.wp { background: #070c15 url(wallpaper); }
 .th-aurora .slider .sfill, .th-aurora .dots .dot.on, .th-aurora .pin-slots .dot { background: #4ade80; }
 .th-sunset .slider .sfill, .th-sunset .dots .dot.on, .th-sunset .pin-slots .dot { background: #ff9f43; }
 .th-violet .slider .sfill, .th-violet .dots .dot.on, .th-violet .pin-slots .dot { background: #a78bfa; }
-/* generation chip: 5G family in the second accent, 4G/LTE in the first */
-.th-ocean  .chip.g5ga, .th-ocean  .chip.g5p, .th-ocean  .chip.g5, .th-ocean  .gen.g5ga, .th-ocean  .gen.g5p, .th-ocean  .gen.g5 { background: #ff7ac8; }
-.th-aurora .chip.g5ga, .th-aurora .chip.g5p, .th-aurora .chip.g5, .th-aurora .gen.g5ga, .th-aurora .gen.g5p, .th-aurora .gen.g5 { background: #ffc857; }
-.th-sunset .chip.g5ga, .th-sunset .chip.g5p, .th-sunset .chip.g5, .th-sunset .gen.g5ga, .th-sunset .gen.g5p, .th-sunset .gen.g5 { background: #6c8cff; }
-.th-violet .chip.g5ga, .th-violet .chip.g5p, .th-violet .chip.g5, .th-violet .gen.g5ga, .th-violet .gen.g5p, .th-violet .gen.g5 { background: #2dd4bf; }
-.th-ocean  .chip.g4, .th-ocean  .chip.glte, .th-ocean  .gen.g4, .th-ocean  .gen.glte { background: #38d0ff; }
-.th-aurora .chip.g4, .th-aurora .chip.glte, .th-aurora .gen.g4, .th-aurora .gen.glte { background: #4ade80; }
-.th-sunset .chip.g4, .th-sunset .chip.glte, .th-sunset .gen.g4, .th-sunset .gen.glte { background: #ff9f43; }
-.th-violet .chip.g4, .th-violet .chip.glte, .th-violet .gen.g4, .th-violet .gen.glte { background: #a78bfa; }
+/* generation chip: 5G in the accent, 4G / LTE in grey (orange and yellow are for warnings), as on the web page */
+.th-ocean .chip.g5ga, .th-ocean .chip.g5p, .th-ocean .chip.g5, .th-ocean .gen.g5ga, .th-ocean .gen.g5p, .th-ocean .gen.g5 { background: #38d0ff; }
+.th-aurora .chip.g5ga, .th-aurora .chip.g5p, .th-aurora .chip.g5, .th-aurora .gen.g5ga, .th-aurora .gen.g5p, .th-aurora .gen.g5 { background: #4ade80; }
+.th-sunset .chip.g5ga, .th-sunset .chip.g5p, .th-sunset .chip.g5, .th-sunset .gen.g5ga, .th-sunset .gen.g5p, .th-sunset .gen.g5 { background: #ff9f43; }
+.th-violet .chip.g5ga, .th-violet .chip.g5p, .th-violet .chip.g5, .th-violet .gen.g5ga, .th-violet .gen.g5p, .th-violet .gen.g5 { background: #a78bfa; }
+.chip.g4, .chip.glte, .gen.g4, .gen.glte { background: #3a495d; color: #f2f6fa; }
 
 /* ---- status bar: drawn natively over this 26px slot ---- */
 .sbar { height: 26px; line-height: 26px; padding: 0 5px 0 8px; overflow: hidden; font-size: 13px; background: #070c15; }

@@ -6112,6 +6112,11 @@ static int build_kv(struct kv *t, const char *path)
                            e_lte_rrc, e_lte_nas, e_lteta, e_ltemcs, e_ltemod,
                            e_ltegrant, e_lterb, e_ltebler, e_ltepusch, e_ltepucch);
         }
+        /* both signalling switches off: nothing is read, one line instead of cards full of "已关闭"; it opens the switches */
+        if (!g_sig_read && (!SIG_SETTINGS || !g_sig_parse))
+            so = snprintf(s_signalcards, sizeof s_signalcards, "%s",
+                          SIG_SETTINGS ? "<a href='act:openmodal:sig' class='card lockcard'><div class='lc-t'>信令未开启</div></a>"
+                                       : "<div class='card lockcard'><div class='lc-t'>信令未开启</div></div>");
         if (so == 0) {
             snprintf(s_signalcards, sizeof s_signalcards,
                      "<div class='card'><div class='title'>信令信息</div><div class='sec'>当前网络没有可展示的 LTE / NR 信令卡片。</div></div>");
