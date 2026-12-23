@@ -1577,9 +1577,10 @@ class fb_container : public document_container {
         position cl = eff_clip();
         int x1 = std::max(fx, R(cl.left())),  y1 = std::max(fy, R(cl.top()));
         int x2 = std::min(fx + fw, R(cl.right())), y2 = std::min(fy + fh, R(cl.bottom()));
+        const int rm = std::max({ rtl, rtr, rbr, rbl, 0 });   /* between the corners every pixel is covered in full */
         for (int y = y1; y < y2; y++)
             for (int x = x1; x < x2; x++) {
-                float cov = round_cov(x, y, fx, fy, fw, fh, rtl, rtr, rbr, rbl);
+                float cov = x >= fx + rm && x < fx + fw - rm ? 1.f : round_cov(x, y, fx, fy, fw, fh, rtl, rtr, rbr, rbl);
                 if (cov > 0.f) put_px(x, y, c.red, c.green, c.blue, cov_alpha(cov, c.alpha));
             }
     }
@@ -1592,8 +1593,15 @@ class fb_container : public document_container {
         position cl = eff_clip();
         int x1 = std::max(fx, R(cl.left())),  y1 = std::max(fy, R(cl.top()));
         int x2 = std::min(fx + fw, R(cl.right())), y2 = std::min(fy + fh, R(cl.bottom()));
+        /* rows between the top and bottom lines: nothing to draw from the left corners to the right ones (this used to be
+         * worked out pixel by pixel over the whole inside of every card) */
+        const int rm = std::max({ rtl, rtr, rbr, rbl, t });
         for (int y = y1; y < y2; y++)
             for (int x = x1; x < x2; x++) {
+                if (x == fx + rm && x < fx + fw - rm && y >= fy + t && y < fy + fh - t) {
+                    x = std::min(fx + fw - rm, x2) - 1;
+                    continue;
+                }
                 float cov = round_cov(x, y, fx, fy, fw, fh, rtl, rtr, rbr, rbl) *
                             (1.f - round_cov(x, y, fx + t, fy + t, fw - 2 * t, fh - 2 * t, itl, itr, ibr, ibl));
                 if (cov > 0.f) put_px(x, y, c.red, c.green, c.blue, cov_alpha(cov, c.alpha));

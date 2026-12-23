@@ -54,6 +54,8 @@ typedef struct {
     double latency_ms, loss_pct;
 } devui_agg_path_t;
 
+enum { DEVUI_RAT_3G = 1, DEVUI_RAT_4G = 2, DEVUI_RAT_SA = 4, DEVUI_RAT_NSA = 8 };
+
 typedef struct {
     int  valid;
 
@@ -77,6 +79,9 @@ typedef struct {
     char nrca[256], lteca[256], ltecasig[256];
     char wan_status[32];
     char net_select[16];
+    /* plain OpenWrt (u60pro.cell status net_rats, net_rats_all): the radio modes in use and those the modem supports,
+     * DEVUI_RAT_* ORed; 0 when the service does not say */
+    int  net_rats, net_rats_all;
     int  hsr;
     char sa_bands[256], nsa_bands[256], lte_bands[256];
     /* every band the modem supports, where the backend knows ("" otherwise: the largest set seen stands in) */

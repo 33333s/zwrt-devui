@@ -18,6 +18,7 @@
 #include "selfcheck.h"
 #include "psy_path.h"
 #include "panel_policy.h"
+#include "hold_confirm.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -2965,6 +2966,8 @@ static uint32_t g_cmp_sending_until;
  * keyboard layer (0 lower, 1 upper, 2 digits/symbols), and save-in-flight guard */
 static char     g_wf_ssid[64], g_wf_key[68], g_wf_enc[16];
 static int      g_wf_field, g_wf_layer;
+static int      g_wf_show;            /* the password in clear (off each time the page opens) */
+static uint32_t g_wf_peek_until;      /* the character just typed stays readable until then */
 static uint32_t g_wf_saving_until;
 static const char *wifi_enc_norm(const char *e)
 {
@@ -3005,6 +3008,18 @@ static void wifi_edit_load(const devui_data_t *d, const char *enc_override, int 
     g_wf_field = field;
     g_wf_layer = 0;
     g_wf_saving_until = 0;
+    g_wf_show = 0;
+    g_wf_peek_until = 0;
+}
+/* The password as the edit page shows it: in clear, or stars with the character just typed. */
+static void wf_key_shown(char *dst, size_t cap, uint32_t now)
+{
+    size_t n;
+    snprintf(dst, cap, "%s", g_wf_key);
+    n = strlen(dst);
+    if (g_wf_show) return;
+    for (size_t i = 0; i < n; i++)
+        if (i + 1 < n || !g_wf_peek_until || (int32_t)(now - g_wf_peek_until) >= 0) dst[i] = '*';
 }
 /* the SIM page (simpin.html): the digits typed, the PUK kept while the new PIN is typed (stage 1), the SIM
  * state they belong to, and a check under way */
@@ -3030,6 +3045,89 @@ static void sim_entry_clear(void)
     memset(g_sim_entry, 0, sizeof g_sim_entry);
     memset(g_sim_puk, 0, sizeof g_sim_puk);
     g_sim_stage = 0;
+}
+/* The keyboard under a text field, for messages and the Wi-Fi name and password: small letters, capitals, digits with the
+ * usual signs, the rest of ASCII.  `act` names the action its keys send (kb / wfkb), `go` the key at the lower right. */
+enum { KBD_LOWER, KBD_UPPER, KBD_SYM, KBD_SYM2, KBD_LAYERS };
+static const char *const k_kbd_rows[KBD_LAYERS][3] = {
+    { "qwertyuiop", "asdfghjkl", "zxcvbnm" }, { "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM" },
+    { "1234567890", "-/:;()@&\"'", "?!#%*_" }, { "[]{}<>^~`|", "+=\\$", "" } };
+static void html_esc(char *dst, size_t cap, const char *src);
+static int kbd_html(char *buf, size_t cap, const char *act, int layer, const char *go, const char *golab)
+{
+    int o = 0;
+#define KB(cls, k, lab) (o += snprintf(buf + o, cap - o, "<a href='act:%s:%s' class='kk%s'>%s</a>", act, k, cls, lab))
+#define KBR() (o += snprintf(buf + o, cap - o, "<div class='kbr'>"))
+#define KBE() (o += snprintf(buf + o, cap - o, "</div>"))
+    if (layer < 0 || layer >= KBD_LAYERS) layer = 0;
+    for (int r = 0; r < 3; r++) {
+        KBR();
+        if (r == 2) {
+            if (layer < KBD_SYM) KB(layer == KBD_UPPER ? " kw on" : " kw", "shift", "⇧");
+            else KB(" kw", layer == KBD_SYM ? "sym2" : "sym", layer == KBD_SYM ? "#+=" : "123");
+        }
+        for (const char *p = k_kbd_rows[layer][r]; *p; p++) {
+            char a[8], lab[12];
+            snprintf(a, sizeof a, "x%02x", (unsigned char)*p);
+            html_esc(lab, sizeof lab, (char[]){ *p, 0 });
+            KB("", a, lab);
+        }
+        if (r == 2) KB(" kw", "del", "删");
+        KBE();
+    }
+    KBR();
+    KB(" kw", layer >= KBD_SYM ? "abc" : "sym", layer >= KBD_SYM ? "abc" : "123");
+    KB("", "x2c", ",");
+    KB(" ksp", "x20", "空格");
+    KB("", "x2e", ".");
+    KB(" kgo", go, golab);
+    KBE();
+#undef KB
+#undef KBR
+#undef KBE
+    return o;
+}
+/* The keys that change the keyboard; 1 when k was one. */
+static int kbd_layer_key(const char *k, int *layer)
+{
+    if (!strcmp(k, "shift")) *layer = *layer == KBD_UPPER ? KBD_LOWER : KBD_UPPER;
+    else if (!strcmp(k, "sym")) *layer = KBD_SYM;
+    else if (!strcmp(k, "sym2")) *layer = KBD_SYM2;
+    else if (!strcmp(k, "abc")) *layer = KBD_LOWER;
+    else return 0;
+    return 1;
+}
+/* The character of key "xHH", 0 for none.  Keys tapped in a burst are looked up on the keyboard that was on screen: a letter
+ * takes the case that holds by now (shift, or the capital before it, may not be drawn yet). */
+static int kbd_char(const char *k, int layer)
+{
+    int c;
+    if (k[0] != 'x' || !isxdigit((unsigned char)k[1]) || !isxdigit((unsigned char)k[2])) return 0;
+    c = (int)strtol(k + 1, NULL, 16);
+    if (c < 0x20 || c >= 0x7f) return 0;
+    if (isalpha(c)) c = layer == KBD_UPPER ? toupper(c) : tolower(c);
+    return c;
+}
+/* A password has no spaces to break a line at: cut to the width of its field, the last four lines of it. */
+static void wf_key_lines(char *dst, size_t cap, const char *src)
+{
+    const char *line[66];
+    int n = 0, w = 0;
+    size_t o = 0;
+    line[n++] = src;
+    for (const char *p = src; *p && n < 65; p++) {
+        int cw = html_view_text_width_px((char[]){ *p, 0 }, 15);
+        if (w + cw > 144) { line[n++] = p; w = 0; }
+        w += cw;
+    }
+    line[n] = src + strlen(src);
+    dst[0] = 0;
+    for (int i = n > 4 ? n - 4 : 0, first = 1; i < n && o + 32 < cap; i++, first = 0) {
+        char one[66], esc[400];
+        snprintf(one, sizeof one, "%.*s", (int)(line[i + 1] - line[i]), line[i]);
+        html_esc(esc, sizeof esc, one);
+        o += (size_t)snprintf(dst + o, cap - o, "%s%s", !first ? "<br>" : i ? "…" : "", esc);
+    }
 }
 /* a JSON string body (no quotes) */
 static void json_body(char *dst, size_t cap, const char *src)
@@ -3520,13 +3618,18 @@ static void render_charge_boot(drm_disp_t *disp)
     maybe_dump_fb(disp);
 }
 
+#ifdef DEVUI_PLAIN_OPENWRT
+static const char *factory_html(const devui_data_t *d);
+#endif
 static int  g_modal;           /* 0 none, 1 SA, 2 NSA, 3 LTE, 4 signal settings */
 static int  g_segdrag;         /* dragging the segmented control (suppress cell highlight) */
 static char g_toast[48];       /* toast message ("" = hidden) */
 static uint32_t g_toast_until; /* millis the toast hides at */
 static int  g_pwr_confirm;     /* power menu: 0 none, 1 poweroff armed, 2 reboot armed */
 static uint32_t g_pwr_until;   /* millis the armed state auto-resets at */
+#ifndef DEVUI_PLAIN_OPENWRT
 static char g_net_pending[16]; /* optimistic net mode until net_select catches up */
+#endif
 static char g_uni_sa[256], g_uni_nsa[256], g_uni_lte[256];   /* available bands (max seen) */
 static char g_sel_sa[256], g_sel_nsa[256], g_sel_lte[256];   /* selected (to lock) */
 
@@ -3593,6 +3696,87 @@ static void band_summary(char *buf, size_t cap, const char *uni, const char *sel
     }
 }
 
+/* segmented-control cells (shared with the touch handler). */
+#ifdef DEVUI_PLAIN_OPENWRT
+/* The choices the modem supports (u60pro.cell net_rats_all), at most one cell each; a service that does not say has the
+ * three it always had (rats 0: sent by name).  NSA needs its 4G anchor.  "5G" is both kinds of 5G with that anchor, shown
+ * only beside 3G (without 3G it is the automatic one).  The cell lit is what the modem is set to (net_rats); a
+ * mix made in the web interface lights none. */
+typedef struct { const char *id, *lab; int rats; } netmode_t;
+enum { NNETMODES_MAX = 6 };
+static netmode_t g_nm[NNETMODES_MAX];
+static int       g_nm_n;
+static int       g_nm_cur = -1;       /* the cell the modem is set to, -1: none of them */
+static char      g_nm_pend[8];        /* the id asked for and not yet read back, "" for none */
+static uint32_t  g_nm_until;
+
+static int netmode_list(int all, netmode_t *m)
+{
+    enum { G3 = DEVUI_RAT_3G, G4 = DEVUI_RAT_4G, SA = DEVUI_RAT_SA, NSA = DEVUI_RAT_NSA };
+    static const netmode_t k[] = { { "5g", "5G", G4 | SA | NSA }, { "sa", "SA", SA }, { "nsa", "NSA", G4 | NSA },
+                                   { "lte", "4G", G4 }, { "3g", "3G", G3 } };
+    int n = 0;
+    if (!all) {
+        m[n++] = (netmode_t){ "auto", "自动", 0 };
+        m[n++] = (netmode_t){ "nr", "5G", 0 };
+        m[n++] = (netmode_t){ "lte", "4G", 0 };
+        return n;
+    }
+    m[n++] = (netmode_t){ "auto", "自动", all };
+    for (size_t i = 0; i < sizeof k / sizeof k[0]; i++)
+        if ((k[i].rats & all) == k[i].rats && k[i].rats != all) m[n++] = k[i];
+    return n;
+}
+
+static int netmode_find(const char *id)
+{
+    for (int k = 0; k < g_nm_n; k++) if (!strcmp(g_nm[k].id, id)) return k;
+    return -1;
+}
+
+static void netmode_sync(const devui_data_t *d)
+{
+    if (!d->net_rats_all && !d->net_select[0]) return;      /* no word from the modem service: as it was */
+    g_nm_n = netmode_list(d->net_rats_all, g_nm);
+    g_nm_cur = -1;
+    if (d->net_rats_all) {
+        for (int k = 0; k < g_nm_n; k++) if (g_nm[k].rats == d->net_rats) g_nm_cur = k;
+    } else {
+        g_nm_cur = !strcmp(d->net_select, "WL_AND_5G") ? 0 : !strcmp(d->net_select, "Only_5G") ? 1 :
+                   !strcmp(d->net_select, "Only_LTE") ? 2 : -1;
+    }
+    if (g_nm_pend[0] && g_nm_cur >= 0 && !strcmp(g_nm[g_nm_cur].id, g_nm_pend)) g_nm_pend[0] = 0;
+}
+
+/* Ask for a mode: one at a time, and not the one that is set. */
+static void netmode_pick(const char *id, uint32_t now)
+{
+    char params[48] = "";
+    int k = netmode_find(id), o = 0;
+    if (k < 0 || g_nm_pend[0] || k == g_nm_cur) return;
+    if (!g_nm[k].rats || !strcmp(id, "auto")) snprintf(params, sizeof params, "{\"mode\":\"%s\"}", id);
+    else {
+        static const struct { int bit; const char *n; } r[] = {
+            { DEVUI_RAT_3G, "3g" }, { DEVUI_RAT_4G, "4g" }, { DEVUI_RAT_SA, "sa" }, { DEVUI_RAT_NSA, "nsa" } };
+        o = snprintf(params, sizeof params, "{\"rats\":\"");
+        for (int i = 0, first = 1; i < 4; i++)
+            if (g_nm[k].rats & r[i].bit) { o += snprintf(params + o, sizeof params - o, "%s%s", first ? "" : ",", r[i].n); first = 0; }
+        snprintf(params + o, sizeof params - o, "\"}");
+    }
+    datad_control_async("network.set_mode", params, NULL);
+    snprintf(g_nm_pend, sizeof g_nm_pend, "%s", id);
+    g_nm_until = now + 25000;
+}
+
+/* A choice the modem has not taken over in time: the page goes back to what it is set to.  1 when that happened. */
+static int netmode_expired(uint32_t now)
+{
+    if (!g_nm_pend[0] || (int32_t)(now - g_nm_until) < 0) return 0;
+    g_nm_pend[0] = 0;
+    return 1;
+}
+static int netmode_count(void) { return g_nm_n; }
+#else
 static void net_mode_apply(const char *mode)
 {
     char params[64], cmd[160];
@@ -3602,24 +3786,17 @@ static void net_mode_apply(const char *mode)
              "ubus call zte_nwinfo_api nwinfo_set_netselect '{\"net_select\":\"%s\"}' >/dev/null 2>&1", mode);
     datad_control_async("network.set_mode", params, cmd);
 }
-
-/* segmented-control cells (shared with the touch handler). */
-#ifdef DEVUI_PLAIN_OPENWRT
-/* the modem service of plain OpenWrt selects automatic, 5G or 4G (no separate NSA choice) */
-#define NNETMODES 3
-static const struct { const char *v, *lab; } g_netmodes[NNETMODES] = {
-    { "WL_AND_5G", "自动" }, { "Only_5G", "5G" }, { "Only_LTE", "4G" } };
-#else
 #define NNETMODES 4
 static const struct { const char *v, *lab; } g_netmodes[NNETMODES] = {
     { "WL_AND_5G", "自动" }, { "Only_5G", "5G SA" },
     { "LTE_AND_5G", "5G NSA" }, { "Only_LTE", "4G" } };
-#endif
 /* The TopFlow firmware names its automatic mode 4G_AND_5G. */
 static const char *netmode_value(int k)
 {
     return k == 0 && dev_is_tf() ? "4G_AND_5G" : g_netmodes[k].v;
 }
+static int netmode_count(void) { return NNETMODES; }
+#endif
 static const struct { int ms; const char *lab; } g_autooffs[6] = {
     { 0, "关" }, { 30000, "30秒" }, { 60000, "1分" },
     { 120000, "2分" }, { 300000, "5分" }, { 600000, "10分" } };
@@ -6028,6 +6205,7 @@ static int build_kv(struct kv *t, const char *path)
     /* ---- band lock: universe grows to the largest set seen; selection mirrors
      * the live lock unless the user is editing in the modal ---- */
     static char s_netseg[640], s_cursa[300], s_curnsa[300], s_curlte[300], s_toast[120], s_celllock[400];
+    const char *s_netst;
     if (band_count(d.sa_bands)  >= band_count(g_uni_sa))  snprintf(g_uni_sa,  sizeof g_uni_sa,  "%s", d.sa_bands);
     if (band_count(d.nsa_bands) >= band_count(g_uni_nsa)) snprintf(g_uni_nsa, sizeof g_uni_nsa, "%s", d.nsa_bands);
     if (band_count(d.lte_bands) >= band_count(g_uni_lte)) snprintf(g_uni_lte, sizeof g_uni_lte, "%s", d.lte_bands);
@@ -6052,6 +6230,21 @@ static int build_kv(struct kv *t, const char *path)
                  g_cl_pending ? "解锁中" : d.cell_lock, g_cl_pending ? "off" : "on");
     else
         s_celllock[0] = 0;
+    s_netst = "";
+#ifdef DEVUI_PLAIN_OPENWRT
+    {   /* the choices the modem supports; the one asked for is lit, with 切换中 beside the title, until it is read back */
+        netmode_sync(&d);
+        int on = g_nm_pend[0] ? netmode_find(g_nm_pend) : g_nm_cur;
+        if (g_segdrag == 1) on = -1;
+        if (g_nm_pend[0]) s_netst = "切换中";
+        int o = snprintf(s_netseg, sizeof s_netseg, "<div id='netseg' class='seg seg%d'>", g_nm_n);
+        for (int k = 0; k < g_nm_n; k++)
+            o += snprintf(s_netseg + o, sizeof s_netseg - o, "<a href='act:net:%s' class='segc%s'>%s</a>",
+                          g_nm[k].id, k == on ? " seg-on" : "", g_nm[k].lab);
+        snprintf(s_netseg + o, sizeof s_netseg - o, "</div>");
+        if (!g_nm_n) snprintf(s_netseg, sizeof s_netseg, "<div class='srow'><span class='muted'>基带未就绪</span></div>");
+    }
+#else
     {   /* segmented control: highlight current mode (pending overrides until it applies) */
         if (g_net_pending[0] && !strcmp(g_net_pending, d.net_select)) g_net_pending[0] = 0;
         const char *cur = g_net_pending[0] ? g_net_pending : d.net_select;
@@ -6064,6 +6257,7 @@ static int build_kv(struct kv *t, const char *path)
                           netmode_value(k), k == hl ? " seg-on" : "", g_netmodes[k].lab);
         snprintf(s_netseg + o, sizeof s_netseg - o, "</div>");
     }
+#endif
     s_toast[0] = 0;
     if (g_toast[0]) snprintf(s_toast, sizeof s_toast, "<div class='toast'>%s</div>", g_toast);
 
@@ -6693,7 +6887,7 @@ static int build_kv(struct kv *t, const char *path)
     static char s_cmpnum[64], s_cmptext[1100], s_kbd[4200], s_smsnew[160];
     /* today's traffic beside this month's, in the same card (u60pro-cell r38); a service without it: the card as before */
     static char s_factcls[8], s_todayfact[160];
-    static char s_wifiedit[640], s_wfencseg[512], s_wfssid[320], s_wfkey[448], s_wfkbd[4200];
+    static char s_wifiedit[640], s_wfencseg[512], s_wfssid[320], s_wfkey[700], s_wfkbd[4200];
     snprintf(s_usedlab, sizeof s_usedlab, "本次已用");
     s_factcls[0] = s_todayfact[0] = 0;
     s_simhint[0] = s_simtitle[0] = s_simdots[0] = s_simmsg[0] = s_simpad[0] = 0;
@@ -6794,29 +6988,7 @@ static int build_kv(struct kv *t, const char *path)
             }
             ROWS(); KEY(" kn2", "next", "下一步"); ROWE();
         } else {
-            static const char *lw[3][3] = { { "qwertyuiop", "asdfghjkl", "zxcvbnm" },
-                                            { "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM" },
-                                            { "1234567890", "-/:;()@&\"'", "?!#%*+=_" } };
-            const char *const *rows = lw[g_cmp_layer];
-            for (int r = 0; r < 3; r++) {
-                ROWS();
-                if (r == 2 && g_cmp_layer < 2) KEY(g_cmp_layer ? " kw on" : " kw", "shift", "⇧");
-                for (const char *p = rows[r]; *p; p++) {
-                    char a[8], lab[12];
-                    snprintf(a, sizeof a, "x%02x", (unsigned char)*p);
-                    html_esc(lab, sizeof lab, (char[]){ *p, 0 });
-                    KEY("", a, lab);
-                }
-                if (r == 2) KEY(" kw", "del", "删");
-                ROWE();
-            }
-            ROWS();
-            KEY(" kw", g_cmp_layer == 2 ? "abc" : "sym", g_cmp_layer == 2 ? "abc" : "123");
-            KEY("", "x2c", ",");
-            KEY(" ksp", "x20", "空格");
-            KEY("", "x2e", ".");
-            KEY(" kgo", "send", now_ms < g_cmp_sending_until ? "发送中" : "发送");
-            ROWE();
+            o += kbd_html(s_kbd + o, sizeof s_kbd - o, "kb", g_cmp_layer, "send", now_ms < g_cmp_sending_until ? "发送中" : "发送");
         }
 #undef KEY
 #undef ROWS
@@ -6854,39 +7026,13 @@ static int build_kv(struct kv *t, const char *path)
         } else if (!g_wf_key[0]) {
             snprintf(s_wfkey, sizeof s_wfkey, "%s<span class='cmpph'>请输入密码</span>", g_wf_field == 1 ? caret : "");
         } else {
-            html_esc(esc, sizeof esc, g_wf_key);
-            snprintf(s_wfkey, sizeof s_wfkey, "%s%s", esc, g_wf_field == 1 ? caret : "");
+            char shown[sizeof g_wf_key];
+            wf_key_shown(shown, sizeof shown, now_ms);
+            wf_key_lines(s_wfkey, sizeof s_wfkey, shown);
+            if (g_wf_field == 1) { size_t l = strlen(s_wfkey); snprintf(s_wfkey + l, sizeof s_wfkey - l, "%s", caret); }
         }
         o = snprintf(s_wfkbd, sizeof s_wfkbd, "<div class='kbd'>");
-#define WFKEY(cls, act, lab) (o += snprintf(s_wfkbd + o, sizeof s_wfkbd - o, "<a href='act:wfkb:%s' class='kk%s'>%s</a>", act, cls, lab))
-#define WFR() (o += snprintf(s_wfkbd + o, sizeof s_wfkbd - o, "<div class='kbr'>"))
-#define WFE() (o += snprintf(s_wfkbd + o, sizeof s_wfkbd - o, "</div>"))
-        static const char *wflw[3][3] = { { "qwertyuiop", "asdfghjkl", "zxcvbnm" },
-                                          { "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM" },
-                                          { "1234567890", "-/:;()@&\"'", "?!#%*+=_" } };
-        const char *const *rows = wflw[g_wf_layer];
-        for (int r = 0; r < 3; r++) {
-            WFR();
-            if (r == 2 && g_wf_layer < 2) WFKEY(g_wf_layer ? " kw on" : " kw", "shift", "⇧");
-            for (const char *p = rows[r]; *p; p++) {
-                char a[8], lab[12];
-                snprintf(a, sizeof a, "x%02x", (unsigned char)*p);
-                html_esc(lab, sizeof lab, (char[]){ *p, 0 });
-                WFKEY("", a, lab);
-            }
-            if (r == 2) WFKEY(" kw", "del", "删");
-            WFE();
-        }
-        WFR();
-        WFKEY(" kw", g_wf_layer == 2 ? "abc" : "sym", g_wf_layer == 2 ? "abc" : "123");
-        WFKEY("", "x2c", ",");
-        WFKEY(" ksp", "x20", "空格");
-        WFKEY("", "x2e", ".");
-        WFKEY(" kgo", "save", now_ms < g_wf_saving_until ? "保存中" : "保存");
-        WFE();
-#undef WFKEY
-#undef WFR
-#undef WFE
+        o += kbd_html(s_wfkbd + o, sizeof s_wfkbd - o, "wfkb", g_wf_layer, "save", now_ms < g_wf_saving_until ? "保存中" : "保存");
         snprintf(s_wfkbd + o, sizeof s_wfkbd - o, "</div>");
     }
 #endif
@@ -6947,6 +7093,15 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "WFKEYCLS", "" };
 #endif
     t[i++] = (struct kv){ "WFKBD", s_wfkbd };
+#ifdef DEVUI_PLAIN_OPENWRT
+    t[i++] = (struct kv){ "WFEYE", g_wf_show ? "隐藏" : "显示" };
+    t[i++] = (struct kv){ "FACTORYROW", "<a href=\"act:sub:factory.html\" class=\"card resetbtn2\">恢复出厂设置</a>" };
+    t[i++] = (struct kv){ "FACTORY", factory_html(&d) };
+#else
+    t[i++] = (struct kv){ "WFEYE", "" };
+    t[i++] = (struct kv){ "FACTORYROW", "" };   /* the vendor firmware has its own reset; none is offered here */
+    t[i++] = (struct kv){ "FACTORY", "" };
+#endif
     t[i++] = (struct kv){ "SMSNEW", s_smsnew };
     t[i++] = (struct kv){ "SMSTAG", s_smsnew[0] ? "" : "仅查看" };
 #ifdef DEVUI_PLAIN_OPENWRT
@@ -7013,6 +7168,7 @@ static int build_kv(struct kv *t, const char *path)
         t[i++] = (struct kv){ "BATPWR", "" };
         t[i++] = (struct kv){ "BATPWRLBL", "" };
     }
+    t[i++] = (struct kv){ "NETST", s_netst };
     t[i++] = (struct kv){ "NETSEG", s_netseg };   t[i++] = (struct kv){ "TOAST", s_toast };
 #ifdef DEVUI_PLAIN_OPENWRT
     {
@@ -8741,10 +8897,13 @@ static int seg_arm_at(int x, int y, int *which, int *n, int *bx, int *by, int *b
     };
     for (size_t i = 0; i < sizeof segs / sizeof segs[0]; i++) {
         if (segs[i].which >= SEG_ST_SRC && speedtest_locked()) continue;
+#ifdef DEVUI_PLAIN_OPENWRT
+        if (segs[i].which == 1 && (g_nm_pend[0] || !g_nm_n)) continue;      /* a change is on its way */
+#endif
         if (!html_view_rect(segs[i].sel, bx, by, bw, bh)) continue;
         if (x < *bx || x >= *bx + *bw || y < *by - 4 || y >= *by + *bh + 4) continue;
         *which = segs[i].which;
-        if (*which == 1) *n = NNETMODES;
+        if (*which == 1) *n = netmode_count();
         else if (*which == 2) *n = 6;
         else if (*which == 3) *n = 5;
         else (void)speedtest_seg_opts(*which, n);
@@ -9049,6 +9208,235 @@ static void screen_on_ext(drm_disp_t *d, devui_ext_t *ext)
     als_sync();
 }
 
+#ifdef DEVUI_PLAIN_OPENWRT
+/* the SIM keypad */
+static void sim_key(const char *k, uint32_t now)
+{
+    size_t n = strlen(g_sim_entry);
+    int puk = !strcmp(g_sim_seen, "puk");
+    if (now < g_sim_busy_until) { /* a check under way */ }
+    else if (!strcmp(k, "del")) { if (n) g_sim_entry[n - 1] = 0; }
+    else if (!strcmp(k, "ok")) {
+        char params[96];
+        if (puk && !g_sim_stage) {
+            if (n == 8) { memcpy(g_sim_puk, g_sim_entry, sizeof g_sim_puk); memset(g_sim_entry, 0, sizeof g_sim_entry); g_sim_stage = 1; }
+            else { snprintf(g_toast, sizeof g_toast, "PUK 是 8 位数字"); g_toast_until = now + 1600; }
+        } else if (n < 4) {
+            snprintf(g_toast, sizeof g_toast, "PIN 是 4 到 8 位数字"); g_toast_until = now + 1600;
+        } else {
+            if (puk) snprintf(params, sizeof params, "{\"puk\":\"%s\",\"pin\":\"%s\"}", g_sim_puk, g_sim_entry);
+            else     snprintf(params, sizeof params, "{\"pin\":\"%s\"}", g_sim_entry);
+            datad_control_async(puk ? "sim.unblock" : "sim.verify_pin", params, NULL);
+            memset(params, 0, sizeof params);
+            sim_entry_clear();
+            g_sim_busy_until = now + 32000;
+        }
+    } else if (k[0] >= '0' && k[0] <= '9' && !k[1] && n < 8) g_sim_entry[n] = k[0];
+}
+
+/* the keyboard of a new message */
+static void cmp_key(const char *k, uint32_t now)
+{
+    char *f = g_cmp_field ? g_cmp_text : g_cmp_num;
+    size_t cap = g_cmp_field ? sizeof g_cmp_text : sizeof g_cmp_num, n = strlen(f);
+    if (now < g_cmp_sending_until) { /* sending */ }
+    else if (!strcmp(k, "del")) {
+        while (n && ((unsigned char)f[n - 1] & 0xC0) == 0x80) n--;   /* a whole character */
+        if (n) f[n - 1] = 0; else f[0] = 0;
+    }
+    else if (kbd_layer_key(k, &g_cmp_layer)) { }
+    else if (!strcmp(k, "next")) g_cmp_field = 1;
+    else if (!strcmp(k, "send")) {
+        if (!g_cmp_num[0]) { g_cmp_field = 0; snprintf(g_toast, sizeof g_toast, "请输入号码"); g_toast_until = now + 1600; }
+        else if (!g_cmp_text[0]) { g_cmp_field = 1; snprintf(g_toast, sizeof g_toast, "请输入内容"); g_toast_until = now + 1600; }
+        else {
+            char num[64], txt[1400], params[1500];
+            json_body(num, sizeof num, g_cmp_num);
+            json_body(txt, sizeof txt, g_cmp_text);
+            snprintf(params, sizeof params, "{\"number\":\"%s\",\"text\":\"%s\"}", num, txt);
+            datad_control_async("sms.send", params, NULL);
+            g_cmp_sending_until = now + 32000;
+        }
+    } else if (kbd_char(k, g_cmp_layer) && n + 1 < cap) {
+        int c = kbd_char(k, g_cmp_layer);
+        if (g_cmp_field == 0 ? (isdigit(c) || c == '+') : (c >= 0x20 && c < 0x7f)) {
+            f[n] = (char)c; f[n + 1] = 0;
+            if (g_cmp_layer == 1) g_cmp_layer = 0;   /* a capital for one letter */
+        }
+    }
+}
+
+/* the keyboard of the Wi-Fi name and password */
+static void wf_key(const char *k, uint32_t now)
+{
+    int is_key = g_wf_field == 1 && strcmp(g_wf_enc, "none") != 0;
+    char *f = is_key ? g_wf_key : g_wf_ssid;
+    size_t max_len = is_key ? 63 : 32;
+    size_t n = strlen(f);
+    if (now < g_wf_saving_until) { /* saving */ }
+    else if (!strcmp(k, "del")) {
+        while (n && ((unsigned char)f[n - 1] & 0xC0) == 0x80) n--;
+        if (n) f[n - 1] = 0; else f[0] = 0;
+    }
+    else if (kbd_layer_key(k, &g_wf_layer)) { }
+    else if (!strcmp(k, "save")) {
+        size_t sn = strlen(g_wf_ssid), kn = strlen(g_wf_key);
+        const char *enc = wifi_enc_norm(g_wf_enc);
+        if (!sn) { g_wf_field = 0; snprintf(g_toast, sizeof g_toast, "请输入名称"); g_toast_until = now + 1800; }
+        else if (sn > 32) { g_wf_field = 0; snprintf(g_toast, sizeof g_toast, "名称不能超过 32 字节"); g_toast_until = now + 1800; }
+        else if (strcmp(enc, "none") && (kn < 8 || kn > 63)) {
+            g_wf_field = 1; snprintf(g_toast, sizeof g_toast, "密码需 8-63 位字符"); g_toast_until = now + 1800;
+        } else {
+            char es[128], ek[256], params[512];
+            json_body(es, sizeof es, g_wf_ssid);
+            if (!strcmp(enc, "none")) {
+                snprintf(params, sizeof params, "{\"ssid\":\"%s\",\"encryption\":\"none\"}", es);
+            } else {
+                json_body(ek, sizeof ek, g_wf_key);
+                snprintf(params, sizeof params, "{\"ssid\":\"%s\",\"encryption\":\"%s\",\"key\":\"%s\"}", es, enc, ek);
+            }
+            datad_control_async("wifi.config.set", params, NULL);
+            g_wf_saving_until = now + 15000;
+            snprintf(g_toast, sizeof g_toast, "正在保存，已连设备会断开");
+            g_toast_until = now + 2500;
+        }
+    } else if (kbd_char(k, g_wf_layer) && n < max_len) {
+        f[n] = (char)kbd_char(k, g_wf_layer); f[n + 1] = 0;
+        if (g_wf_layer == KBD_UPPER) g_wf_layer = KBD_LOWER;
+        if (is_key) g_wf_peek_until = (now + 1200) | 1;
+    }
+}
+
+/* A tap on a key of a typing page (act: what the page says is under the finger): 1 when it was one. */
+static int key_act(const char *act, uint32_t now)
+{
+    if (!strncmp(act, "act:kb:", 7)) cmp_key(act + 7, now);
+    else if (!strncmp(act, "act:wfkb:", 9)) wf_key(act + 9, now);
+    else if (!strncmp(act, "act:spin:", 9)) sim_key(act + 9, now);
+    else return 0;
+    return 1;
+}
+
+/* Keys tapped while a frame was drawn wait in the queue; only the newest tap of a queue counts elsewhere, which lost letters of
+ * a quick word.  Here each one is typed, in order, and the page is drawn once after the last.  The page is drawn in between
+ * only when a key puts other keys on screen (letters <-> signs, the next field).  Stops at a tap that is not a key (left
+ * queued) and returns how many were typed. */
+static int keys_drain(drm_disp_t *disp, touch_input_t *touch, uint32_t now)
+{
+    int n = 0;
+    if (strcmp(g_subpage, "wifiedit.html") && strcmp(g_subpage, "smsnew.html") && strcmp(g_subpage, "simpin.html")) return 0;
+    while (touch->tapq_head != touch->tapq_tail) {
+        int tx = touch->tapq_x[touch->tapq_head], ty = touch->tapq_y[touch->tapq_head];
+        int l0 = g_wf_layer >= KBD_SYM ? g_wf_layer : 0, m0 = g_cmp_layer >= KBD_SYM ? g_cmp_layer : 0, f0 = g_cmp_field;
+        if (!key_act(html_view_click((float)tx, (float)ty), now)) break;
+        touch_input_drop_replayed_release(touch, 1);
+        n++;
+        if (l0 != (g_wf_layer >= KBD_SYM ? g_wf_layer : 0) || m0 != (g_cmp_layer >= KBD_SYM ? g_cmp_layer : 0) || f0 != g_cmp_field)
+            render(disp, active_page_path());
+    }
+    return n;
+}
+
+/* ---- factory reset (factory.html) ---- */
+static hold_confirm_t g_fr;
+
+static const char *factory_refusal(const char *code)
+{
+    static const struct { const char *code, *zh; } k[] = {
+        { "update", "正在更新固件，稍后再试" }, { "confirm", "新固件尚未确认，稍后再试" }, { "trial", "新固件试运行中，稍后再试" },
+        { "efs", "正在写入基带数据，稍后再试" }, { "slot", "启动分区状态不明，未执行" }, { "memory", "内存不足，未执行" },
+        { "busy", "系统正忙，稍后再试" } };
+    for (size_t i = 0; i < sizeof k / sizeof k[0]; i++) if (!strcmp(code, k[i].code)) return k[i].zh;
+    return "恢复出厂未执行";
+}
+
+/* Why it cannot be done now, NULL when it can.  The hardware service checks the firmware side again by itself. */
+static const char *factory_blocked(const devui_data_t *d)
+{
+    if (!d->valid) return "正在读取设备状态";
+    if (!strcmp(d->ota_state, "downloading") || !strcmp(d->ota_state, "installing") || !strcmp(d->ota_state, "rebooting"))
+        return "正在更新固件，暂不可用";
+    if (d->ota_pending[0]) return "更新待重启，暂不可用";
+    if (d->bat_percent < 20 && !d->charger_connect) return "电量低于 20%，请先充电";
+    return NULL;
+}
+
+/* The page's body.  The buttons of the last step lie above the place that was held. */
+static const char *factory_html(const devui_data_t *d)
+{
+    static char b[900];
+    const char *no = factory_blocked(d);
+    if (g_fr.st >= HC_SENT)
+        snprintf(b, sizeof b, "<div class=\"card frcard\"><div class=\"frbig\">正在恢复出厂设置</div><div class=\"muted\">设备即将重启，请勿断电</div></div>");
+    else if (g_fr.st == HC_CONFIRM)
+        snprintf(b, sizeof b, "<div class=\"card frcard\"><div class=\"frbig\">确定恢复出厂设置？</div>"
+                 "<div class=\"frbtns\"><a href=\"act:frno\" class=\"frb\">取消</a><a href=\"act:fryes\" class=\"frb frgo\">确定清除</a></div></div>");
+    else {
+        int p = hc_percent(&g_fr) / 2 * 2, left = (int)((HC_HOLD_MS - g_fr.held + 999) / 1000);
+        char lab[48];
+        if (g_fr.st == HC_LIFT) snprintf(lab, sizeof lab, "松开手指");
+        else if (g_fr.st == HC_HOLD) snprintf(lab, sizeof lab, "继续按住 %d 秒", left);
+        else snprintf(lab, sizeof lab, "按住 %d 秒", HC_HOLD_MS / 1000);
+        snprintf(b, sizeof b, "<div class=\"card frcard\"><div class=\"frbig\">清除全部设置</div>"
+                 "<div class=\"muted\">Wi-Fi 与登录密码、已装插件都会清除</div></div>"
+                 "<div class=\"frgap\"></div>");
+        size_t o = strlen(b);
+        if (no) snprintf(b + o, sizeof b - o, "<div class=\"frhold off\">%s</div>", no);
+        else snprintf(b + o, sizeof b - o, "<div id=\"frhold\" class=\"frhold%s\">%s</div><div class=\"frtrack\"><div class=\"frfill\" style=\"width:%d%%\"></div></div>",
+                      g_fr.st == HC_IDLE ? "" : " on", lab, p);
+    }
+    return b;
+}
+
+/* The factory page has the touch screen to itself: no page swipe, no sheet, no scroll.  Taps come from the stroke queue, so a
+ * quick one is not missed and a touch in the middle of a hold (the loop was busy) is seen. */
+static void factory_touch(touch_input_t *touch, int x, int y, int pressed, int prev, uint32_t now, int *need_render)
+{
+    static devui_data_t d;
+    int bx, by, bw, bh, sx, sy, ex, ey, st = g_fr.st, pc = hc_percent(&g_fr);
+    const char *no = data_refresh(&d) ? factory_blocked(&d) : "";
+    if (no) {
+        if (hc_cancel(&g_fr)) { snprintf(g_toast, sizeof g_toast, "已取消"); g_toast_until = now + 1600; *need_render = 1; }
+    }
+    if (g_fr.st == HC_HOLD || g_fr.st == HC_LIFT) {
+        int inside = html_view_rect("#frhold", &bx, &by, &bw, &bh) && x >= bx && x < bx + bw && y >= by && y < by + bh;
+        if (touch_input_take_stroke(touch, &sx, &sy, &ex, &ey) && !(g_fr.st == HC_LIFT && !pressed)) hc_cancel(&g_fr);
+        else hc_finger(&g_fr, pressed, inside, now);
+        touch->tapq_head = touch->tapq_tail; touch->strokeq_head = touch->strokeq_tail;
+    } else if (pressed && !prev && g_fr.st == HC_IDLE && !no &&
+               html_view_rect("#frhold", &bx, &by, &bw, &bh) && x >= bx && x < bx + bw && y >= by && y < by + bh) {
+        touch->tapq_head = touch->tapq_tail; touch->strokeq_head = touch->strokeq_tail;
+        hc_press(&g_fr, now);
+    } else {
+        while (touch_input_take_stroke(touch, &sx, &sy, &ex, &ey)) {
+            const char *act;
+            if ((ex - sx) * (ex - sx) + (ey - sy) * (ey - sy) > 14 * 14) {
+                if (g_fr.st == HC_IDLE && sx <= BACK_EDGE_PX && ex - sx > 60) { subpage_close(); *need_render = 1; break; }
+                continue;
+            }
+            act = tap_action(sx, sy);
+            if (!strcmp(act, "act:fryes")) {
+                if (hc_confirm(&g_fr, now)) datad_control_async("device.factory_reset", NULL, NULL);
+            } else if (!strcmp(act, "act:frno")) hc_cancel(&g_fr);
+            else if (!strcmp(act, "act:backfunc") && g_fr.st < HC_SENT) { hc_cancel(&g_fr); subpage_close(); *need_render = 1; break; }
+        }
+        touch->tapq_head = touch->tapq_tail;
+    }
+    if (g_fr.st != st || hc_percent(&g_fr) / 2 != pc / 2) *need_render = 1;
+}
+
+/* Every loop.  live: the page is in front, unlocked, lit, nothing over it; else a hold or a question stops. */
+static void factory_tick(int live, uint32_t now, int *need_render)
+{
+    int st;
+    if (!live && hc_cancel(&g_fr)) *need_render = 1;
+    st = hc_tick(&g_fr, now);
+    if (!st) return;
+    if (st != HC_CONFIRM) { snprintf(g_toast, sizeof g_toast, "恢复出厂未执行"); g_toast_until = now + 3000; }
+    *need_render = 1;
+}
+#endif
+
 int main(void)
 {
     signal(SIGINT, on_sig);
@@ -9329,7 +9717,7 @@ int main(void)
                 } else if (!strcmp(ra, "wifi.config.set")) {
                     g_wf_saving_until = 0;
                     if (rok) {
-                        snprintf(g_toast, sizeof g_toast, "已保存");
+                        snprintf(g_toast, sizeof g_toast, "已保存，设备需重新连接");
                         if (!strcmp(g_subpage, "wifiedit.html")) {
                             subpage_open("wifi.html");
                             invalidate_render_html_cache();
@@ -9337,6 +9725,15 @@ int main(void)
                     } else {
                         wifi_err_zh(g_toast, sizeof g_toast, re, "保存失败");
                     }
+                } else if (!strcmp(ra, "network.set_mode")) {
+                    g_nm_pend[0] = 0;
+                    snprintf(g_toast, sizeof g_toast, "切换失败");
+                } else if (!strcmp(ra, "nfc.set")) {
+                    g_nfc_pending = -1;
+                    snprintf(g_toast, sizeof g_toast, "NFC 切换失败");
+                } else if (!strcmp(ra, "device.factory_reset")) {
+                    hc_answer(&g_fr, rok, now);
+                    snprintf(g_toast, sizeof g_toast, "%s", rok ? "即将重启" : factory_refusal(re));
                 } else if (!strcmp(ra, "wifi.set_module") || !strcmp(ra, "wifi.radio.set")) {
                     g_wifi_hold_until = 0;
                     wifi_err_zh(g_toast, sizeof g_toast, re, "切换失败");
@@ -9552,6 +9949,12 @@ int main(void)
                     g_pin_entry[0] = 0; g_lock_err = 0; g_lock_state = 0; need_render = 1;
                 }
             }
+#ifdef DEVUI_PLAIN_OPENWRT
+        } else if (!menu && !(ext_ok && devui_ext_active(&ext)) && !sms_dialog_visible() && !modal_visible() && !strcmp(g_subpage, "factory.html")) {
+            factory_touch(&touch, x, y, pressed, prev_press, now, &need_render);
+            dragging = 0; drag_dir = 0; scroll_dir = 0; sliding = 0; segging = 0; armed = 0;
+            scroll_inertia = 0; scroll_track_valid = 0; scroll_v = 0.0f;
+#endif
         } else if (ext_ok && devui_ext_active(&ext)) {
             if (!pressed) {
                 int sx, sy, ex, ey;
@@ -9666,6 +10069,15 @@ int main(void)
             }
         } else {
             int maxs = g_page_h > H ? g_page_h - H : 0;
+#ifdef DEVUI_PLAIN_OPENWRT
+            if (!menu && !drag_dir && !scroll_dir && !edge_pull && !back_pull && !sliding && !segging &&
+                keys_drain(&disp, &touch, now) > 0) {
+                /* those presses are done with: a finger down now is a new one */
+                dragging = 0; armed = 0; prev_press = 0;
+                last_act = now;
+                need_render = 1;
+            }
+#endif
             if (pressed && scroll_inertia) {
                 scroll_inertia = 0;
                 scroll_track_valid = 0;
@@ -9967,8 +10379,12 @@ int main(void)
                 else if (segging) {   /* snap to nearest cell + apply */
                     int c = clampi((x - seg_x) * seg_n / (seg_w > 0 ? seg_w : 1), 0, seg_n - 1);
                     if (seg_which == 1) {
+#ifdef DEVUI_PLAIN_OPENWRT
+                        netmode_pick(g_nm[c].id, now);
+#else
                         net_mode_apply(netmode_value(c));
                         snprintf(g_net_pending, sizeof g_net_pending, "%s", netmode_value(c));
+#endif
                     } else if (seg_which == 2) {
                         g_autooff_ms = g_autooffs[c].ms; last_act = now; save_settings();
                     } else if (seg_which >= SEG_ST_SRC) {
@@ -10179,31 +10595,6 @@ int main(void)
                             need_render = 1;
                             goto action_done;
                         }
-                        if (!strncmp(a, "spin:", 5)) {    /* the SIM keypad */
-                            const char *k = a + 5;
-                            size_t n = strlen(g_sim_entry);
-                            int puk = !strcmp(g_sim_seen, "puk");
-                            if (now < g_sim_busy_until) { /* a check under way */ }
-                            else if (!strcmp(k, "del")) { if (n) g_sim_entry[n - 1] = 0; }
-                            else if (!strcmp(k, "ok")) {
-                                char params[96];
-                                if (puk && !g_sim_stage) {
-                                    if (n == 8) { memcpy(g_sim_puk, g_sim_entry, sizeof g_sim_puk); memset(g_sim_entry, 0, sizeof g_sim_entry); g_sim_stage = 1; }
-                                    else { snprintf(g_toast, sizeof g_toast, "PUK 是 8 位数字"); g_toast_until = now + 1600; }
-                                } else if (n < 4) {
-                                    snprintf(g_toast, sizeof g_toast, "PIN 是 4 到 8 位数字"); g_toast_until = now + 1600;
-                                } else {
-                                    if (puk) snprintf(params, sizeof params, "{\"puk\":\"%s\",\"pin\":\"%s\"}", g_sim_puk, g_sim_entry);
-                                    else     snprintf(params, sizeof params, "{\"pin\":\"%s\"}", g_sim_entry);
-                                    datad_control_async(puk ? "sim.unblock" : "sim.verify_pin", params, NULL);
-                                    memset(params, 0, sizeof params);
-                                    sim_entry_clear();
-                                    g_sim_busy_until = now + 32000;
-                                }
-                            } else if (k[0] >= '0' && k[0] <= '9' && !k[1] && n < 8) g_sim_entry[n] = k[0];
-                            need_render = 1;
-                            goto action_done;
-                        }
                         if (!strcmp(a, "smsnew")) {        /* writing a new message */
                             g_cmp_num[0] = g_cmp_text[0] = 0;
                             g_cmp_field = g_cmp_layer = 0;
@@ -10213,40 +10604,6 @@ int main(void)
                         }
                         if (!strncmp(a, "cmpf:", 5)) {     /* the field the keyboard writes to */
                             g_cmp_field = a[5] == '1';
-                            need_render = 1;
-                            goto action_done;
-                        }
-                        if (!strncmp(a, "kb:", 3)) {       /* the keyboard */
-                            const char *k = a + 3;
-                            char *f = g_cmp_field ? g_cmp_text : g_cmp_num;
-                            size_t cap = g_cmp_field ? sizeof g_cmp_text : sizeof g_cmp_num, n = strlen(f);
-                            if (now < g_cmp_sending_until) { /* sending */ }
-                            else if (!strcmp(k, "del")) {
-                                while (n && ((unsigned char)f[n - 1] & 0xC0) == 0x80) n--;   /* a whole character */
-                                if (n) f[n - 1] = 0; else f[0] = 0;
-                            }
-                            else if (!strcmp(k, "shift")) g_cmp_layer = g_cmp_layer == 1 ? 0 : 1;
-                            else if (!strcmp(k, "sym")) g_cmp_layer = 2;
-                            else if (!strcmp(k, "abc")) g_cmp_layer = 0;
-                            else if (!strcmp(k, "next")) g_cmp_field = 1;
-                            else if (!strcmp(k, "send")) {
-                                if (!g_cmp_num[0]) { g_cmp_field = 0; snprintf(g_toast, sizeof g_toast, "请输入号码"); g_toast_until = now + 1600; }
-                                else if (!g_cmp_text[0]) { g_cmp_field = 1; snprintf(g_toast, sizeof g_toast, "请输入内容"); g_toast_until = now + 1600; }
-                                else {
-                                    char num[64], txt[1400], params[1500];
-                                    json_body(num, sizeof num, g_cmp_num);
-                                    json_body(txt, sizeof txt, g_cmp_text);
-                                    snprintf(params, sizeof params, "{\"number\":\"%s\",\"text\":\"%s\"}", num, txt);
-                                    datad_control_async("sms.send", params, NULL);
-                                    g_cmp_sending_until = now + 32000;
-                                }
-                            } else if (k[0] == 'x' && isxdigit((unsigned char)k[1]) && isxdigit((unsigned char)k[2]) && n + 1 < cap) {
-                                int c = (int)strtol(k + 1, NULL, 16);
-                                if (g_cmp_field == 0 ? (isdigit(c) || c == '+') : (c >= 0x20 && c < 0x7f)) {
-                                    f[n] = (char)c; f[n + 1] = 0;
-                                    if (g_cmp_layer == 1) g_cmp_layer = 0;   /* a capital for one letter */
-                                }
-                            }
                             need_render = 1;
                             goto action_done;
                         }
@@ -10306,53 +10663,18 @@ int main(void)
                             wifi_gen_pass(g_wf_key, sizeof g_wf_key);
                             if (!strcmp(g_wf_enc, "none")) snprintf(g_wf_enc, sizeof g_wf_enc, "sae-mixed");
                             g_wf_field = 1;
+                            g_wf_show = 1;       /* to be read or written down */
                             snprintf(g_toast, sizeof g_toast, "已生成随机密码");
                             g_toast_until = now + 1600;
                             need_render = 1;
                             goto action_done;
                         }
-                        if (!strncmp(a, "wfkb:", 5)) {
-                            const char *k = a + 5;
-                            int is_key = g_wf_field == 1 && strcmp(g_wf_enc, "none") != 0;
-                            char *f = is_key ? g_wf_key : g_wf_ssid;
-                            size_t max_len = is_key ? 63 : 32;
-                            size_t n = strlen(f);
-                            if (now < g_wf_saving_until) { /* saving */ }
-                            else if (!strcmp(k, "del")) {
-                                while (n && ((unsigned char)f[n - 1] & 0xC0) == 0x80) n--;
-                                if (n) f[n - 1] = 0; else f[0] = 0;
-                            }
-                            else if (!strcmp(k, "shift")) g_wf_layer = g_wf_layer == 1 ? 0 : 1;
-                            else if (!strcmp(k, "sym")) g_wf_layer = 2;
-                            else if (!strcmp(k, "abc")) g_wf_layer = 0;
-                            else if (!strcmp(k, "save")) {
-                                size_t sn = strlen(g_wf_ssid), kn = strlen(g_wf_key);
-                                const char *enc = wifi_enc_norm(g_wf_enc);
-                                if (!sn) { g_wf_field = 0; snprintf(g_toast, sizeof g_toast, "请输入名称"); g_toast_until = now + 1800; }
-                                else if (sn > 32) { g_wf_field = 0; snprintf(g_toast, sizeof g_toast, "名称不能超过 32 字节"); g_toast_until = now + 1800; }
-                                else if (strcmp(enc, "none") && (kn < 8 || kn > 63)) {
-                                    g_wf_field = 1; snprintf(g_toast, sizeof g_toast, "密码需 8-63 位字符"); g_toast_until = now + 1800;
-                                } else {
-                                    char es[128], ek[256], params[512];
-                                    json_body(es, sizeof es, g_wf_ssid);
-                                    if (!strcmp(enc, "none")) {
-                                        snprintf(params, sizeof params, "{\"ssid\":\"%s\",\"encryption\":\"none\"}", es);
-                                    } else {
-                                        json_body(ek, sizeof ek, g_wf_key);
-                                        snprintf(params, sizeof params, "{\"ssid\":\"%s\",\"encryption\":\"%s\",\"key\":\"%s\"}", es, enc, ek);
-                                    }
-                                    datad_control_async("wifi.config.set", params, NULL);
-                                    g_wf_saving_until = now + 15000;
-                                    snprintf(g_toast, sizeof g_toast, "正在保存");
-                                    g_toast_until = now + 1600;
-                                }
-                            } else if (k[0] == 'x' && isxdigit((unsigned char)k[1]) && isxdigit((unsigned char)k[2]) && n < max_len) {
-                                int c = (int)strtol(k + 1, NULL, 16);
-                                if (c >= 0x20 && c < 0x7f) {
-                                    f[n] = (char)c; f[n + 1] = 0;
-                                    if (g_wf_layer == 1) g_wf_layer = 0;
-                                }
-                            }
+                        if (!strcmp(a, "wfeye")) {
+                            g_wf_show = !g_wf_show;
+                            need_render = 1;
+                            goto action_done;
+                        }
+                        if (key_act(act, now)) {
                             need_render = 1;
                             goto action_done;
                         }
@@ -10779,9 +11101,14 @@ int main(void)
                             need_render = 1;
                         }
                         else if (!strncmp(a, "net:", 4)) {   /* segmented control tap fallback */
+#ifdef DEVUI_PLAIN_OPENWRT
+                            netmode_pick(a + 4, now);
+                            need_render = 1;
+#else
                             net_mode_apply(a + 4);
                             snprintf(g_net_pending, sizeof g_net_pending, "%s", a + 4);
                             snprintf(g_toast, sizeof g_toast, "网络模式已切换"); g_toast_until = now + 1600;
+#endif
                         }
                         else if (!strncmp(a, "openmodal:", 10)) {   /* open band-lock dialog */
                             g_modal = modal_for(a + 10);
@@ -10857,6 +11184,18 @@ action_done:
             }
         }
         prev_press = pressed;
+#ifdef DEVUI_PLAIN_OPENWRT
+        factory_tick(backlight_is_on() && !g_lock_state && !menu && !modal_visible() && !sms_dialog_visible() &&
+                     !(ext_ok && devui_ext_active(&ext)) && !strcmp(g_subpage, "factory.html"), now, &need_render);
+        if (netmode_expired(now)) {
+            snprintf(g_toast, sizeof g_toast, "切换未生效"); g_toast_until = now + 2000;
+            need_render = 1;
+        }
+        if (g_wf_peek_until && (int32_t)(now - g_wf_peek_until) >= 0) {
+            g_wf_peek_until = 0;
+            if (!strcmp(g_subpage, "wifiedit.html")) need_render = 1;
+        }
+#endif
 
         /* when the lock pad first appears, drop taps that were queued before it
          * (e.g. the toggle tap that opened it) so they don't phantom-press keys */

@@ -595,3 +595,20 @@ a.kp.kpx { font-size: 15px; font-weight: 400; }   /* 取消 key */
 .stsegc { display: inline-block; box-sizing: border-box; width: 68px; margin: 5px 2px 0; padding: 8px 0; border-radius: 14px; text-align: center; text-decoration: none; font-size: 13px; font-weight: 700;
           background: rgba(255,255,255,0.08); color: #c7d2de; border: 1px solid rgba(255,255,255,0.10); }
 .mono { font-family: monospace; font-size: 11px; }
+/* Wi-Fi edit page: the password field with its show / hide button */
+.wfkrow { width: 100%; border-collapse: collapse; margin-top: 6px; }
+.wfkrow td { padding: 0; vertical-align: middle; }
+.wfeyec { width: 58px; text-align: right; }
+.wfeye { display: inline-block; width: 50px; padding: 9px 0; text-align: center; text-decoration: none; font-size: 13px; color: #f2f6fa; border-radius: 10px; background: rgba(255,255,255,0.10); }
+/* factory reset */
+.frcard { text-align: center; padding-top: 18px; padding-bottom: 18px; }
+.frbig { font-size: 18px; font-weight: 700; margin-bottom: 8px; }
+.frgap { height: 90px; }
+.frhold { margin: 0 12px; height: 84px; line-height: 84px; border-radius: 18px; text-align: center; font-size: 18px; font-weight: 700; color: #ffffff; background: #b03030; }
+.frhold.on { background: #d43c3c; }
+.frhold.off { font-size: 15px; color: #93a4b8; background: rgba(255,255,255,0.10); }
+.frtrack { margin: 12px 12px 0; height: 8px; border-radius: 4px; background: rgba(255,255,255,0.14); }
+.frfill { height: 8px; border-radius: 4px; background: #f87171; }
+.frbtns { margin-top: 14px; font-size: 0; }
+.frb { display: inline-block; width: 116px; margin: 0 6px; padding: 14px 0; border-radius: 14px; text-align: center; text-decoration: none; font-size: 15px; font-weight: 700; color: #f2f6fa; background: rgba(255,255,255,0.12); }
+.frb.frgo { color: #ffffff; background: #b03030; }

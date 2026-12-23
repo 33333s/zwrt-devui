@@ -72,6 +72,12 @@ EOF
 {"model":"MU5250","battery":{"available":true,"present":true,"capacity":62,"status":"Charging","health":"Good","temp_c":31.2,"voltage_mv":3912,"current_ma":412,"power_mw":1612},"charger":{"available":true,"online":true,"type":"USB_PD","voltage_mv":8900,"current_ma":1850,"power_mw":16465},"charge":{"mode":"normal","stop":80,"start":70,"policy_available":true,"policy":0,"paused":false,"holding":false},"powerbank":{"available":true,"enabled":false},"screen":{"available":true,"on":true,"brightness":70,"timeout":60},"thermal":{"soc_c":41.2,"zones":[{"type":"cpuss-0","temp_c":41.2}]}}
 EOF
 	;;
+"u60pro.hw factory_reset")
+	# only ever answered here, nothing is run: $MOCK_STATE.frcode holds the code of a refusal, "silent" for no answer
+	c=; [ -n "$MOCK_STATE" ] && [ -s "$MOCK_STATE.frcode" ] && c=$(cat "$MOCK_STATE.frcode")
+	[ "$c" = silent ] && exit 7
+	[ -n "$c" ] && { echo "{\"ok\":false,\"code\":\"$c\",\"state\":\"x\",\"error\":\"refused\"}"; exit 0; }
+	echo '{"ok":true}';;
 "u60pro.hw reload") echo '{"ok":true}';;
 "u60pro.hw powerbank") echo '{"ok":true,"powerbank":{"available":true,"enabled":true}}';;
 "u60pro.usb status")
@@ -129,6 +135,7 @@ EOF
 "u60pro.wifi set"|"u60pro.wifi radio")
 	[ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.ownwifi" ] || exit 4
 	case "$args" in
+	*nfc*) [ -e "$MOCK_STATE.nfcfail" ] && echo '{"ok":false,"error":"tag write failed"}' || echo '{"ok":true}';;
 	*radio9*) echo '{"ok":false,"error":"no such radio"}';;
 	*) echo '{"ok":true}';;
 	esac
@@ -137,8 +144,10 @@ EOF
 	[ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.nocell" ] && exit 4
 	# $MOCK_STATE.cellfix names a fixture: the status as the modem service answers it
 	[ -n "$MOCK_STATE" ] && [ -s "$MOCK_STATE.cellfix" ] && { cat "$(cat "$MOCK_STATE.cellfix")"; exit 0; }
-	printf '%s\n' '{"connected":true,"net_select":"nr","net_modes":["auto","nr","lte"],"operator":"China Mobile","mcc":460,"mnc":0,"rat":"5G","mode":"SA","bars":4,"band":"n78","imei":"860000000000000","qci":9,"sim":{"state":"pin","pin_enabled":true,"pin_retries":3,"puk_retries":10,"iccid":"89860000000000000000"},"usage":{"rx":18734212096,"tx":1288490188,"since":"2026-11-01","reset_day":1,"today_rx":734003200,"today_tx":52428800,"today_date":"2026-11-20"},"lte_bands":"1,3,8","lte_bands_all":"1,3,5,8,28,41","sa_bands":"1,28,41,78","nsa_bands":"41,78","sms_unread":1,"sms":[{"id":100003,"number":"10086","date":"2026-11-12 23:18:05","text":"余额 12.50","unread":true},{"id":200001,"number":"+85212345678","date":1794463953,"text":"hello\r\n----r\r\n\ud83d\ude00\b\f\"q\"\\\/\ud83d\u4f60","unread":false}],"ambr_dl":3000,"ambr_ul":200,"nr":{"band":"n78","rsrp":-88,"rsrq":-11,"rssi":-60,"sinr":17.5000000000000036,"pci":428,"cell_id":123456789,"arfcn":627264,"bw":"100MHz"},"lte":{"band":"B3","rsrp":-93,"rsrq":-9,"rssi":-65,"sinr":12.0,"bw":"20MHz","pci":57,"arfcn":1300,"neighbors":[{"pci":301,"band":"B3","earfcn":1300,"rsrp":-101,"rsrq":-14,"rssi":-72},{"pci":88,"band":"B8","earfcn":3725,"rsrp":-108,"rsrq":-17,"rssi":-80}]}}';;
+	printf '%s\n' '{"connected":true,"net_select":"nr","net_modes":["auto","nr","lte"],"net_rats":"sa","net_rats_all":["3g","4g","sa","nsa"],"operator":"China Mobile","mcc":460,"mnc":0,"rat":"5G","mode":"SA","bars":4,"band":"n78","imei":"860000000000000","qci":9,"sim":{"state":"pin","pin_enabled":true,"pin_retries":3,"puk_retries":10,"iccid":"89860000000000000000"},"usage":{"rx":18734212096,"tx":1288490188,"since":"2026-11-01","reset_day":1,"today_rx":734003200,"today_tx":52428800,"today_date":"2026-11-20"},"lte_bands":"1,3,8","lte_bands_all":"1,3,5,8,28,41","sa_bands":"1,28,41,78","nsa_bands":"41,78","sms_unread":1,"sms":[{"id":100003,"number":"10086","date":"2026-11-12 23:18:05","text":"余额 12.50","unread":true},{"id":200001,"number":"+85212345678","date":1794463953,"text":"hello\r\n----r\r\n\ud83d\ude00\b\f\"q\"\\\/\ud83d\u4f60","unread":false}],"ambr_dl":3000,"ambr_ul":200,"nr":{"band":"n78","rsrp":-88,"rsrq":-11,"rssi":-60,"sinr":17.5000000000000036,"pci":428,"cell_id":123456789,"arfcn":627264,"bw":"100MHz"},"lte":{"band":"B3","rsrp":-93,"rsrq":-9,"rssi":-65,"sinr":12.0,"bw":"20MHz","pci":57,"arfcn":1300,"neighbors":[{"pci":301,"band":"B3","earfcn":1300,"rsrp":-101,"rsrq":-14,"rssi":-72},{"pci":88,"band":"B8","earfcn":3725,"rsrp":-108,"rsrq":-17,"rssi":-80}]}}';;
 "u60pro.cell control")
+	# $MOCK_STATE.modefail: the modem refuses the network mode
+	case "$args" in *network.set_mode*) [ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.modefail" ] && { echo '{"ok":false,"error":"mode-set: refused"}'; exit 0; };; esac
 	# $MOCK_STATE.markfail holds how many sms.mark_read calls still fail ({"ok": false})
 	case "$args" in
 	*sms.mark_read*)
