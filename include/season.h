@@ -311,7 +311,7 @@ static const spic *season_pic(int which)
  * or a control comes to touch moves once and never back, so figures that change width do not make it jump.  What finds no
  * room is left out, not made smaller. */
 static const float k_flake_r[4] = { 4.6f, 5.8f, 7.2f, 9.f };
-enum { NFLAKE_R = 4, NFLAKE_D = 6, FLAKE_TRY = 180, CARD_FLAKES = 3, AIR_FLAKES = 5, DRIFT_W = 36, DRIFT_H = 24 };
+enum { NFLAKE_R = 4, NFLAKE_D = 6, FLAKE_TRY = 180, FLAKE_MORE = 250, CARD_FLAKES = 3, AIR_FLAKES = 5, DRIFT_W = 36, DRIFT_H = 24 };
 static const sflake *season_flake(int size, int turn)
 {
     static sflake f[NFLAKE_R][NFLAKE_D];
@@ -321,7 +321,7 @@ static const sflake *season_flake(int size, int turn)
 }
 
 struct cflake { int8_t dx, dy, size; uint8_t turn, at; };       /* at: how many places were tried */
-struct cardsnow { uint32_t key; struct cflake f[CARD_FLAKES]; };
+struct cardsnow { uint32_t key; struct cflake f[CARD_FLAKES]; uint8_t dark; };     /* dark: round the card, at that corner */
 static struct cardsnow g_csnow[80];
 static int g_csnows, g_csnow_day;
 
@@ -335,22 +335,24 @@ static float box_dist(const struct hv_box *q, int x, int y)
     return d > 0.f ? d : 0.f;
 }
 
-/* light: what it lies on is light, so ice blue instead of white.  Off the card (c; NULL: in the air) the ground may be of
- * any colour: there a thin edge of the other tone goes round it. */
-static void flake_put(const struct hv_box *c, int cx, int cy, int size, int turn, int al, int light)
+/* light: what it lies on is light, so ice blue instead of white; off: the same of what is off the card (c; NULL: in the
+ * air).  There the ground may be of any colour, so a thin edge of the other tone goes round it. */
+static void flake_put(const struct hv_box *c, int cx, int cy, int size, int turn, int al, int light, int off)
 {
     const sflake *f = season_flake(size, turn);
     const int n = f->n, h = n / 2;
-    const unsigned hi = light ? 0x6A94C0u : 0xFFFFFFu, lo = light ? 0x466F9Bu : 0xC4DCF2u, edge = light ? 0xFFFFFFu : 0x14305Au;
+    const unsigned edge = off ? 0xFFFFFFu : 0x14305Au;
 #define FA(X, Y) ((X) >= 0 && (Y) >= 0 && (X) < n && (Y) < n ? f->a[Y][X] : 0)
     for (int y = -1; y <= n; y++)
         for (int x = -1; x <= n; x++) {
             const int a = FA(x, y), px = cx - h + x, py = cy - h + y;
-            if (!c || box_dist(c, px, py) > 0.f) {
+            const int out = !c || box_dist(c, px, py) > 0.f, lt = out ? off : light;
+            const unsigned hi = lt ? 0x6A94C0u : 0xFFFFFFu, lo = lt ? 0x466F9Bu : 0xC4DCF2u;
+            if (out) {
                 int m = 0;
                 for (int k = 0; k < 9; k++) { int v = FA(x - 1 + k % 3, y - 1 + k / 3); if (v > m) m = v; }
-                if (m > a) season_px(px, py, (int)(edge >> 16), (int)(edge >> 8 & 255), (int)(edge & 255), (m - a) * al / 255 * (light ? 32 : 45) / 100);
-            } else if (!light && FA(x, y - 1) > a) season_px(px, py, 6, 14, 28, (FA(x, y - 1) - a) * al / 255 * 3 / 10);
+                if (m > a) season_px(px, py, (int)(edge >> 16), (int)(edge >> 8 & 255), (int)(edge & 255), (m - a) * al / 255 * (off ? 32 : 45) / 100);
+            } else if (!lt && FA(x, y - 1) > a) season_px(px, py, 6, 14, 28, (FA(x, y - 1) - a) * al / 255 * 3 / 10);
             if (!a) continue;
             float t = (float)(x + 2 * y) / (float)(3 * n);
             season_px(px, py, (int)season_mix(hi, lo, 16, t), (int)season_mix(hi, lo, 8, t), (int)season_mix(hi, lo, 0, t), a * al / 255);
@@ -401,6 +403,9 @@ static int drift_ok(const struct cardsnow *s, int k, const struct cflake *v)
     return 1;
 }
 
+/* Is it dark round a card?  A little more or less light does not turn it over. */
+static int card_dark(int was, int luma) { return luma < (was ? 124 : 104); }
+
 static void season_card(const struct hv_box *c, uint32_t key, int home, int light)
 {
     struct cardsnow *s = NULL;
@@ -412,6 +417,8 @@ static void season_card(const struct hv_box *c, uint32_t key, int home, int ligh
         s->key = key;
         for (int k = 0; k < CARD_FLAKES; k++) s->f[k].size = -1;
     }
+    /* a light pane may lie on a dark wallpaper: ice blue would be lost beside the pane, so they are white there */
+    s->dark = (uint8_t)(light && card_dark(s->dark, html_view_luma(c->x + c->w - 34, c->y - 6, 40, 5)));
     uint32_t cs = key;
     const int n = 2 + (int)(art_rnd(&cs) % 5 < 3), lone = (int)(art_rnd(&cs) % 2);
     const float R = (float)(c->rad < c->h / 2 ? c->rad : c->h / 2);
@@ -419,7 +426,7 @@ static void season_card(const struct hv_box *c, uint32_t key, int home, int ligh
         struct cflake *f = &s->f[k];
         if (f->size < 0 || !flake_free(c, c->x + c->w + f->dx, c->y + f->dy, k_flake_r[f->size], 5) || (k && !drift_ok(s, k, f))) {
             f->size = -1;
-            while (f->at < FLAKE_TRY) {
+            while (f->at < (k ? FLAKE_TRY : FLAKE_MORE)) {       /* (without the large one the card has none) */
                 const int size = !k ? 2 + home : n == 2 ? lone && f->at < FLAKE_TRY / 2 : 2 - k;
                 uint32_t q = key ^ (uint32_t)(k + 1) * 0x9E3779B9u ^ (uint32_t)(++f->at) * 0x85EBCA6Bu;
                 struct cflake v = { .turn = (uint8_t)(art_rnd(&q) % NFLAKE_D), .at = f->at, .size = (int8_t)size };
@@ -442,7 +449,7 @@ static void season_card(const struct hv_box *c, uint32_t key, int home, int ligh
             }
         }
         if (f->size < 0) { if (!k) return; continue; }             /* the small ones lie round the large one only */
-        flake_put(c, c->x + c->w + f->dx, c->y + f->dy, f->size, f->turn, k ? 215 : 238, light);
+        flake_put(c, c->x + c->w + f->dx, c->y + f->dy, f->size, f->turn, k ? 215 : 238, light, light && !s->dark);
     }
 }
 
@@ -510,7 +517,7 @@ static void season_page(int page_h)
         for (int i = 0; i < n; i++) {
             const int size = (int)air[i][2];
             if (at[i][1] > 40 && flake_free(NULL, at[i][0], at[i][1], k_flake_r[size], 5))
-                flake_put(NULL, at[i][0], at[i][1], size, at[i][2], 235, light[air[i][0] < 0.f]);
+                flake_put(NULL, at[i][0], at[i][1], size, at[i][2], 235, 0, light[air[i][0] < 0.f]);
         }
     }
     if (kind != SPAGE_SUB) {                                       /* the lower corners, where the page ends */

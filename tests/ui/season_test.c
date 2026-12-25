@@ -159,12 +159,38 @@ static void week_tests(drm_disp_t *D)
     }
     g_fake = was; g_cur = 0; g_csnow_day = 0;
     snprintf(msg, sizeof msg, "four weeks, every page: %d cards, %d with one flake, %d with none, %d rules broken", cards, lone, none, bad);
-    check(cards > 500 && !bad && none * 50 < cards, msg);
+    check(cards > 500 && !bad && !none, msg);
     printf("     %s\n", msg);
 
     /* the colour of those in the air: by what is behind them, and steady */
     check(!air_light(0, 100) && !air_light(0, 160) && air_light(0, 200) && air_light(0, 160) && !air_light(0, 140), "flakes in the air: blue on light ground, no turning over between");
     air_light(0, 0);
+
+    /* a light pane: on a dark wallpaper what lies off it is white, on a light one ice blue; on the pane ice blue */
+    check(!card_dark(0, 130) && !card_dark(0, 110) && card_dark(0, 60) && card_dark(1, 110) && !card_dark(1, 130), "round a card: no turning over between");
+    for (int dark = 0; dark < 2; dark++) {
+        const struct hv_box c = { 10, 100, 300, 58, HV_CARD, 29, 77 };
+        const int ground = dark ? 24 : 240;
+        int white = 0, blue = 0, on_blue = 0, on_white = 0;
+        season_set(SEASON_OFF); draw(D, g_pages[0], g_ref);
+        g_sboxes = 0; g_csnows = 0;
+        for (int y = 0; y < 480; y++) for (int x = 0; x < 320; x++) {
+            int v = box_dist(&c, x, y) > 0.f ? ground : 176;
+            html_view_fill_rect(x, y, 1, 1, v, v, v, 255);
+        }
+        memcpy(g_ref, D->fb, sizeof g_ref);
+        for (uint32_t key = 1; key < 9; key++) { g_csnows = 0; season_card(&c, key * 2654435761u, 0, 1); }
+        for (int i = 0; i < N; i++) {
+            if (D->fb[i] == g_ref[i]) continue;
+            const int l = html_view_luma(i % 320, i / 320, 1, 1), out = box_dist(&c, i % 320, i / 320) > 0.f;
+            if (out) { white += l > 200; blue += l > 90 && l < 170 && (D->fb[i] & 31) * 2 > (D->fb[i] >> 5 & 63) + 6; }
+            else { on_blue += l < 160; on_white += l > 190; }
+        }
+        snprintf(msg, sizeof msg, "a light pane on a %s ground: off it %d white, %d blue; on it %d blue, %d white", dark ? "dark" : "light", white, blue, on_blue, on_white);
+        check(on_blue > 60 && !on_white && (dark ? white > 40 && blue * 20 < white : blue > 60), msg);
+        printf("     %s\n", msg);
+    }
+    season_set(SEASON_ON); g_csnow_day = 0;
 }
 
 static void snow_tests(drm_disp_t *D)
