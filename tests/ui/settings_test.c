@@ -46,6 +46,16 @@ static void finger(int down, int x, int y)
     f_down = down; f_x = x; f_y = y;
 }
 
+static int last_set(char *l, size_t cap)          /* the last "u60pro.wifi set" of the log, how many there are */
+{
+    char b[2048]; int n = 0;
+    FILE *f = fopen(getenv("MOCK_LOG"), "r");
+    l[0] = 0;
+    while (f && fgets(b, sizeof b, f)) if (strstr(b, "u60pro.wifi set")) { n++; snprintf(l, cap, "%s", b); }
+    if (f) fclose(f);
+    return n;
+}
+
 /* one turn of the main loop on the factory page; live as the loop works it out */
 static void turn(uint32_t dt, int live)
 {
@@ -387,6 +397,70 @@ static void test_keyboard(void)
 }
 #endif
 
+#ifdef DEVUI_PLAIN_OPENWRT
+/* the edit page: what is sent for each security, and never "owe" */
+static void test_enc(void)
+{
+    static const struct { const char *enc, *tap, *key; int ok; const char *want; } c[] = {
+        { "owe", NULL, "old-password", 1, "{\"ssid\":\"New\"}" },
+        { "owe", "wfenc:sae", "old-password", 1, "{\"ssid\":\"New\",\"encryption\":\"sae\",\"key\":\"old-password\"}" },
+        { "owe", "wfenc:sae", "short", 0, "密码需 8-63 位字符" },
+        { "owe", "wff:1", "old-password", 1, "{\"ssid\":\"New\"}" },
+        { "psk2+ccmp", NULL, "old-password", 1, "{\"ssid\":\"New\"}" },
+        { "psk2+ccmp", "wfenc:psk2", "old-password", 1, "{\"ssid\":\"New\",\"encryption\":\"psk2\",\"key\":\"old-password\"}" },
+        { "sae", "wfenc:owe", "old-password", 1, "{\"ssid\":\"New\",\"encryption\":\"sae\",\"key\":\"old-password\"}" },
+        { "", NULL, "old-password", 1, "{\"ssid\":\"New\",\"encryption\":\"sae\",\"key\":\"old-password\"}" },
+        { "none", "wff:1", "old-password", 1, "{\"ssid\":\"New\",\"encryption\":\"sae-mixed\",\"key\":\"old-password\"}" },
+        { "none", NULL, "old-password", 1, "{\"ssid\":\"New\",\"encryption\":\"none\"}" },
+    };
+    char l[2048], act[32], err[128]; int ok;
+    devui_data_t d;
+    for (size_t i = 0; i < sizeof c / sizeof c[0]; i++) {
+        memset(&d, 0, sizeof d);
+        strcpy(d.wifi_ssid, "Old"); strcpy(d.wifi_key, c[i].key); strcpy(d.wifi_enc, c[i].enc);
+        g_wf_saving_until = 0; g_toast[0] = 0; clk += 10000;
+        wifi_edit_load(&d, NULL, !wifi_enc_keyless(wifi_enc_norm(d.wifi_enc))); subpage_open("wifiedit.html");
+        if (c[i].tap) wifi_edit_tap(c[i].tap, clk);
+        strcpy(g_wf_ssid, "New");
+        render(&D, active_page_path());
+        const char *h = page_html(active_page_path());
+        if (!i) check(strstr(h, "OWE 无需密码") && strstr(h, "act:wfenc:owe' class='segc seg-on'") && !strstr(h, "old-password"), "OWE: five cells, no password field");
+        if (i == 6) check(!strstr(h, "act:wfenc:owe") && !strcmp(g_wf_enc, "sae"), "OWE cannot be chosen where it is not");
+        int n = last_set(l, sizeof l);
+        wf_key("save", clk);
+        if (c[i].ok) { check(answer(act, &ok, err) && ok, c[i].enc); usleep(200000); }
+        else usleep(500000);
+        int m = last_set(l, sizeof l);
+        if (c[i].ok && !strstr(l, c[i].want)) printf("     sent %s     want %s\n", l, c[i].want);
+        check(c[i].ok ? m == n + 1 && strstr(l, c[i].want) != NULL : m == n && !strcmp(g_toast, c[i].want), "what is sent");
+        check(!strstr(l, "owe"), "never OWE");
+    }
+    /* an unknown security with a new password: that and the name; one that is too short is refused */
+    strcpy(d.wifi_enc, "psk2+ccmp"); strcpy(d.wifi_key, "old-password");
+    g_wf_saving_until = 0; clk += 10000; wifi_edit_load(&d, NULL, 1); strcpy(g_wf_key, "new"); int n = last_set(l, sizeof l);
+    wf_key("save", clk); usleep(500000); check(last_set(l, sizeof l) == n && !strcmp(g_toast, "密码需 8-63 位字符"), "unknown, a short password: refused");
+    strcpy(g_wf_key, "new-password"); wf_key("save", clk); check(answer(act, &ok, err) && ok, "a good one"); usleep(200000);
+    last_set(l, sizeof l); check(strstr(l, "{\"ssid\":\"Old\",\"key\":\"new-password\"}") != NULL, "the security stays");
+    g_wf_saving_until = 0; subpage_close();
+}
+/* the theme and the unit: each a cell of its own */
+static void test_segments(int sys)
+{
+    int x, y, w, h, x2, y2, w2, h2;
+    g_cur = sys; g_scroll = 0;
+    for (int i = 0; i < NTHEMES; i++) {
+        char a[40]; g_theme = i; apply_glass(); invalidate_render_html_cache(); render(&D, g_pages[sys]);
+        snprintf(a, sizeof a, "act:theme:%d' class='segc seg-on'>", i);
+        check(strstr(page_html(g_pages[sys]), a) != NULL, g_themes[i].name);
+    }
+    g_theme = 0; apply_glass(); g_speed_bits = 1; invalidate_render_html_cache(); render(&D, g_pages[sys]);
+    check(strstr(page_html(g_pages[sys]), "act:spunit:1' class='segc seg-on'>Mbps") != NULL, "Mbps");
+    check(html_view_rect_nth("a[href=\"act:theme:0\"]", 0, &x, &y, &w, &h) && html_view_rect_nth("a[href=\"act:theme:3\"]", 0, &x2, &y2, &w2, &h2) && y == y2 && h >= 40 && x2 + w2 <= 310, "four cells in a row, 40 px high");
+    check(html_view_rect_nth("a[href=\"act:spunit:0\"]", 0, &x, &y, &w, &h) && w >= 60 && h >= 34 && x + w <= 310, "MB/s to tap");
+    g_speed_bits = 0; invalidate_render_html_cache(); check(strstr(page_html(g_pages[sys]), "act:spunit:0' class='segc seg-on'>MB/s") != NULL, "MB/s"); g_speed_bits = 1;
+}
+#endif
+
 int main(void)
 {
     drm_disp_t d = { .fd = -1, .fb = g_test_fb, .width = 320, .height = 480, .pitch = 640, .pitch_px = 320 };
@@ -407,6 +481,8 @@ int main(void)
     test_factory();
     test_modes();
     test_keyboard();
+    test_enc();
+    test_segments(sys);
 #else
     check(strstr(page_html(g_pages[sys]), "factory.html") == NULL, "no reset offered on the vendor firmware");
     subpage_open("factory.html");

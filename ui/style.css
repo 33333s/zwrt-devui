@@ -608,3 +608,33 @@ a.kp.kpx { font-size: 15px; font-weight: 400; }   /* 取消 key */
 .frbtns { margin-top: 14px; font-size: 0; }
 .frb { display: inline-block; width: 116px; margin: 0 6px; padding: 14px 0; border-radius: 14px; text-align: center; text-decoration: none; font-size: 15px; font-weight: 700; color: #f2f6fa; background: rgba(255,255,255,0.12); }
 .frb.frgo { color: #ffffff; background: #b03030; }
+
+/* ---- r60: the home page's line, names and passwords in lines, "再点一次", theme and unit segments, PIN twice ---- */
+.home-foot a.hcl { color: #f2f6fa; }
+.home-foot.tight .hf { margin: 0 5px; font-size: 14px; }
+.wp .home-foot.tight .hf { margin: 0 2px; padding: 1px 6px; font-size: 13px; }
+.kvw td { line-height: 18px; vertical-align: top; }     /* a name or password in several lines (SSIDW, KEYW) */
+.wfsm { font-size: 13px; line-height: 18px; }
+.qrname.ln { font-size: 14px; line-height: 18px; }
+.qrcap.tight { margin-top: 2px; padding: 4px 12px 5px; }
+/* waiting for its second tap: yellow with dark text in every theme, never a border (the control keeps its size) */
+.askt { color: #fbbf24; font-weight: 700; }
+.segc.seg-ask { font-weight: 700; border-radius: 14px; background: #fbbf24; color: #0b1220; }
+.wfseg .segc.seg-ask { font-size: 12px; }
+.seg5.wfseg .segc.seg-ask { font-size: 11px; }
+.sw.on.ask { background: #fbbf24; }
+.ccb.on.ask .ccc { background: #fbbf24; }
+.ccb.ask .ccl { color: #fbbf24; font-weight: 700; }
+body a.kk.kgo.ask { background: #fbbf24; color: #0b1220; font-size: 13px; }
+.segc.seg-nil { color: #93a4b8; }                       /* a SIM slot without a card: paler, still a button */
+.sheet .sheet-hint.slim { margin-top: 8px; padding-bottom: 0; }
+.sheet-hint.slim .shx { display: none; }
+.sheet .sheet-hint.slim .grab { margin: 0 auto; }        /* the control center is one screen exactly: a pull up closes it */
+.wp.sheet .sheet-hint.slim .grab { box-sizing: border-box; background: #f2f6fa; border: 1px solid rgba(11,18,32,0.55); }  /* seen on a light and on a dark wallpaper */
+.thseg .segc { font-size: 13px; padding: 11px 0; }
+.thdot { display: inline-block; width: 8px; height: 8px; margin-right: 5px; border-radius: 4px; vertical-align: middle; }
+.row .ctrl.uctl { width: 136px; }
+.seg.useg { margin-top: 0; border-radius: 16px; }
+.seg.useg .segc { font-size: 13px; padding: 8px 0; }
+.seg.useg .segc.seg-on { border-radius: 16px; }
+.pinbad { display: inline-block; margin: -4px 0 -1px; padding: 4px 14px; border-radius: 16px; background: #b03030; color: #ffffff; font-size: 16px; }

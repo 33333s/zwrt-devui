@@ -549,6 +549,9 @@ static char g_pin[8];        /* stored PIN ("" = lock disabled) */
 static int  g_lock_state;    /* 0=normal, 1=locked preview, 2=setup pad, 3=unlock pad */
 static char g_pin_entry[8];  /* digits typed so far */
 static int  g_lock_err;      /* 1 = show the unlock-pad error message */
+static char g_pin_first[8];  /* setting a PIN: what was typed the first time ("" = that is being typed) */
+static int  g_pin_miss;      /* the second time differed: said until the next key */
+static uint32_t g_pin_turn_at;
 
 /* "x.mu5252.html" -> "mu5252"; "x.html" -> "" */
 static void page_model_tag(const char *name, char *tag, size_t cap)
@@ -914,6 +917,16 @@ static const char *read_template_cached(const char *path)
     e->used = 1;
     g_tmpl_next = (g_tmpl_next + 1) % TEMPLATE_CACHE_CAP;
     return e->content;
+}
+
+/* the template at path, as read last (page_html reads it just before build_kv), has that token */
+static int template_uses(const char *path, const char *token)
+{
+    for (int i = 0; path && i < TEMPLATE_CACHE_CAP; i++) {
+        const struct template_cache_entry *e = &g_tmpl_cache[i];
+        if (e->used && e->content && !strcmp(e->path, path)) return strstr(e->content, token) != NULL;
+    }
+    return 0;
 }
 
 static int usb_pid_is(const char *needle)
@@ -2023,6 +2036,59 @@ static int subpage_name_ok(const char *name)
  * which edge pull opened it so the reverse pull can close it. */
 #define SHEET_CONTROL 1
 #define SHEET_SMS     2
+
+/* "再点一次" for a tap that cuts devices or the link off (U60 only; the TOPFLOW acts at once, dev_is_tf): switching the
+ * Wi-Fi off with devices on it, opening the hotspot, the other SIM card.  One action waits at a time, by its name
+ * without "act:"; the second tap within ARM_MS runs it.  A tap ARM_DUP_MS or less after the first is the same finger
+ * bouncing, and so is one just after it ran.  The power menu, messages, the updater and the TOPFLOW's own switches
+ * have theirs. */
+#define ARM_MS     4000
+#define ARM_DUP_MS 350
+static struct arm { char act[24]; uint32_t at; char done[24]; uint32_t done_at; int fresh; } g_arm;
+static void arm_clear(void) { g_arm.act[0] = 0; }
+/* a is the one waiting, whether or not its time is over by now (it is until the page is drawn again) */
+static int arm_held(const char *a) { return g_arm.act[0] && !strcmp(g_arm.act, a); }
+/* a waits for its second tap */
+static int arm_is(const char *a, uint32_t now) { return arm_held(a) && (int32_t)(now - g_arm.at) < ARM_MS; }
+/* a tapped: 1 run it now, 0 it waits (draw the page again) */
+static int arm_ask(const char *a, uint32_t now)
+{
+    if (dev_is_tf()) return 1;
+    if (arm_is(a, now)) {
+        if ((int32_t)(now - g_arm.at) < ARM_DUP_MS) return 0;
+        arm_clear();
+        snprintf(g_arm.done, sizeof g_arm.done, "%s", a);
+        g_arm.done_at = now;
+        g_arm.fresh = 2;
+        return 1;
+    }
+    snprintf(g_arm.act, sizeof g_arm.act, "%s", a);
+    g_arm.at = now;
+    g_arm.fresh = 1;
+    return 0;
+}
+/* the page was drawn: both times count from when the tap's answer is on the screen, so that a finger bouncing while a
+ * slow page was being drawn is no second tap either */
+static void arm_shown(uint32_t now)
+{
+    if (g_arm.fresh == 1) g_arm.at = now;
+    if (g_arm.fresh == 2) g_arm.done_at = now;
+    g_arm.fresh = 0;
+}
+/* a third tap right after a ran: dropped (a switch would go back at once) */
+static int arm_bounce(const char *a, uint32_t now)
+{
+    return g_arm.done[0] && !strcmp(g_arm.done, a) && (int32_t)(now - g_arm.done_at) < ARM_DUP_MS;
+}
+/* every turn of the main loop: 1 when the time to tap again just ran out (draw the page again) */
+static int arm_tick(uint32_t now)
+{
+    if (g_arm.done[0] && (int32_t)(now - g_arm.done_at) >= ARM_DUP_MS) g_arm.done[0] = 0;
+    if (!g_arm.act[0] || (int32_t)(now - g_arm.at) < ARM_MS) return 0;
+    arm_clear();
+    return 1;
+}
+
 static int g_sheet;
 
 static void render(drm_disp_t *disp, const char *path);
@@ -2032,6 +2098,7 @@ static int subpage_open(const char *name)
     char path[300];
     size_t l;
     g_sheet = 0;
+    arm_clear();
     if (!subpage_name_ok(name)) return 0;
     /* a model-specific copy (wifi.mu5252.html) wins over the shared page */
     l = strlen(name);
@@ -2054,6 +2121,7 @@ static int update_card_open(drm_disp_t *disp)
         const char *base = strrchr(g_pages[i], '/');
         if (!base || !strstr(base, "-system.")) continue;
         g_sheet = 0;
+        arm_clear();
         g_subpage[0] = g_subpage_path[0] = 0;
         g_cur = i;
         g_scroll = 0;
@@ -2072,6 +2140,7 @@ static int update_card_open(drm_disp_t *disp)
 static int function_page_open(const char *name)
 {
     char path[300];
+    arm_clear();
     if (!subpage_name_ok(name)) return 0;
     snprintf(path, sizeof path, "%s/%s", FUNCTIONS_DIR, name);
     if (access(path, R_OK) != 0) return 0;
@@ -2087,6 +2156,7 @@ static uint32_t g_toast_until;
 static void subpage_close(void)
 {
     g_sheet = 0;
+    arm_clear();
     g_subpage[0] = 0;
     g_subpage_path[0] = 0;
     g_scroll = 0;
@@ -2116,6 +2186,29 @@ static void wifi_qr_tick(void)
     backlight_least(on);
 }
 #endif
+
+/* joined without a password: open, or OWE (encrypted all the same) */
+static int wifi_enc_keyless(const char *e) { return !strcmp(e, "none") || !strcmp(e, "owe"); }
+/* Wi-Fi is off for certain: a band is known and none is on */
+static int wifi_known_off(void)
+{
+    return (g_w24 >= 0 || g_w5 >= 0 || g_w6 >= 0) && g_w24 != 1 && g_w5 != 1 && g_w6 != 1;
+}
+/* the devices that lose their link with the Wi-Fi: the hotspot's and the guest network's (not USB; 0 when not known) */
+static int wifi_devices(void)
+{
+    static devui_data_t live;
+    return data_refresh_live(&live) ? live.clients_wifi + live.guest_clients : 0;
+}
+/* the small print under a Wi-Fi switch that waits for its second tap */
+static const char *wifi_ask_text(void)
+{
+    static char t[80];
+    int n = wifi_devices();
+    if (n > 0) snprintf(t, sizeof t, "<span class='askt'>再点一次，%d 台会断网</span>", n);
+    else       snprintf(t, sizeof t, "<span class='askt'>再点一次</span>");
+    return t;
+}
 
 static const char *active_page_path(void)
 {
@@ -2885,13 +2978,13 @@ static int ca_sig_pick(char *g, const char **rsrp, const char **sinr)
     return 1;
 }
 
+/* how many of the four bars, on the home page and in the status bar (the signal page's lines: car_bars, the same steps) */
 static int signal_level(int rsrp)
 {
     int lvl;
     if      (rsrp == 0)    lvl = 0;   /* unknown / no signal */
-    else if (rsrp >= -80)  lvl = 5;
-    else if (rsrp >= -90)  lvl = 4;
-    else if (rsrp >= -100) lvl = 3;
+    else if (rsrp >= -80)  lvl = 4;
+    else if (rsrp >= -95)  lvl = 3;
     else if (rsrp >= -110) lvl = 2;
     else                   lvl = 1;
     return lvl;
@@ -2968,7 +3061,7 @@ static void draw_charts(void)
  * while the finger holds, the pill fills with the accent. */
 static void draw_lock_icon(void)
 {
-    const int w = 132, h = 32, x = (320 - w) / 2, y = 430;
+    const int w = 132, h = 32, x = (320 - w) / 2, y = 440;
     const char *hint = lock_enabled() ? "滑动输入密码" : "长按解锁";
     const float cx = (float)x + 24.f, cy = (float)y + h / 2.f + 1.f;
     int tw = html_view_text_width_px(hint, 14);
@@ -3037,16 +3130,24 @@ static int      g_cmp_field, g_cmp_layer;
 static uint32_t g_cmp_sending_until;
 /* Wi-Fi settings editor (wifiedit.html): SSID, password, encryption, active field (0 SSID, 1 password),
  * keyboard layer (0 lower, 1 upper, 2 digits/symbols), and save-in-flight guard */
-static char     g_wf_ssid[64], g_wf_key[68], g_wf_enc[16];
-static char     g_wf_key0[68];      /* the password as loaded */
+static char     g_wf_ssid[64], g_wf_key[68], g_wf_enc[16] = "sae";   /* encryption "": one this page does not know */
+static char     g_wf_key0[68], g_wf_enc0[16];      /* the password and the encryption as loaded */
 static int      g_wf_field, g_wf_layer;
 static int      g_wf_show;            /* the password in clear (off each time the page opens) */
 static uint32_t g_wf_peek_until;      /* the character just typed stays readable until then */
 static uint32_t g_wf_saving_until;
+/* the encryption of the service: one of the five, "sae" where it says nothing (its own default), "" for one not known here */
 static const char *wifi_enc_norm(const char *e)
 {
-    if (e && (!strcmp(e, "none") || !strcmp(e, "psk2") || !strcmp(e, "sae-mixed") || !strcmp(e, "sae"))) return e;
-    return "sae";
+    static const char *const known[] = { "none", "psk2", "sae-mixed", "sae", "owe" };
+    if (!e || !e[0]) return "sae";
+    for (size_t i = 0; i < sizeof known / sizeof known[0]; i++) if (!strcmp(e, known[i])) return known[i];
+    return "";
+}
+/* what the screen sets: never OWE, which only the web page turns on (an older service does not know it) */
+static int wifi_enc_settable(const char *e)
+{
+    return !strcmp(e, "none") || !strcmp(e, "psk2") || !strcmp(e, "sae-mixed") || !strcmp(e, "sae");
 }
 static void wifi_err_zh(char *dst, size_t cap, const char *err, const char *fallback)
 {
@@ -3079,7 +3180,8 @@ static void wifi_edit_load(const devui_data_t *d, const char *enc_override, int 
     snprintf(g_wf_ssid, sizeof g_wf_ssid, "%s", d && d->wifi_ssid[0] ? d->wifi_ssid : "");
     snprintf(g_wf_key, sizeof g_wf_key, "%s", d && d->wifi_key[0] ? d->wifi_key : "");
     snprintf(g_wf_key0, sizeof g_wf_key0, "%s", g_wf_key);
-    snprintf(g_wf_enc, sizeof g_wf_enc, "%s", enc_override ? enc_override : wifi_enc_norm(d ? d->wifi_enc : ""));
+    snprintf(g_wf_enc0, sizeof g_wf_enc0, "%s", wifi_enc_norm(d ? d->wifi_enc : ""));
+    snprintf(g_wf_enc, sizeof g_wf_enc, "%s", enc_override ? enc_override : g_wf_enc0);
     g_wf_field = field;
     g_wf_layer = 0;
     g_wf_saving_until = 0;
@@ -3122,13 +3224,14 @@ static void sim_entry_clear(void)
     g_sim_stage = 0;
 }
 /* The keyboard under a text field, for messages and the Wi-Fi name and password: small letters, capitals, digits with the
- * usual signs, the rest of ASCII.  `act` names the action its keys send (kb / wfkb), `go` the key at the lower right. */
+ * usual signs, the rest of ASCII.  `act` names the action its keys send (kb / wfkb), `go` the key at the lower right (ask:
+ * it waits for its second tap). */
 enum { KBD_LOWER, KBD_UPPER, KBD_SYM, KBD_SYM2, KBD_LAYERS };
 static const char *const k_kbd_rows[KBD_LAYERS][3] = {
     { "qwertyuiop", "asdfghjkl", "zxcvbnm" }, { "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM" },
     { "1234567890", "-/:;()@&\"'", "?!#%*_" }, { "[]{}<>^~`|", "+=\\$", "" } };
 static void html_esc(char *dst, size_t cap, const char *src);
-static int kbd_html(char *buf, size_t cap, const char *act, int layer, const char *go, const char *golab)
+static int kbd_html(char *buf, size_t cap, const char *act, int layer, const char *go, const char *golab, int ask)
 {
     int o = 0;
 #define KB(cls, k, lab) (o += snprintf(buf + o, cap - o, "<a href='act:%s:%s' class='kk%s'>%s</a>", act, k, cls, lab))
@@ -3155,7 +3258,7 @@ static int kbd_html(char *buf, size_t cap, const char *act, int layer, const cha
     KB("", "x2c", ",");
     KB(" ksp", "x20", "空格");
     KB("", "x2e", ".");
-    KB(" kgo", go, golab);
+    KB(ask ? " kgo ask" : " kgo", go, golab);
     KBE();
 #undef KB
 #undef KBR
@@ -3182,27 +3285,6 @@ static int kbd_char(const char *k, int layer)
     if (c < 0x20 || c >= 0x7f) return 0;
     if (isalpha(c)) c = layer == KBD_UPPER ? toupper(c) : tolower(c);
     return c;
-}
-/* A password has no spaces to break a line at: cut to the width of its field, the last four lines of it. */
-static void wf_key_lines(char *dst, size_t cap, const char *src)
-{
-    const char *line[66];
-    int n = 0, w = 0;
-    size_t o = 0;
-    line[n++] = src;
-    for (const char *p = src; *p && n < 65; p++) {
-        int cw = html_view_text_width_px((char[]){ *p, 0 }, 15);
-        if (w + cw > 144) { line[n++] = p; w = 0; }
-        w += cw;
-    }
-    line[n] = src + strlen(src);
-    dst[0] = 0;
-    for (int i = n > 4 ? n - 4 : 0, first = 1; i < n && o + 32 < cap; i++, first = 0) {
-        char one[66], esc[400];
-        snprintf(one, sizeof one, "%.*s", (int)(line[i + 1] - line[i]), line[i]);
-        html_esc(esc, sizeof esc, one);
-        o += (size_t)snprintf(dst + o, cap - o, "%s%s", !first ? "<br>" : i ? "…" : "", esc);
-    }
 }
 /* a JSON string body (no quotes) */
 static void json_body(char *dst, size_t cap, const char *src)
@@ -3257,12 +3339,15 @@ static int sbar_text_y(int size)
     return 13 - (y0 + y1) / 2;
 }
 
+/* The colour a battery level asks for off the charger: 0 none, 1 yellow (30 % and less), 2 red (15 % and less) */
+static int bat_tone(int pct) { return pct <= 15 ? 2 : pct <= 30 ? 1 : 0; }
+
 /* Right to left: battery, its percentage, the signal bars and the network
  * generation. Time (and the SMS envelope) on the left. The battery is an outline with a fill in the state color and the
  * percentage stays outside it, so it reads on any charge level. */
 static void draw_native_statusbar(void)
 {
-    const unsigned bad = C_BAD, ok = C_OK;
+    const unsigned low = g_stat_lowbat == 2 ? C_BAD : C_WARN, ok = C_OK;
 
     if (html_view_wallpaper_rect(0, 0, 320, 26)) {                     /* over the wallpaper a glass capsule, or */
         html_view_glass_rect(2, 2, 316, 22, 11);
@@ -3277,7 +3362,7 @@ static void draw_native_statusbar(void)
     /* battery: 23x12 outline + tip */
     const float bw = 23.f, bh = 12.f, bx = 320.f - 9.f - bw, by = 7.f;
     int pct = clampi(g_stat_bat, 0, 100);
-    unsigned fill = g_charging ? ok : g_stat_lowbat ? bad : g_sbar_fg;
+    unsigned fill = g_charging ? ok : g_stat_lowbat ? low : g_sbar_fg;
     html_view_round_rect_aa(bx, by, bw, bh, 3.5f, 1.4f, RGB3(g_sbar_fg), 170);
     html_view_round_rect_aa(bx + bw + 1.f, by + 3.5f, 2.f, 5.f, 1.f, 0.f, RGB3(g_sbar_fg), 170);
     if (pct > 0)
@@ -3290,7 +3375,7 @@ static void draw_native_statusbar(void)
         snprintf(bp, sizeof bp, "%d%%", pct);
         int w = html_view_text_width_px(bp, 15);
         html_view_draw_text_px(right - w, sbar_text_y(15), bp, 15, 0,
-                               RGB3(g_stat_lowbat && !g_charging ? bad : g_sbar_fg), 255);
+                               RGB3(g_stat_lowbat && !g_charging ? low : g_sbar_fg), 255);
         right -= w + 3;
     }
     if (g_charging) {                                                   /* bolt */
@@ -3301,9 +3386,9 @@ static void draw_native_statusbar(void)
         right -= 10;
     }
 
-    /* signal: four bars, lit up to the level (signal_level gives 0..5) */
+    /* signal: four bars, lit up to the level (signal_level) */
     right -= 8;
-    int lit = g_stat_sig > 0 ? (g_stat_sig * 4 + 2) / 5 : 0;
+    int lit = g_stat_sig;
     for (int i = 0; i < 4; i++) {
         float h = 4.f + 2.7f * (float)i, x = (float)right - 18.f + 5.f * (float)i;
         html_view_round_rect_aa(x, 19.f - h, 3.f, h, 1.f, 0.f, RGB3(g_sbar_fg), i < lit ? 255 : 55);
@@ -3385,7 +3470,7 @@ static void dial_gauge(const char *sel, int ok, float lv, unsigned col, const ch
     }
 }
 
-/* RSRP and SINR gauges of one cell */
+/* RSRP and SINR gauges of one cell; coloured by the steps of car_grade */
 static void dial_cell(const char *rsrp_sel, const char *sinr_sel, const dial_cell_t *c, const char *rat)
 {
     char v[16], name[16];
@@ -3393,11 +3478,11 @@ static void dial_cell(const char *rsrp_sel, const char *sinr_sel, const dial_cel
 
     snprintf(v, sizeof v, "%.0f", c->rsrp);
     snprintf(name, sizeof name, "%s RSRP", rat);
-    dial_gauge(rsrp_sel, c->rsrp_ok, lv, lv > .6f ? C_OK : lv > .35f ? C_WARN : C_BAD, v, name);
+    dial_gauge(rsrp_sel, c->rsrp_ok, lv, c->rsrp >= -85.f ? C_OK : c->rsrp >= -105.f ? C_WARN : C_BAD, v, name);
     snprintf(v, sizeof v, "%.1f", c->sinr);
     snprintf(name, sizeof name, "%s SINR", rat);
     dial_gauge(sinr_sel, c->sinr_ok, dial_clamp((c->sinr + 5.f) / 30.f),
-               c->sinr > 13.f ? C_OK : c->sinr > 0.f ? C_WARN : C_BAD, v, name);
+               c->sinr >= 13.f ? C_OK : c->sinr >= 0.f ? C_WARN : C_BAD, v, name);
 }
 
 static void draw_dials(void)
@@ -3412,7 +3497,8 @@ static void draw_dials(void)
     if (html_view_rect("#home-ring", &x, &y, &w, &h)) {
         float cx = (float)x + (float)w / 2.f, cy = (float)y + (float)h / 2.f;
         float rad = (float)(w < h ? w : h) / 2.f - 4.f;
-        unsigned col = g_dial.charging || g_dial.bat > 30 ? C_OK : g_dial.bat > 15 ? C_WARN : C_BAD;
+        int tone = g_dial.charging ? 0 : bat_tone(g_dial.bat);
+        unsigned col = tone == 2 ? C_BAD : tone ? C_WARN : C_OK;
         html_view_arc(cx, cy, rad, 6.f, 0.f, 360.f, RGB3(C_TXT), 20);
         if (g_dial.bat > 0)
             html_view_arc(cx, cy, rad, 6.f, 0.f, 360.f * (float)g_dial.bat / 100.f, RGB3(col), 255);
@@ -3420,7 +3506,7 @@ static void draw_dials(void)
     if (html_view_rect("#home-bars", &x, &y, &w, &h)) {
         for (int i = 0; i < 4; i++) {
             int bh = 5 + i * 4, bx = x + i * 5;
-            unsigned c = i < (g_dial.sig + 1) * 4 / 5 && g_dial.sig ? theme_a() : C_FAINT;
+            unsigned c = i < g_dial.sig ? theme_a() : C_FAINT;
             html_view_fill_round_rect(bx, y + h - bh, 3, bh, 1, RGB3(c), 255);
         }
     }
@@ -3670,7 +3756,8 @@ static void render_charge_boot(drm_disp_t *disp)
     if (pulse > 12) pulse = 24 - pulse;
     fr = 0x5e; fg = 0xc8; fb = 0x5e;
     if (s.full) { fr = 0x58; fg = 0xb7; fb = 0xff; }
-    else if (s.pct <= 20 && !s.charger) { fr = 0xe8; fg = 0x53; fb = 0x3a; }
+    else if (!s.charger && bat_tone(s.pct) == 2) { fr = 0xe8; fg = 0x53; fb = 0x3a; }
+    else if (!s.charger && bat_tone(s.pct)) { fr = C_WARN >> 16; fg = C_WARN >> 8 & 255; fb = C_WARN & 255; }
     if (s.charger && !s.full) {
         fr = clampi(fr + pulse * 3, 0, 255);
         fg = clampi(fg + pulse * 2, 0, 255);
@@ -5120,6 +5207,71 @@ static void html_esc(char *dst, size_t cap, const char *src)
     dst[o] = 0;
 }
 
+/* One character of UTF-8 text as a string of its own; the bytes it took (never past the end of s).  A byte that is no
+ * UTF-8 (a network's name can hold any) is a "?". */
+static int utf8_char(const char *s, char one[5])
+{
+    const unsigned char *u = (const unsigned char *)s;
+    int len = *u >= 0xF0 ? 4 : *u >= 0xE0 ? 3 : *u >= 0xC0 ? 2 : 1;
+    if (*u >= 0x80 && *u < 0xC0) len = 0;
+    for (int k = 1; k < len; k++) if ((u[k] & 0xC0) != 0x80) { len = 0; break; }
+    if (!len) { one[0] = '?'; one[1] = 0; return 1; }
+    memcpy(one, s, (size_t)len);
+    one[len] = 0;
+    return len;
+}
+
+/* src as page text in lines cut by their width in px, since a name, a password or a line of Chinese gives litehtml no
+ * space to break at: w1 px for the first line, w2 for the others, `lines` at most, joined with <br>.  What does not fit
+ * goes from the end, or with WRAP_TAIL from the start (a field shows where one types), and a "…" stands for it.
+ * WRAP_FLAT: line ends, tabs and runs of spaces are one space (the line of a message in the list).  A long text is read
+ * only as far as it is shown. */
+#define WRAP_TAIL 1
+#define WRAP_FLAT 2
+static void html_wrap(char *dst, size_t cap, const char *src, int px, int w1, int w2, int lines, int how)
+{
+    static struct { char c[5]; short w; } g[260];
+    const int most = (int)(sizeof g / sizeof g[0]), room = w1 + (lines - 1) * w2, dots = html_view_text_width_px("…", px);
+    int n = 0, from = 0, total = 0, line = 1, w = 0;
+    size_t o = 0;
+
+    while (*src && n < most && ((how & WRAP_TAIL) || total <= room)) {
+        if ((how & WRAP_FLAT) && strchr(" \t\r\n", *src)) {
+            src++;
+            if (!n || g[n - 1].c[0] == ' ') continue;
+            g[n].c[0] = ' '; g[n].c[1] = 0;
+        } else src += utf8_char(src, g[n].c);
+        g[n].w = (short)html_view_text_width_px(g[n].c, px);
+        total += g[n++].w;
+    }
+    dst[0] = 0;
+    if (how & WRAP_TAIL)
+        for (;; from++) {                          /* the longest end of it that fits */
+            int l = 1;
+            w = from ? dots : 0;
+            for (int i = from; i < n; i++) {
+                if (w && w + g[i].w > (l == 1 ? w1 : w2)) { l++; w = 0; }
+                w += g[i].w;
+            }
+            if (l <= lines || from >= n) break;
+        }
+    w = 0;
+    if (from) { o += (size_t)snprintf(dst, cap, "…"); w = dots; }
+    for (int i = from; i < n && o + 16 < cap; i++) {
+        int lim = line == 1 ? w1 : w2, cut = 0;
+        if (line == lines && !(how & WRAP_TAIL)) {   /* the last line: the "…" has to fit where the rest does not */
+            int rest = *src ? lim + 1 : 0;
+            for (int k = i; k < n && w + rest <= lim; k++) rest += g[k].w;
+            cut = w + rest > lim && w + g[i].w + dots > lim;
+        }
+        if (cut) { snprintf(dst + o, cap - o, "…"); return; }
+        if (w && w + g[i].w > lim) { o += (size_t)snprintf(dst + o, cap - o, "<br>"); line++; w = 0; }
+        html_esc(dst + o, cap - o, g[i].c);
+        o += strlen(dst + o);
+        w += g[i].w;
+    }
+}
+
 /* SMS bodies are text nodes too, but keep their line breaks: each line end (CR LF, LF or a bare CR, as messages
  * come) is one <br>, so no CR reaches the page; a run of more than 20 characters without a space (a link, a code)
  * gets a break chance (<wbr>) every 20, so the view wraps it instead of cutting it at its right edge. */
@@ -5623,10 +5775,11 @@ static int days_to_reset(time_t now, int day)
  * its own as soon as the backend hands it over: share_add in data_ubus.c) */
 static void wifi_qr_page(char *dst, size_t cap, const devui_data_t *d)
 {
-    int n = d->wifi_share_n, sel = g_qr_sel >= 0 && g_qr_sel < n ? g_qr_sel : 0, open, o;
+    int n = d->wifi_share_n, sel = g_qr_sel >= 0 && g_qr_sel < n ? g_qr_sel : 0, open, owe, small, two, o;
     const struct wifi_share *w = &d->wifi_share[sel];
     static qr_t q;
-    char name[300];
+    char name[400];
+    const char *says;
 
     g_qr_text[0] = 0;
     if (strcmp(g_subpage, "wifiqr.html")) return;
@@ -5634,17 +5787,28 @@ static void wifi_qr_page(char *dst, size_t cap, const devui_data_t *d)
         snprintf(dst, cap, "<div class='card qrmsg'>%s</div>", d->wifi_waking ? "Wi-Fi 正在恢复" : n ? "Wi-Fi 已关闭" : "没有可分享的 Wi-Fi");
         return;
     }
-    open = !strcmp(wifi_enc_norm(w->enc), "none");
+    owe = !strcmp(w->enc, "owe");
+    open = wifi_enc_keyless(wifi_enc_norm(w->enc));
     if (!open && !w->key[0]) { snprintf(dst, cap, "<div class='card qrmsg'>还没有设置密码</div>"); return; }
     if (open || strlen(w->key) < sizeof w->key - 1) qr_wifi_text(g_qr_text, sizeof g_qr_text, w->ssid, w->key, open, w->hidden);
     if (!qr_encode(&q, g_qr_text)) {
         g_qr_text[0] = 0;
         o = snprintf(dst, cap, "<div class='card qrmsg'>密码太长，无法生成二维码</div>");
     } else o = snprintf(dst, cap, "<div id='wifi-qr' class='qrbox'></div>");
-    html_esc(name, sizeof name, w->ssid);
-    o += snprintf(dst + o, cap - (size_t)o, "<div class='card qrcap'><div class='qrname'>%s</div><div class='qrsub%s'>%s</div>", name,
-                  open ? " open" : "", d->wifi_waking ? "Wi-Fi 正在恢复" : !d->wifi_enabled ? "Wi-Fi 正在启动" :
-                  open ? "未加密，任何人都能连接" : w->hidden ? "隐藏网络 · 相机扫码连接" : "相机扫码连接");
+    small = html_view_text_width_px(w->ssid, 17) > 272;
+    if (small) html_wrap(name, sizeof name, w->ssid, 14, 272, 272, 2, 0);
+    else       html_esc(name, sizeof name, w->ssid);
+    two = n > 1 && strstr(name, "<br>");      /* a name of two lines and the buttons */
+    if (d->wifi_waking) says = "Wi-Fi 正在恢复";
+    else if (!d->wifi_enabled) says = "Wi-Fi 正在启动";
+    else if (open && !owe) says = "未加密，任何人都能连接";
+    else if (two) says = "";        /* no room, and nothing to warn of */
+    else if (owe) says = w->hidden ? "隐藏网络 · 免密码，已加密" : "免密码，已加密 · 相机扫码连接";
+    else says = w->hidden ? "隐藏网络 · 相机扫码连接" : "相机扫码连接";
+    /* what has to be said under a name of two lines is set closer: the page stays one screen */
+    o += snprintf(dst + o, cap - (size_t)o, "<div class='card qrcap%s'><div class='qrname%s'>%s</div>",
+                  two && says[0] ? " tight" : "", small ? " ln" : "", name);
+    if (says[0]) o += snprintf(dst + o, cap - (size_t)o, "<div class='qrsub%s'>%s</div>", open && !owe ? " open" : "", says);
     if (n > 1) {
         o += snprintf(dst + o, cap - (size_t)o, "<div class='seg seg%d'>", n);
         for (int k = 0; k < n; k++)
@@ -5743,10 +5907,18 @@ static int build_kv(struct kv *t, const char *path)
         snprintf(d.wifi_key, sizeof d.wifi_key, "%s", wifi_key_for(d.wifi_ssid));
     if (d.dps >= 0 && (int32_t)(millis() - g_dps_hold_until) >= 0) g_dps = d.dps;
     g_dial.dps_on = g_dps == 1;
-    if (!strcmp(d.wifi_enc, "none")) strcpy(s_key, "无密码");
+    static char s_ssidw[700], s_keyw[900];   /* the same two for a cell of 176 px at 13 px, broken into lines */
+    int keyless = wifi_enc_keyless(d.wifi_enc);
+    html_wrap(s_ssidw, sizeof s_ssidw, d.wifi_ssid[0] ? d.wifi_ssid : "-", 13, 176, 176, 12, 0);
+    s_keyw[0] = 0;
+    if (keyless) strcpy(s_key, "无密码");
     else if (!d.wifi_key[0]) strcpy(s_key, "-");
-    else if (g_show_key) html_esc(s_key, sizeof s_key, d.wifi_key);
+    else if (g_show_key) {
+        html_esc(s_key, sizeof s_key, d.wifi_key);
+        html_wrap(s_keyw, sizeof s_keyw, d.wifi_key, 13, 176, 176, 12, 0);
+    }
     else { int kn = (int)strlen(d.wifi_key); if (kn > 16) kn = 16; memset(s_key, '*', kn); s_key[kn] = 0; }
+    if (!s_keyw[0]) snprintf(s_keyw, sizeof s_keyw, "%s", s_key);
     snprintf(s_model, sizeof s_model, "%s", d.model[0] ? d.model : "-");
     snprintf(s_fw, sizeof s_fw, "%s", d.fw[0] ? d.fw : "-");
     if (is_cellinfo && !g_sig_read) {
@@ -6287,7 +6459,7 @@ static int build_kv(struct kv *t, const char *path)
     /* ---- shared status bar: native-drawn content over a simple 26px slot ---- */
     {
         g_stat_bat = clampi(d.bat_percent, 0, 100);
-        g_stat_lowbat = d.bat_percent <= 20;
+        g_stat_lowbat = bat_tone(d.bat_percent);
         {
             int ur = 0;
             uint32_t nms = millis();
@@ -6459,15 +6631,15 @@ static int build_kv(struct kv *t, const char *path)
      * a tap target (act:sms:ID) that opens the full message in a dialog. ---- */
     static char s_smslist[131072];
     {
-        int o = 0;
-        for (int si = 0; si < d.sms_n; si++) {
-            char prev[80]; int cut;
+        /* only for a page that shows it, whichever that is (one of functions/ or of one model too): each line is measured */
+        int o = 0, wanted = template_uses(path, "{{SMSLIST}}");
+        s_smslist[0] = 0;
+        for (int si = 0; wanted && si < d.sms_n; si++) {
+            char prev[700];   /* a line of the card: about 20 Chinese characters */
 #ifdef DEVUI_PLAIN_OPENWRT
             if (sms_gone(d.sms[si].id, millis())) continue;
 #endif
-            utf8_trunc(prev, sizeof prev, d.sms[si].text, 40, &cut);
-            char esc[512];
-            html_esc(esc, sizeof esc, prev);
+            html_wrap(prev, sizeof prev, d.sms[si].text, 13, 273, 273, 1, WRAP_FLAT);
             if (o >= (int)sizeof(s_smslist)) break;
 #ifdef DEVUI_PLAIN_OPENWRT
             int is_un = d.sms[si].unread && !sms_local_read(d.sms[si].id, millis());
@@ -6477,11 +6649,10 @@ static int build_kv(struct kv *t, const char *path)
             int wr = snprintf(s_smslist + o, sizeof(s_smslist) - o,
                 "<a href='act:sms:%ld' class='sms%s'>"
                 "<div class='smsh'><span class='smsn'>%s</span><span class='smsd'>%s</span></div>"
-                "<div class='smsp'>%s%s</div></a>",
+                "<div class='smsp'>%s</div></a>",
                 d.sms[si].id,
                 is_un ? " un" : "",
-                d.sms[si].num, d.sms[si].date,
-                esc, cut ? "…" : "");
+                d.sms[si].num, d.sms[si].date, prev);
             if (wr < 0) wr = 0;
             if (wr >= (int)(sizeof(s_smslist) - o)) {
                 o = (int)sizeof(s_smslist) - 1;
@@ -6901,20 +7072,33 @@ static int build_kv(struct kv *t, const char *path)
 #endif
             "</div>",
             g_dial.agg_on ? "on" : "off",
-            (int32_t)(tnow - g_agg_armed_until) < 0 ? "再点关闭" : "聚合",
+            (int32_t)(tnow - g_agg_armed_until) < 0 ? "再点一次" : "聚合",
             g_dial.fan_on ? "on" : "off", g_dial.liq_on ? "on" : "off");
     }
 
     int connected = strstr(d.wan_status, "connect") != NULL;
     int wifi_master = (g_w24 == 1 || g_w5 == 1 || g_w6 == 1);
     /* the 6 GHz switch is there only when a radio is on that band */
-    static char s_w6row[320];
+    static char s_w6row[420];
     s_w6row[0] = 0;
     if (g_w6 >= 0)
         snprintf(s_w6row, sizeof s_w6row,
             "<div class=\"row\"><span class=\"lab\">6 GHz<span class=\"st\">%s</span></span>"
             "<span class=\"ctrl\"><a href=\"act:wifi6\" class=\"sw %s\"><span class=\"kn\"></span></a></span></div>",
-            g_w6 ? "已开启" : "已关闭", g_w6 == 1 ? "on" : "off");
+            g_w6 == 1 && arm_is("wifi6", now_ms) ? wifi_ask_text() : g_w6 ? "已开启" : "已关闭",
+            g_w6 != 1 ? "off" : arm_is("wifi6", now_ms) ? "on ask" : "on");
+    /* the devices on the home page; on the U60 a tap on them goes to the Wi-Fi's QR code (home_wifi_tap) */
+    static char s_homecli[200];
+    {
+        int off = wifi_known_off() && !d.wifi_waking && !atoi(s_clients);   /* (a device on USB still counts) */
+        int link = 0;
+#ifdef DEVUI_PLAIN_OPENWRT
+        link = !dev_is_tf();
+#endif
+        snprintf(s_homecli, sizeof s_homecli, "<%s><span id=\"home-wifi\" class=\"ico-wifi\"></span>%s%s</%s>",
+                 link ? "a href=\"act:homewifi\" class=\"hf hcl\"" : "span class=\"hf\"",
+                 off ? "已关闭" : s_clients, off ? "" : " 台", link ? "a" : "span");
+    }
     int i = 0;
     t[i++] = (struct kv){ "STATUSBAR", s_sbar };
     t[i++] = (struct kv){ "DOTS", g_lock_state == 1 ? "" : s_dots };   /* the lock badge sits there */
@@ -6931,6 +7115,7 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "TA", s_ta };            t[i++] = (struct kv){ "TADIST", s_tadist };
     t[i++] = (struct kv){ "SIGDETAILCARDS", s_signalcards };
     t[i++] = (struct kv){ "CELLBTN", g_show_cellid ? "隐藏" : "显示" };
+    t[i++] = (struct kv){ "HOMECLIENTS", s_homecli };
     t[i++] = (struct kv){ "CLIENTS", s_clients };  t[i++] = (struct kv){ "UPTIME", s_up };
     t[i++] = (struct kv){ "RXSPEED", s_rxs };      t[i++] = (struct kv){ "TXSPEED", s_txs };
     t[i++] = (struct kv){ "RXBYTES", s_rxb };      t[i++] = (struct kv){ "TXBYTES", s_txb };
@@ -6938,7 +7123,9 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "CPU", s_cpu };          t[i++] = (struct kv){ "MEM", s_mem };
     t[i++] = (struct kv){ "QCI", s_qci };          t[i++] = (struct kv){ "AMBR", s_ambr };
     t[i++] = (struct kv){ "SSID", s_ssid };        t[i++] = (struct kv){ "KEY", s_key };
+    t[i++] = (struct kv){ "SSIDW", s_ssidw };      t[i++] = (struct kv){ "KEYW", s_keyw };
     const char *enc_disp = !strcmp(d.wifi_enc, "none") ? "开放（无密码）" :
+                           !strcmp(d.wifi_enc, "owe") ? "OWE（加密，无密码）" :
                            !strcmp(d.wifi_enc, "psk2") ? "WPA2" :
                            !strcmp(d.wifi_enc, "sae-mixed") ? "WPA2/WPA3" :
                            !strcmp(d.wifi_enc, "sae") ? "WPA3" :
@@ -6953,8 +7140,10 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "GENCLASS", genc };
     t[i++] = (struct kv){ "THEME", theme_body_class() };
     t[i++] = (struct kv){ "SHEETCLASS", g_sheet ? "sheet" : "" };   /* opened by an edge pull */
-    t[i++] = (struct kv){ "BATCLASS", d.bat_percent <= 20 ? "low" : "" };
+    t[i++] = (struct kv){ "BATCLASS", bat_tone(d.bat_percent) == 2 ? "low" : bat_tone(d.bat_percent) ? "warn" : "" };
     t[i++] = (struct kv){ "KEYBTN", g_show_key ? "隐藏密码" : "显示密码" };
+    t[i++] = (struct kv){ "KEYREV", keyless ? "" : g_show_key ? "<a href=\"act:revealkey\" class=\"rev\">隐藏密码</a>"
+                                                             : "<a href=\"act:revealkey\" class=\"rev\">显示密码</a>" };
     t[i++] = (struct kv){ "ADBCLASS", adb_on ? "on" : "off" };
     t[i++] = (struct kv){ "ADBSTATE", adb_state };
     t[i++] = (struct kv){ "USBPWRCLASS", usb_reverse ? "on" : "off" };
@@ -7004,11 +7193,11 @@ static int build_kv(struct kv *t, const char *path)
     static char s_usedlab[16], s_simhint[96], s_simtitle[48], s_simdots[640], s_simmsg[96], s_simpad[2400];
     static char s_cmpnum[64], s_cmptext[1100], s_kbd[4200], s_smsnew[160];
     /* today's traffic beside this month's, in the same card (u60pro-cell r38); a service without it: the card as before */
-    static char s_factcls[8], s_todayfact[160], s_fact2l[16], s_fact2v[16], s_wifiqr[1400];
+    static char s_factcls[8], s_todayfact[160], s_fact2l[16], s_fact2v[16], s_wifiqr[1800];
     static char s_homeplan[160];
-    const char *usedcls = "", *ccqr = "";
+    const char *usedcls = "";
     s_homeplan[0] = 0;
-    static char s_wifiedit[800], s_wfencseg[512], s_wfssid[320], s_wfkey[700], s_wfkbd[4200];
+    static char s_wifiedit[900], s_wfencseg[512], s_wfssid[700], s_wfkey[900], s_wfkbd[4200];
     snprintf(s_usedlab, sizeof s_usedlab, "本次已用");
     s_factcls[0] = s_todayfact[0] = s_wifiqr[0] = 0;
     snprintf(s_fact2l, sizeof s_fact2l, "已运行");
@@ -7137,7 +7326,7 @@ static int build_kv(struct kv *t, const char *path)
             }
             ROWS(); KEY(" kn2", "next", "下一步"); ROWE();
         } else {
-            o += kbd_html(s_kbd + o, sizeof s_kbd - o, "kb", g_cmp_layer, "send", now_ms < g_cmp_sending_until ? "发送中" : "发送");
+            o += kbd_html(s_kbd + o, sizeof s_kbd - o, "kb", g_cmp_layer, "send", now_ms < g_cmp_sending_until ? "发送中" : "发送", 0);
         }
 #undef KEY
 #undef ROWS
@@ -7145,50 +7334,68 @@ static int build_kv(struct kv *t, const char *path)
         snprintf(s_kbd + o, sizeof s_kbd - o, "</div>");
     }
     {   /* Wi-Fi quick encryption switcher + edit page (wifi.html & wifiedit.html) */
-        static const struct { const char *v, *lab; } encs[4] = {
-            { "none", "开放" }, { "psk2", "WPA2" }, { "sae-mixed", "混合" }, { "sae", "WPA3" } };
+        /* OWE has a cell only while the hotspot is on it: it is set on the web page, from here one can go back to it
+         * before anything is saved, or away */
+        static const struct { const char *v, *lab; } encs[5] = {
+            { "none", "开放" }, { "owe", "OWE" }, { "psk2", "WPA2" }, { "sae-mixed", "混合" }, { "sae", "WPA3" } };
         const char *cur_enc = wifi_enc_norm(d.wifi_enc);
-        int o = snprintf(s_wifiedit, sizeof s_wifiedit, "<div class='wfbar'><div class='seg seg4 wfseg'>");
-        for (int k = 0; k < 4; k++)
+        int owe = !strcmp(cur_enc, "owe"), ask = arm_is("wifienc:none", now_ms) && strcmp(cur_enc, "none");
+        int o = snprintf(s_wifiedit, sizeof s_wifiedit, "<div class='wfbar'><div class='seg seg%d wfseg'>", owe ? 5 : 4);
+        for (int k = 0; k < 5; k++) {
+            if (k == 1 && !owe) continue;
             o += snprintf(s_wifiedit + o, sizeof s_wifiedit - o,
                           "<a href='act:wifienc:%s' class='segc%s'>%s</a>",
-                          encs[k].v, !strcmp(cur_enc, encs[k].v) ? " seg-on" : "", encs[k].lab);
+                          encs[k].v, !strcmp(cur_enc, encs[k].v) ? " seg-on" : !k && ask ? " seg-ask" : "",
+                          !k && ask ? "再点一次" : encs[k].lab);
+        }
         snprintf(s_wifiedit + o, sizeof s_wifiedit - o,
                  "</div><table class='wf2'><tr><td class='wf2l'><a href='act:wifiqr' class='wfbtn'><span class='acc'>二维码</span></a></td>"
                  "<td class='wf2r'><a href='act:wifiedit' class='wfbtn'><span class='acc'>修改名称与密码</span></a></td></tr></table></div>");
-        if (!dev_is_tf()) ccqr = "<a href=\"act:wifiqr\" class=\"card valrow\"><span class=\"vk\">Wi-Fi 二维码</span><span class=\"vv muted\">手机扫码连接</span></a>";
         wifi_qr_page(s_wifiqr, sizeof s_wifiqr, &d);
-        const char *ed_enc = wifi_enc_norm(g_wf_enc);
-        o = snprintf(s_wfencseg, sizeof s_wfencseg, "<div class='seg seg4 wfseg'>");
-        for (int k = 0; k < 4; k++)
+        owe = !strcmp(g_wf_enc0, "owe");
+        o = snprintf(s_wfencseg, sizeof s_wfencseg, "<div class='seg seg%d wfseg'>", owe ? 5 : 4);
+        for (int k = 0; k < 5; k++) {
+            if (k == 1 && !owe) continue;
             o += snprintf(s_wfencseg + o, sizeof s_wfencseg - o,
                           "<a href='act:wfenc:%s' class='segc%s'>%s</a>",
-                          encs[k].v, !strcmp(ed_enc, encs[k].v) ? " seg-on" : "", encs[k].lab);
+                          encs[k].v, !strcmp(g_wf_enc, encs[k].v) ? " seg-on" : "", encs[k].lab);
+        }
         snprintf(s_wfencseg + o, sizeof s_wfencseg - o, "</div>");
-        char esc[256];
+        /* a name or password longer than its field: smaller, in lines; the end of the password, where one types */
+        char esc[660];
         const char *caret = "<span class='acc'>|</span>";
         if (!g_wf_ssid[0])
             snprintf(s_wfssid, sizeof s_wfssid, "%s<span class='cmpph'>请输入名称</span>", g_wf_field == 0 ? caret : "");
         else {
-            html_esc(esc, sizeof esc, g_wf_ssid);
-            snprintf(s_wfssid, sizeof s_wfssid, "%s%s", esc, g_wf_field == 0 ? caret : "");
+            int big = html_view_text_width_px(g_wf_ssid, 15) <= 216;
+            if (big) html_esc(esc, sizeof esc, g_wf_ssid);
+            else     html_wrap(esc, sizeof esc, g_wf_ssid, 13, 216, 250, 2, 0);
+            snprintf(s_wfssid, sizeof s_wfssid, "%s%s%s%s", big ? "" : "<span class='wfsm'>", esc, big ? "" : "</span>",
+                     g_wf_field == 0 ? caret : "");
         }
-        if (!strcmp(ed_enc, "none")) {
-            snprintf(s_wfkey, sizeof s_wfkey, "<span class='wfdis'>开放热点无需密码</span>");
+        if (wifi_enc_keyless(g_wf_enc)) {
+            snprintf(s_wfkey, sizeof s_wfkey, "<span class='wfdis'>%s</span>",
+                     !strcmp(g_wf_enc, "owe") ? "OWE 无需密码" : "开放热点无需密码");
         } else if (!g_wf_key[0]) {
             snprintf(s_wfkey, sizeof s_wfkey, "%s<span class='cmpph'>请输入密码</span>", g_wf_field == 1 ? caret : "");
         } else {
             char shown[sizeof g_wf_key];
+            int big;
             wf_key_shown(shown, sizeof shown, now_ms);
-            wf_key_lines(s_wfkey, sizeof s_wfkey, shown);
-            if (g_wf_field == 1) { size_t l = strlen(s_wfkey); snprintf(s_wfkey + l, sizeof s_wfkey - l, "%s", caret); }
+            big = html_view_text_width_px(shown, 15) <= 152;
+            if (big) html_esc(esc, sizeof esc, shown);
+            else     html_wrap(esc, sizeof esc, shown, 13, 152, 190, 3, WRAP_TAIL);
+            snprintf(s_wfkey, sizeof s_wfkey, "%s%s%s%s", big ? "" : "<span class='wfsm'>", esc, big ? "" : "</span>",
+                     g_wf_field == 1 ? caret : "");
         }
+        ask = arm_is("wfkb:save", now_ms);
         o = snprintf(s_wfkbd, sizeof s_wfkbd, "<div class='kbd'>");
-        o += kbd_html(s_wfkbd + o, sizeof s_wfkbd - o, "wfkb", g_wf_layer, "save", now_ms < g_wf_saving_until ? "保存中" : "保存");
+        o += kbd_html(s_wfkbd + o, sizeof s_wfkbd - o, "wfkb", g_wf_layer, "save",
+                      now_ms < g_wf_saving_until ? "保存中" : ask ? "再点一次" : "保存", ask);
         snprintf(s_wfkbd + o, sizeof s_wfkbd - o, "</div>");
     }
 #endif
-    static char s_homeqos[256], s_homesim[128], s_ccsim[640];
+    static char s_homeqos[256], s_homesim[128], s_ccsim[900];
     snprintf(s_homeqos, sizeof s_homeqos,
              "<div class=\"home-qos\">QCI <b>%s</b><span class=\"qsep\">·</span>AMBR <b>%s</b></div>",
              s_qci, s_ambr);
@@ -7202,6 +7409,10 @@ static int build_kv(struct kv *t, const char *path)
             if (d.sim_slot == g_simslot_pending || now_ms > g_simslot_until) g_simslot_pending = 0;
             else cur = g_simslot_pending;
         }
+        /* the other card waiting for its second tap; one without a card is paler, and can be taken all the same */
+        int ask1 = cur != 1 && !g_simslot_pending && arm_is("simslot:1", now_ms);
+        int ask2 = cur != 2 && !g_simslot_pending && arm_is("simslot:2", now_ms);
+        int nil1 = !dev_is_tf() && !d.sim1_present, nil2 = !dev_is_tf() && !d.sim2_present;
         snprintf(s_homesim, sizeof s_homesim,
                  "<a href=\"act:sub:control.html\" class=\"hf simchip\">卡 %d</a>", cur);
         snprintf(s_ccsim, sizeof s_ccsim,
@@ -7210,14 +7421,32 @@ static int build_kv(struct kv *t, const char *path)
                  "<a href=\"act:simslot:1\" class=\"segc%s\">%s</a>"
                  "<a href=\"act:simslot:2\" class=\"segc%s\">%s</a>"
                  "</div></div>",
-                 g_simslot_pending ? "切换中…" : (cur == 2 ? "当前卡 2" : "当前卡 1"),
-                 cur == 1 ? " seg-on" : "", d.sim1_present ? "卡 1" : "卡 1 · 无卡",
-                 cur == 2 ? " seg-on" : "", d.sim2_present ? "卡 2" : "卡 2 · 无卡");
+                 g_simslot_pending ? "切换中…" : ask1 || ask2 ? "<span class='askt'>切换会断网</span>" :
+                 (cur == 2 ? "当前卡 2" : "当前卡 1"),
+                 cur == 1 ? " seg-on" : ask1 ? " seg-ask" : nil1 ? " seg-nil" : "",
+                 ask1 ? "再点一次" : d.sim1_present ? "卡 1" : "卡 1 · 无卡",
+                 cur == 2 ? " seg-on" : ask2 ? " seg-ask" : nil2 ? " seg-nil" : "",
+                 ask2 ? "再点一次" : d.sim2_present ? "卡 2" : "卡 2 · 无卡");
     }
 #endif
     t[i++] = (struct kv){ "HOMEQOS", s_homeqos };
     t[i++] = (struct kv){ "HOMESIM", s_homesim };
     t[i++] = (struct kv){ "CCSIM", s_ccsim };
+    /* the home page's line with everything in it is set closer */
+    t[i++] = (struct kv){ "FOOTCLS", s_homesim[0] && s_simhint[0] && otahint[0] ? " tight" : "" };
+    /* the control center: its fourth button (the QR code on the U60, whose theme is chosen on the system page), and the
+     * line at its end without words where the SIM card needs the room */
+    static char s_cctheme[200];
+#ifdef DEVUI_PLAIN_OPENWRT
+    if (!dev_is_tf())
+        snprintf(s_cctheme, sizeof s_cctheme, "<a href=\"act:wifiqr\" class=\"ccb\"><span class=\"ccc\" id=\"cc-qr\"></span>"
+                 "<span class=\"ccl\">二维码</span></a>");
+    else
+#endif
+    snprintf(s_cctheme, sizeof s_cctheme, "<a href=\"act:theme\" class=\"ccb\"><span class=\"ccc\" id=\"cc-theme\"></span>"
+             "<span class=\"ccl\">%s</span></a>", g_themes[g_theme].name);
+    t[i++] = (struct kv){ "CCTHEME", s_cctheme };
+    t[i++] = (struct kv){ "HINTCLS", s_ccsim[0] && !dev_is_tf() ? " slim" : "" };
     t[i++] = (struct kv){ "USEDLABEL", s_usedlab };
     t[i++] = (struct kv){ "FACTCLS", s_factcls };
     t[i++] = (struct kv){ "TODAYFACT", s_todayfact };
@@ -7226,7 +7455,6 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "FACT2L", s_fact2l };
     t[i++] = (struct kv){ "FACT2V", s_fact2v };
     t[i++] = (struct kv){ "WIFIQR", s_wifiqr };
-    t[i++] = (struct kv){ "CCQR", ccqr };
     t[i++] = (struct kv){ "SIMHINT", s_simhint };
     t[i++] = (struct kv){ "SIMTITLE", s_simtitle };
     t[i++] = (struct kv){ "SIMDOTS", s_simdots };
@@ -7245,7 +7473,7 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "WFKEY", s_wfkey };
 #ifdef DEVUI_PLAIN_OPENWRT
     t[i++] = (struct kv){ "WFSSIDCLS", g_wf_field == 0 ? "on" : "" };
-    t[i++] = (struct kv){ "WFKEYCLS", (g_wf_field == 1 && strcmp(g_wf_enc, "none")) ? "on" : "" };
+    t[i++] = (struct kv){ "WFKEYCLS", (g_wf_field == 1 && !wifi_enc_keyless(g_wf_enc)) ? "on" : "" };
 #else
     t[i++] = (struct kv){ "WFSSIDCLS", "" };
     t[i++] = (struct kv){ "WFKEYCLS", "" };
@@ -7284,6 +7512,20 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "GLASSTINTSEG", s_tintseg };
     t[i++] = (struct kv){ "THEMECLASS", "on" };
     t[i++] = (struct kv){ "THEMESTATE", g_themes[g_theme].name };
+    static char s_themeseg[700], s_spunitseg[220];
+    {
+        int o = snprintf(s_themeseg, sizeof s_themeseg, "<div class='seg seg4 thseg'>");
+        for (int k = 0; k < NTHEMES; k++)
+            o += k == g_theme ? snprintf(s_themeseg + o, sizeof s_themeseg - o, "<a href='act:theme:%d' class='segc seg-on'>%s</a>",
+                                         k, g_themes[k].name)
+                              : snprintf(s_themeseg + o, sizeof s_themeseg - o, "<a href='act:theme:%d' class='segc'>"
+                                         "<span class='thdot' style='background:#%06x'></span>%s</a>", k, g_themes[k].a, g_themes[k].name);
+        snprintf(s_themeseg + o, sizeof s_themeseg - o, "</div>");
+        snprintf(s_spunitseg, sizeof s_spunitseg, "<div class='seg seg2 useg'><a href='act:spunit:1' class='segc%s'>Mbps</a>"
+                 "<a href='act:spunit:0' class='segc%s'>MB/s</a></div>", g_speed_bits ? " seg-on" : "", g_speed_bits ? "" : " seg-on");
+    }
+    t[i++] = (struct kv){ "THEMESEG", s_themeseg };
+    t[i++] = (struct kv){ "SPUNITSEG", s_spunitseg };
     t[i++] = (struct kv){ "SPUNITCLASS", g_speed_bits ? "on" : "off" };
     t[i++] = (struct kv){ "SPUNITSTATE", g_speed_bits ? "比特率 Mbps" : "字节率 MB/s" };
     t[i++] = (struct kv){ "SPUNIT", s_spu };
@@ -7332,25 +7574,28 @@ static int build_kv(struct kv *t, const char *path)
     {
         const char *cc = getenv("DEVUI_CHARGE_CMD");
         int has_chg = access(cc && cc[0] ? cc : "/usr/sbin/u60pro-charge", X_OK) == 0;
-        t[i++] = (struct kv){ "PWROFFLBL", g_pwr_confirm == 1 ? (d.charger_connect ? (has_chg ? "关机充电" : "再按一次重启") : "再按一次") : "关机" };
+        t[i++] = (struct kv){ "PWROFFLBL", g_pwr_confirm == 1 ? (d.charger_connect ? (has_chg ? "关机充电" : "再点一次重启") : "再点一次") : "关机" };
     }
 #else
-    t[i++] = (struct kv){ "PWROFFLBL",  g_pwr_confirm == 1 ? "再按一次" : "关机" };
+    t[i++] = (struct kv){ "PWROFFLBL",  g_pwr_confirm == 1 ? "再点一次" : "关机" };
 #endif
     t[i++] = (struct kv){ "PWROFFCLS",  g_pwr_confirm == 1 ? "armed" : "" };
-    t[i++] = (struct kv){ "PWRREBLBL",  g_pwr_confirm == 2 ? "再按一次" : "重启" };
+    t[i++] = (struct kv){ "PWRREBLBL",  g_pwr_confirm == 2 ? "再点一次" : "重启" };
     t[i++] = (struct kv){ "PWRREBCLS",  g_pwr_confirm == 2 ? "armed" : "" };
     t[i++] = (struct kv){ "CURSA", s_cursa };     t[i++] = (struct kv){ "CURNSA", s_curnsa };
     t[i++] = (struct kv){ "CURLTE", s_curlte };   t[i++] = (struct kv){ "CELLLOCK", s_celllock };
     t[i++] = (struct kv){ "NFCCLASS", d.nfc_switch ? "on" : "off" };
     t[i++] = (struct kv){ "NFCSTATE", d.nfc_switch ? "已开启" : "已关闭" };
-    t[i++] = (struct kv){ "WIFICLASS", wifi_master ? "on" : "off" };
-    t[i++] = (struct kv){ "WIFISTATE", d.wifi_waking ? "Wi-Fi 正在恢复" : (g_w24 < 0 && g_w5 < 0 && g_w6 < 0) ? "—" : wifi_master ? "已开启" : "已关闭" };
+    int ask_all = wifi_master && arm_is("wifi", now_ms), ask_24 = g_w24 == 1 && arm_is("wifi24", now_ms),
+        ask_5 = g_w5 == 1 && arm_is("wifi5", now_ms);
+    t[i++] = (struct kv){ "WIFICLASS", ask_all ? "on ask" : wifi_master ? "on" : "off" };
+    t[i++] = (struct kv){ "CCWIFILBL", ask_all ? "再点一次" : "Wi-Fi" };
+    t[i++] = (struct kv){ "WIFISTATE", ask_all ? wifi_ask_text() : d.wifi_waking ? "Wi-Fi 正在恢复" : (g_w24 < 0 && g_w5 < 0 && g_w6 < 0) ? "—" : wifi_master ? "已开启" : "已关闭" };
     t[i++] = (struct kv){ "WIFI6ROW", s_w6row };
-    t[i++] = (struct kv){ "WIFI24CLASS", g_w24 == 1 ? "on" : "off" };
-    t[i++] = (struct kv){ "WIFI24STATE", g_w24 < 0 ? "—" : g_w24 ? "已开启" : "已关闭" };
-    t[i++] = (struct kv){ "WIFI5CLASS", g_w5 == 1 ? "on" : "off" };
-    t[i++] = (struct kv){ "WIFI5STATE", g_w5 < 0 ? "—" : g_w5 ? "已开启" : "已关闭" };
+    t[i++] = (struct kv){ "WIFI24CLASS", ask_24 ? "on ask" : g_w24 == 1 ? "on" : "off" };
+    t[i++] = (struct kv){ "WIFI24STATE", ask_24 ? wifi_ask_text() : g_w24 < 0 ? "—" : g_w24 ? "已开启" : "已关闭" };
+    t[i++] = (struct kv){ "WIFI5CLASS", ask_5 ? "on ask" : g_w5 == 1 ? "on" : "off" };
+    t[i++] = (struct kv){ "WIFI5STATE", ask_5 ? wifi_ask_text() : g_w5 < 0 ? "—" : g_w5 ? "已开启" : "已关闭" };
     t[i++] = (struct kv){ "DPSCLASS", g_dps == 1 ? "on" : "off" };
     t[i++] = (struct kv){ "DPSSTATE", g_dps < 0 ? "—" : g_dps ? "已开启" : "已关闭" };
     t[i++] = (struct kv){ "PSMCLASS", g_wpsm == 1 ? "on" : "off" };
@@ -7389,7 +7634,9 @@ static int build_kv(struct kv *t, const char *path)
     else s_lockaux[0] = 0;
     t[i++] = (struct kv){ "PINDOTS", s_pindots };
     t[i++] = (struct kv){ "LOCKAUX", s_lockaux };
-    t[i++] = (struct kv){ "LOCKTITLE", g_lock_state == 2 ? "设置锁屏密码" : "请输入锁屏密码" };
+    t[i++] = (struct kv){ "LOCKTITLE", g_lock_state != 2 ? "请输入锁屏密码" :
+                                      g_pin_miss ? "<span class='pinbad'>两次不一致，重新设置</span>" :
+                                      g_pin_first[0] ? "再输一次" : "设置锁屏密码" };
     t[i++] = (struct kv){ "LOCKMSG", g_lock_err ? "<div class='lock-err'>密码错误</div>" : "" };
     t[i++] = (struct kv){ "LOCKCLASS", lock_enabled() ? "on" : "off" };
     t[i++] = (struct kv){ "LOCKSTATE", lock_enabled() ? "已开启" : "已关闭" };
@@ -8251,6 +8498,7 @@ static int sheet_pull_begin(drm_disp_t *d, int dir, int sy, int maxs)
     int which, closing;
     char sub[sizeof g_subpage], sub_path[sizeof g_subpage_path];
     int sheet = g_sheet, scroll = g_scroll;
+    struct arm arm = g_arm;      /* a tap waiting for its second one goes with the page, not with the pull */
 
     if (!sheet_pull_target(dir, sy, H, maxs, &which, &closing)) return 0;
 
@@ -8275,6 +8523,7 @@ static int sheet_pull_begin(drm_disp_t *d, int dir, int sy, int maxs)
     snprintf(g_subpage_path, sizeof g_subpage_path, "%s", sub_path);
     g_sheet = sheet;
     g_scroll = scroll;
+    g_arm = arm;
     invalidate_render_html_cache();
 
     g_pull.active = 1;
@@ -8435,6 +8684,7 @@ static int back_pull_begin(drm_disp_t *d)
 {
     char sub[sizeof g_subpage], sub_path[sizeof g_subpage_path];
     int scroll = g_scroll;
+    struct arm arm = g_arm;
     if ((size_t)d->pitch_px * d->height > 320 * 480) return 0;
     snprintf(sub, sizeof sub, "%s", g_subpage);
     snprintf(sub_path, sizeof sub_path, "%s", g_subpage_path);
@@ -8447,6 +8697,7 @@ static int back_pull_begin(drm_disp_t *d)
     snprintf(g_subpage, sizeof g_subpage, "%s", sub);   /* back where we were until the release */
     snprintf(g_subpage_path, sizeof g_subpage_path, "%s", sub_path);
     g_scroll = scroll;
+    g_arm = arm;
     invalidate_render_html_cache();
     g_back.active = 1;
     g_back.x = 0;
@@ -8482,6 +8733,14 @@ static void back_pull_end(drm_disp_t *d, int dx, int quick)
 static void capture_fb(drm_disp_t *d);   /* fwd: fb snapshot for modal overlay */
 static void render_sms_overlay(drm_disp_t *d, int restore_background);
 
+/* what was typed on the PIN pad is forgotten */
+static void pin_drop(void)
+{
+    memset(g_pin_entry, 0, sizeof g_pin_entry);
+    memset(g_pin_first, 0, sizeof g_pin_first);
+    g_pin_miss = g_lock_err = 0;
+}
+
 /* Locking (screen off, the idle minute, the power key, start) leaves nothing
  * half open: a message dialog, a band / signal dialog, a pulled sheet, the home
  * speed test, an armed delete / power / restart tap.  An overlay replaces the
@@ -8492,7 +8751,9 @@ static void enter_lock(int setup)
 {
     g_lock_state = setup ? 2 : 1;
     g_lock_hold = 0;
-    g_pin_entry[0] = 0; g_lock_err = 0; g_scroll = 0;
+    pin_drop();
+    g_scroll = 0;
+    arm_clear();
     g_modal = 0;
     g_sms_open = -1;
     g_sms_scroll = g_sms_scroll_max = 0;
@@ -8516,6 +8777,48 @@ static void enter_lock(int setup)
     g_pull.active = 0;
     g_back.active = 0;
     invalidate_render_html_cache();
+}
+
+/* A key of the PIN pad; the fourth digit is the answer, there is no confirm key.  Setting a PIN on the U60 takes it
+ * twice.  Returns 1 when what is typed starts over (the taps still queued were for what was there before); the digit
+ * that ended it tapped again at once is the same finger bouncing. */
+static int pin_key(const char *k, uint32_t now)
+{
+    static char last;
+    int len = (int)strlen(g_pin_entry);
+    if (!strcmp(k, "del")) {
+        if (len > 0) g_pin_entry[len - 1] = 0;
+        g_lock_err = g_pin_miss = 0;
+        return 0;
+    }
+    if (k[0] < '0' || k[0] > '9' || k[1]) return 0;
+    if (g_lock_state == 2 && !len && last == k[0] && (g_pin_first[0] || g_pin_miss) &&
+        (int32_t)(now - g_pin_turn_at) < ARM_DUP_MS) return 0;
+    last = k[0];
+    if (len < 4) { g_pin_entry[len] = k[0]; g_pin_entry[len + 1] = 0; len++; g_lock_err = g_pin_miss = 0; }
+    if (len < 4) return 0;
+    if (g_lock_state != 2) {
+        int ok = !strcmp(g_pin_entry, g_pin);
+        g_pin_entry[0] = 0;
+        g_lock_err = !ok;                      /* wrong: keep the pad, show the error */
+        if (ok) g_lock_state = 0;
+        return 0;
+    }
+    g_pin_turn_at = now;
+    if (!dev_is_tf() && !g_pin_first[0]) {     /* typed once: again, from nothing */
+        memcpy(g_pin_first, g_pin_entry, sizeof g_pin_first);
+        g_pin_entry[0] = 0;
+        return 1;
+    }
+    if (!dev_is_tf() && strcmp(g_pin_entry, g_pin_first)) {
+        pin_drop();
+        g_pin_miss = 1;
+        return 1;
+    }
+    save_pin(g_pin_entry);                     /* store + enable */
+    pin_drop();
+    g_lock_state = 0;
+    return 1;
 }
 
 /* No dialog is ever drawn over, or takes the taps of, the lock screen. */
@@ -9458,10 +9761,11 @@ static void cmp_key(const char *k, uint32_t now)
 /* the keyboard of the Wi-Fi name and password */
 static void wf_key(const char *k, uint32_t now)
 {
-    int is_key = g_wf_field == 1 && strcmp(g_wf_enc, "none") != 0;
+    int is_key = g_wf_field == 1 && !wifi_enc_keyless(g_wf_enc);
     char *f = is_key ? g_wf_key : g_wf_ssid;
     size_t max_len = is_key ? 63 : 32;
     size_t n = strlen(f);
+    if (strcmp(k, "save")) arm_clear();
     if (now < g_wf_saving_until) { /* saving */ }
     else if (!strcmp(k, "del")) {
         while (n && ((unsigned char)f[n - 1] & 0xC0) == 0x80) n--;
@@ -9470,15 +9774,24 @@ static void wf_key(const char *k, uint32_t now)
     else if (kbd_layer_key(k, &g_wf_layer)) { }
     else if (!strcmp(k, "save")) {
         size_t sn = strlen(g_wf_ssid), kn = strlen(g_wf_key);
-        const char *enc = wifi_enc_norm(g_wf_enc);
+        /* what stays as the service has it and is not sent: OWE, a security not known here, and with it an untouched password */
+        const char *enc = g_wf_enc;
+        int kept = !enc[0] && !strcmp(g_wf_key, g_wf_key0);
         if (!sn) { g_wf_field = 0; snprintf(g_toast, sizeof g_toast, "请输入名称"); g_toast_until = now + 1800; }
         else if (sn > 32) { g_wf_field = 0; snprintf(g_toast, sizeof g_toast, "名称不能超过 32 字节"); g_toast_until = now + 1800; }
-        else if (strcmp(enc, "none") && (kn < 8 || kn > 63)) {
+        else if (!wifi_enc_keyless(enc) && !kept && (kn < 8 || kn > 63)) {
             g_wf_field = 1; snprintf(g_toast, sizeof g_toast, "密码需 8-63 位字符"); g_toast_until = now + 1800;
+        } else if (!strcmp(enc, "none") && strcmp(g_wf_enc0, "none") && !arm_ask("wfkb:save", now)) {
+            /* the hotspot would be open: once more */
         } else {
             char es[128], ek[256], params[512];
             json_body(es, sizeof es, g_wf_ssid);
-            if (!strcmp(enc, "none")) {
+            if (!strcmp(enc, "owe") || kept) {
+                snprintf(params, sizeof params, "{\"ssid\":\"%s\"}", es);
+            } else if (!enc[0]) {
+                json_body(ek, sizeof ek, g_wf_key);
+                snprintf(params, sizeof params, "{\"ssid\":\"%s\",\"key\":\"%s\"}", es, ek);
+            } else if (!strcmp(enc, "none")) {
                 snprintf(params, sizeof params, "{\"ssid\":\"%s\",\"encryption\":\"none\"}", es);
             } else if (kn == 63 && !strcmp(g_wf_key, g_wf_key0)) {
                 /* untouched, and maybe the start of a longer WPA3 one set on the web page: the service keeps its own */
@@ -9496,6 +9809,83 @@ static void wf_key(const char *k, uint32_t now)
         f[n] = (char)kbd_char(k, g_wf_layer); f[n + 1] = 0;
         if (g_wf_layer == KBD_UPPER) g_wf_layer = KBD_LOWER;
         if (is_key) g_wf_peek_until = (now + 1200) | 1;
+    }
+}
+
+/* the edit page above its keyboard: the security (wfenc:), the field to type in (wff:), a random password (wfrand).
+ * A hotspot without a password has no field for one: open, a tap there asks for one; OWE stays as it is. */
+static void wifi_edit_tap(const char *a, uint32_t now)
+{
+    if (!strncmp(a, "wfenc:", 6)) {
+        const char *enc = a + 6;
+        if (!wifi_enc_settable(enc) && (strcmp(enc, "owe") || strcmp(g_wf_enc0, "owe"))) return;
+        snprintf(g_wf_enc, sizeof g_wf_enc, "%s", enc);
+        if (wifi_enc_keyless(enc)) g_wf_field = 0;
+        else if (strlen(g_wf_key) < 8) g_wf_field = 1;
+    } else if (!strncmp(a, "wff:", 4)) {
+        g_wf_field = a[4] == '1' && strcmp(g_wf_enc, "owe");
+        if (g_wf_field && !strcmp(g_wf_enc, "none")) snprintf(g_wf_enc, sizeof g_wf_enc, "sae-mixed");
+    } else {
+        wifi_gen_pass(g_wf_key, sizeof g_wf_key);
+        if (wifi_enc_keyless(g_wf_enc)) snprintf(g_wf_enc, sizeof g_wf_enc, "sae-mixed");
+        g_wf_field = 1;
+        g_wf_show = 1;       /* to be read or written down */
+        snprintf(g_toast, sizeof g_toast, "已生成随机密码");
+        g_toast_until = now + 1600;
+    }
+}
+
+/* the security on the Wi-Fi page: sent at once, except open, which asks for a second tap; to one with a password from a
+ * hotspot that has none long enough, the edit page first */
+static void wifi_enc_tap(const char *enc, uint32_t now)
+{
+    static devui_data_t snap;
+    size_t kn;
+    if (!wifi_enc_settable(enc)) return;
+    if (!data_refresh(&snap)) memset(&snap, 0, sizeof snap);
+    if (now < g_wf_saving_until || !strcmp(enc, wifi_enc_norm(snap.wifi_enc))) { arm_clear(); return; }
+    if (!strcmp(enc, "none") && !arm_ask("wifienc:none", now)) return;
+    kn = strlen(snap.wifi_key);
+    if (!strcmp(enc, "none") || (kn >= 8 && (kn <= 63 || !strcmp(enc, "sae")))) {
+        char params[64];
+        snprintf(params, sizeof params, "{\"encryption\":\"%s\"}", enc);
+        datad_control_async("wifi.config.set", params, NULL);
+        g_wf_saving_until = now + 15000;
+        snprintf(g_toast, sizeof g_toast, "正在保存");
+        g_toast_until = now + 1600;
+    } else {
+        wifi_edit_load(&snap, enc, 1);
+        if (subpage_open("wifiedit.html")) { g_modal = 0; g_sms_open = -1; invalidate_render_html_cache(); }
+        snprintf(g_toast, sizeof g_toast, "请先设置 8 位以上密码");
+        g_toast_until = now + 2200;
+    }
+}
+
+/* the other SIM card, on the control center: two taps, the link goes with it */
+static void sim_slot_tap(int slot, uint32_t now)
+{
+    int cur = g_simslot_pending ? g_simslot_pending : (g_sim_slot == 2 ? 2 : 1);
+    char a[16], params[32];
+    if (!g_sim_dual || (slot != 1 && slot != 2) || slot == cur || (g_simslot_pending && now < g_simslot_until)) { arm_clear(); return; }
+    snprintf(a, sizeof a, "simslot:%d", slot);
+    if (!arm_ask(a, now)) return;
+    snprintf(params, sizeof params, "{\"slot\":%d}", slot);
+    datad_control_async("sim.set_slot", params, NULL);
+    g_simslot_pending = slot;
+    g_simslot_until = now + 25000;
+    snprintf(g_toast, sizeof g_toast, "正在切换至卡 %d", slot);
+    g_toast_until = now + 3000;
+}
+
+/* the devices on the home page: the QR code to join with, or the Wi-Fi page while Wi-Fi is off */
+static void home_wifi_tap(void)
+{
+    static devui_data_t snap;
+    if (g_lock_state) return;
+    if (!data_refresh(&snap)) snap.wifi_waking = 0;
+    if (wifi_known_off() && !snap.wifi_waking ? subpage_open("wifi.html") : wifi_qr_open()) {
+        g_modal = 0; g_sms_open = -1;
+        invalidate_render_html_cache();
     }
 }
 
@@ -9628,6 +10018,69 @@ static void factory_tick(int live, uint32_t now, int *need_render)
     *need_render = 1;
 }
 #endif
+
+/* The Wi-Fi switches.  Off asks for a second tap while devices are on the Wi-Fi and it takes all of it down (the master,
+ * the last band that is on); on never asks.  One waiting for its second tap when the Wi-Fi went off some other way is
+ * dropped: that tap is not to switch it on.  1: go on. */
+static int wifi_off_ok(const char *a, int on, int last, uint32_t now)
+{
+    if (arm_bounce(a, now)) return 0;
+    if (!on) {
+        int waited = arm_held(a);
+        arm_clear();
+        return !waited;
+    }
+    if (arm_is(a, now) || (last && wifi_devices() > 0)) return arm_ask(a, now);
+    return 1;
+}
+
+static void wifi_master_tap(uint32_t now)   /* both main bands (wlan0+wlan2) */
+{
+    int on = (g_w24 == 1 || g_w5 == 1 || g_w6 == 1);
+    const char *ic = on ? "down" : "up";
+    char cmd[160];
+    if (!wifi_off_ok("wifi", on, 1, now)) return;
+    if (dev_is_tf())   /* TopFlow: wlan0 is the only main AP netdev */
+        snprintf(cmd, sizeof cmd, "ifconfig wlan0 %s >/dev/null 2>&1", ic);
+    else
+        snprintf(cmd, sizeof cmd,
+            "(ifconfig wlan0 %s; ifconfig wlan2 %s) >/dev/null 2>&1", ic, ic);
+    datad_control_async("wifi.set_module",
+                        on ? "{\"enabled\":false}" : "{\"enabled\":true}", cmd);
+#ifdef DEVUI_PLAIN_OPENWRT
+    if (g_w24 >= 0) g_w24 = !on;
+    if (g_w5 >= 0) g_w5 = !on;
+#else
+    g_w24 = g_w5 = !on;
+#endif
+    if (g_w6 >= 0) g_w6 = !on;
+    g_wifi_hold_until = now + 8000;
+}
+
+static void wifi_band_tap(const char *a, uint32_t now)   /* wifi24, wifi5, wifi6 */
+{
+    int *w = !strcmp(a, "wifi24") ? &g_w24 : !strcmp(a, "wifi5") ? &g_w5 : &g_w6;
+    int on = *w == 1;
+    if (!wifi_off_ok(a, on, (g_w24 == 1) + (g_w5 == 1) + (g_w6 == 1) == 1, now)) return;
+    if (w == &g_w6) {          /* a radio on 6 GHz: no netdev to fall back on */
+        datad_control_async("wifi.radio.set", on ? "{\"band\":\"6g\",\"enabled\":false}"
+                                                 : "{\"band\":\"6g\",\"enabled\":true}", NULL);
+    } else {
+        int is24 = w == &g_w24;
+        char cmd[120], params[48];
+        snprintf(cmd, sizeof cmd, "ifconfig %s %s >/dev/null 2>&1",
+                 dev_is_tf() ? "wlan0" : is24 ? "wlan0" : "wlan2", on ? "down" : "up");
+        snprintf(params, sizeof params, "{\"band\":\"%s\",\"enabled\":%s}",
+                 is24 ? "2g" : "5g", on ? "false" : "true");
+        /* datad refuses layouts the firmware cannot start (last band,
+         * three APs on U60 Pro); the next wifi.state read shows that. */
+        /* no netdev to fall back on for the TopFlow 2.4G radio */
+        datad_control_async("wifi.radio.set", params,
+                            dev_is_tf() && is24 ? NULL : cmd);
+    }
+    *w = !on;
+    g_wifi_hold_until = now + 8000;
+}
 
 int main(void)
 {
@@ -9839,6 +10292,7 @@ int main(void)
                     screen_on(&disp, g_charge_boot ? NULL : CUR_PATH);
             }
         } else if (ev == KEY_EV_LONG) {
+            arm_clear();
             scroll_inertia = 0; scroll_track_valid = 0; scroll_v = 0.0f;
             if (ext_ok && devui_ext_active(&ext) && !g_lock_state) {
                 if (!backlight_is_on()) screen_on_ext(&disp, &ext);
@@ -10118,27 +10572,10 @@ int main(void)
                 if (strncmp(act, "act:", 4)) continue;
                 const char *a = act + 4;
                 if (!strncmp(a, "pin:", 4)) {
-                    const char *k = a + 4;
-                    int len = (int)strlen(g_pin_entry);
-                    if (!strcmp(k, "del")) {
-                        if (len > 0) g_pin_entry[len - 1] = 0;
-                        g_lock_err = 0;
-                    } else if (k[0] >= '0' && k[0] <= '9' && !k[1]) {
-                        if (len < 4) { g_pin_entry[len] = k[0]; g_pin_entry[len + 1] = 0; len++; g_lock_err = 0; }
-                        if (len == 4) {                       /* auto-submit */
-                            if (g_lock_state == 2) {          /* setup: store + enable */
-                                save_pin(g_pin_entry);
-                                g_pin_entry[0] = 0; g_lock_state = 0;
-                            } else if (!strcmp(g_pin_entry, g_pin)) {   /* unlock ok */
-                                g_pin_entry[0] = 0; g_lock_err = 0; g_lock_state = 0;
-                            } else {                          /* wrong: keep pad, show error */
-                                g_pin_entry[0] = 0; g_lock_err = 1;
-                            }
-                        }
-                    }
                     need_render = 1;
+                    if (pin_key(a + 4, now)) { touch_input_clear_taps(&touch); break; }
                 } else if (!strcmp(a, "lockcancel")) {        /* abort PIN setup */
-                    g_pin_entry[0] = 0; g_lock_err = 0; g_lock_state = 0; need_render = 1;
+                    pin_drop(); g_lock_state = 0; need_render = 1;
                 }
             }
 #ifdef DEVUI_PLAIN_OPENWRT
@@ -10407,6 +10844,7 @@ int main(void)
                      * goes on as a scroll or a pull, the value untouched. */
                     switch (ctrl_arm_decide(x - down_x, y - down_y)) {
                     case CTRL_TAKE:
+                        arm_clear();
                         if (armed == 4) {
                             segging = 1;
                             g_segdrag = seg_which;
@@ -10535,6 +10973,7 @@ int main(void)
                 int rel_dx = x - down_x, rel_dy = y - down_y;
                 if (armed && dragging && rel_dx * rel_dx + rel_dy * rel_dy <= 14 * 14) {
                     /* a tap on an armed control sets it where the finger was */
+                    arm_clear();
                     if (armed == 4) {
                         segging = 1;
                     } else {
@@ -10633,6 +11072,7 @@ int main(void)
                     const char *act = tap_action(x, y);
                     if (!strncmp(act, "act:", 4)) {
                         const char *a = act + 4;
+                        if (!arm_held(a)) arm_clear();   /* another control: the one that waited does not any more */
 #ifdef DEVUI_PLAIN_OPENWRT
                         /* On plain OpenWrt reverse charging, the network function of the USB port and NFC go
                          * to the system's own services; the vendor firmware's ADB, tethering and Wi-Fi
@@ -10773,17 +11213,12 @@ int main(void)
                             goto action_done;
                         }
                         if (!strncmp(a, "simslot:", 8)) {
-                            int slot = atoi(a + 8);
-                            int cur = g_simslot_pending ? g_simslot_pending : (g_sim_slot == 2 ? 2 : 1);
-                            if (g_sim_dual && (slot == 1 || slot == 2) && slot != cur && !(g_simslot_pending && now < g_simslot_until)) {
-                                char params[32];
-                                snprintf(params, sizeof params, "{\"slot\":%d}", slot);
-                                datad_control_async("sim.set_slot", params, NULL);
-                                g_simslot_pending = slot;
-                                g_simslot_until = now + 25000;
-                                snprintf(g_toast, sizeof g_toast, "正在切换至卡 %d", slot);
-                                g_toast_until = now + 3000;
-                            }
+                            sim_slot_tap(atoi(a + 8), now);
+                            need_render = 1;
+                            goto action_done;
+                        }
+                        if (!strcmp(a, "homewifi")) {
+                            home_wifi_tap();
                             need_render = 1;
                             goto action_done;
                         }
@@ -10808,62 +11243,18 @@ int main(void)
                         if (!strcmp(a, "wifiedit")) {
                             devui_data_t snap;
                             if (!data_refresh(&snap)) memset(&snap, 0, sizeof snap);
-                            wifi_edit_load(&snap, NULL, !strcmp(wifi_enc_norm(snap.wifi_enc), "none") ? 0 : 1);
+                            wifi_edit_load(&snap, NULL, wifi_enc_keyless(wifi_enc_norm(snap.wifi_enc)) ? 0 : 1);
                             if (subpage_open("wifiedit.html")) { g_modal = 0; g_sms_open = -1; invalidate_render_html_cache(); }
                             need_render = 1;
                             goto action_done;
                         }
                         if (!strncmp(a, "wifienc:", 8)) {
-                            const char *enc = a + 8;
-                            if (!strcmp(enc, "none") || !strcmp(enc, "psk2") || !strcmp(enc, "sae-mixed") || !strcmp(enc, "sae")) {
-                                devui_data_t snap;
-                                if (!data_refresh(&snap)) memset(&snap, 0, sizeof snap);
-                                if (now >= g_wf_saving_until && strcmp(enc, wifi_enc_norm(snap.wifi_enc))) {
-                                    size_t kn = strlen(snap.wifi_key);
-                                    int key_ok = !strcmp(enc, "none") || (kn >= 8 && (kn <= 63 || !strcmp(enc, "sae")));
-                                    if (key_ok) {
-                                        char params[64];
-                                        snprintf(params, sizeof params, "{\"encryption\":\"%s\"}", enc);
-                                        datad_control_async("wifi.config.set", params, NULL);
-                                        g_wf_saving_until = now + 15000;
-                                        snprintf(g_toast, sizeof g_toast, "正在保存");
-                                        g_toast_until = now + 1600;
-                                    } else {
-                                        wifi_edit_load(&snap, enc, 1);
-                                        if (subpage_open("wifiedit.html")) { g_modal = 0; g_sms_open = -1; invalidate_render_html_cache(); }
-                                        snprintf(g_toast, sizeof g_toast, "请先设置 8 位以上密码");
-                                        g_toast_until = now + 2200;
-                                    }
-                                }
-                            }
+                            wifi_enc_tap(a + 8, now);
                             need_render = 1;
                             goto action_done;
                         }
-                        if (!strncmp(a, "wfenc:", 6)) {
-                            const char *enc = a + 6;
-                            if (!strcmp(enc, "none") || !strcmp(enc, "psk2") || !strcmp(enc, "sae-mixed") || !strcmp(enc, "sae")) {
-                                snprintf(g_wf_enc, sizeof g_wf_enc, "%s", enc);
-                                if (!strcmp(enc, "none") && g_wf_field == 1) g_wf_field = 0;
-                                else if (strcmp(enc, "none") && strlen(g_wf_key) < 8) g_wf_field = 1;
-                            }
-                            need_render = 1;
-                            goto action_done;
-                        }
-                        if (!strncmp(a, "wff:", 4)) {
-                            if (a[4] == '1') {
-                                if (!strcmp(g_wf_enc, "none")) snprintf(g_wf_enc, sizeof g_wf_enc, "sae-mixed");
-                                g_wf_field = 1;
-                            } else g_wf_field = 0;
-                            need_render = 1;
-                            goto action_done;
-                        }
-                        if (!strcmp(a, "wfrand")) {
-                            wifi_gen_pass(g_wf_key, sizeof g_wf_key);
-                            if (!strcmp(g_wf_enc, "none")) snprintf(g_wf_enc, sizeof g_wf_enc, "sae-mixed");
-                            g_wf_field = 1;
-                            g_wf_show = 1;       /* to be read or written down */
-                            snprintf(g_toast, sizeof g_toast, "已生成随机密码");
-                            g_toast_until = now + 1600;
+                        if (!strncmp(a, "wfenc:", 6) || !strncmp(a, "wff:", 4) || !strcmp(a, "wfrand")) {
+                            wifi_edit_tap(a, now);
                             need_render = 1;
                             goto action_done;
                         }
@@ -10946,6 +11337,15 @@ int main(void)
                             g_toast_until = now + 1600;
                             need_render = 1;
                         }
+                        else if (!strncmp(a, "theme:", 6)) {   /* one of the four, on the system page */
+                            int k = a[6] >= '0' && a[6] <= '9' && !a[7] ? a[6] - '0' : -1;
+                            if (k >= 0 && k < NTHEMES && k != g_theme) {
+                                g_theme = k;
+                                save_settings();
+                                apply_glass();
+                            }
+                            need_render = 1;
+                        }
                         else if (!strcmp(a, "revealkey")) { g_show_key = !g_show_key; need_render = 1; }
                         else if (!strcmp(a, "revealcell")) { g_show_cellid = !g_show_cellid; need_render = 1; }
                         else if (!strcmp(a, "revealimei")) { g_show_imei = !g_show_imei; need_render = 1; }
@@ -10962,6 +11362,11 @@ int main(void)
                             need_render = 1;
                         }
                         else if (!strcmp(a, "spunit"))    { g_speed_bits = !g_speed_bits; save_settings(); need_render = 1; }
+                        else if (!strcmp(a, "spunit:1") || !strcmp(a, "spunit:0")) {
+                            int bits = a[7] == '1';
+                            if (bits != g_speed_bits) { g_speed_bits = bits; save_settings(); }
+                            need_render = 1;
+                        }
                         else if (!strcmp(a, "batpct"))    { g_show_batpct = !g_show_batpct; save_settings(); need_render = 1; }
                         else if (!strcmp(a, "sbspeed"))   { g_show_sbspeed = !g_show_sbspeed; save_settings(); need_render = 1; }
                         else if (!strcmp(a, "textadapt")) {
@@ -11003,50 +11408,9 @@ int main(void)
                             datad_control_async("nfc.set", on ? "{\"enabled\":true}" : "{\"enabled\":false}", cmd);
                             need_render = 1;
                         }
-                        else if (!strcmp(a, "wifi")) {   /* master: both main bands (wlan0+wlan2) */
-                            int on = (g_w24 == 1 || g_w5 == 1 || g_w6 == 1);
-                            const char *ic = on ? "down" : "up";
-                            char cmd[160];
-                            if (dev_is_tf())   /* TopFlow: wlan0 is the only main AP netdev */
-                                snprintf(cmd, sizeof cmd, "ifconfig wlan0 %s >/dev/null 2>&1", ic);
-                            else
-                                snprintf(cmd, sizeof cmd,
-                                    "(ifconfig wlan0 %s; ifconfig wlan2 %s) >/dev/null 2>&1", ic, ic);
-                            datad_control_async("wifi.set_module",
-                                                on ? "{\"enabled\":false}" : "{\"enabled\":true}", cmd);
-#ifdef DEVUI_PLAIN_OPENWRT
-                            if (g_w24 >= 0) g_w24 = !on;
-                            if (g_w5 >= 0) g_w5 = !on;
-#else
-                            g_w24 = g_w5 = !on;
-#endif
-                            if (g_w6 >= 0) g_w6 = !on;
-                            g_wifi_hold_until = now + 8000;
-                            need_render = 1;
-                        }
-                        else if (!strcmp(a, "wifi6")) {   /* a radio on 6 GHz: no netdev to fall back on */
-                            int on = g_w6 == 1;
-                            datad_control_async("wifi.radio.set", on ? "{\"band\":\"6g\",\"enabled\":false}"
-                                                                     : "{\"band\":\"6g\",\"enabled\":true}", NULL);
-                            g_w6 = !on;
-                            g_wifi_hold_until = now + 8000;
-                            need_render = 1;
-                        }
-                        else if (!strcmp(a, "wifi24") || !strcmp(a, "wifi5")) {
-                            int is24 = !strcmp(a, "wifi24");
-                            int on = (is24 ? g_w24 : g_w5) == 1;
-                            char cmd[120], params[48];
-                            snprintf(cmd, sizeof cmd, "ifconfig %s %s >/dev/null 2>&1",
-                                     dev_is_tf() ? "wlan0" : is24 ? "wlan0" : "wlan2", on ? "down" : "up");
-                            snprintf(params, sizeof params, "{\"band\":\"%s\",\"enabled\":%s}",
-                                     is24 ? "2g" : "5g", on ? "false" : "true");
-                            /* datad refuses layouts the firmware cannot start (last band,
-                             * three APs on U60 Pro); the next wifi.state read shows that. */
-                            /* no netdev to fall back on for the TopFlow 2.4G radio */
-                            datad_control_async("wifi.radio.set", params,
-                                                dev_is_tf() && is24 ? NULL : cmd);
-                            if (is24) g_w24 = !on; else g_w5 = !on;
-                            g_wifi_hold_until = now + 8000;
+                        else if (!strcmp(a, "wifi")) { wifi_master_tap(now); need_render = 1; }
+                        else if (!strcmp(a, "wifi24") || !strcmp(a, "wifi5") || !strcmp(a, "wifi6")) {
+                            wifi_band_tap(a, now);
                             need_render = 1;
                         }
                         else if (dev_is_tf() && !strcmp(a, "agg")) {
@@ -11411,6 +11775,9 @@ action_done:
         /* dismiss the toast after its timeout */
         if (g_toast[0] && now >= g_toast_until) { g_toast[0] = 0; need_render = 1; }
 
+        /* no second tap came (while a finger is down the page stays as it is) */
+        if (!dragging && !scroll_inertia && arm_tick(now)) need_render = 1;
+
         /* power-menu armed state auto-reverts if the second tap doesn't come */
         if (g_pwr_confirm && now >= g_pwr_until) { g_pwr_confirm = 0; if (menu) need_render = 1; }
 
@@ -11509,6 +11876,7 @@ action_done:
                 render_ext_view(&disp, &ext);
             else
                 render(&disp, CUR_PATH);
+            arm_shown(millis());
         }
         /* the live wallpaper plays on the lock screen (and the home page) left alone */
         int live_ok = g_wp_live && html_view_live_frames() > 0 && backlight_is_on() && !pressed &&

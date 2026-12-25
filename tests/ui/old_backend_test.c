@@ -85,6 +85,8 @@ static int era(const char *name)
     /* the switches a service does not have are not there */
     const char *h = sub("wifi.html");
     check(!!strstr(h, "act:nfc") == seq29, "the NFC row where the service has it");
+    check(!strstr(h, "act:wifienc:owe"), "no OWE");
+    if (!none) check(d.guest_clients == 0, "no guest service: nobody counted");
     h = sub("control.html");
     check(!!strstr(h, "反向充电") == seq29, "control center: reverse charging where the service has it");
     h = page_html(g_pages[sys]);

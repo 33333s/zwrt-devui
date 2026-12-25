@@ -12,10 +12,11 @@
   </div>
 
   <div class="cc-grid">
-    <a href="act:wifi" class="ccb {{WIFICLASS}}"><span class="ccc" id="cc-wifi"></span><span class="ccl">Wi-Fi</span></a>
+    <a href="act:wifi" class="ccb {{WIFICLASS}}"><span class="ccc" id="cc-wifi"></span><span class="ccl">{{CCWIFILBL}}</span></a>
     {{CCNFC}}
     <a href="act:dps" class="ccb {{DPSCLASS}}"><span class="ccc" id="cc-dps"></span><span class="ccl">直供电</span></a>
-    <a href="act:theme" class="ccb"><span class="ccc" id="cc-theme"></span><span class="ccl">{{THEMESTATE}}</span></a>
+    <!-- U60: the Wi-Fi QR code; TopFlow and the vendor firmware: the theme -->
+    {{CCTHEME}}
   </div>
   <!-- TopFlow: aggregation, fan always-on and liquid cooling; empty elsewhere -->
   {{CCEXTRA}}
@@ -32,10 +33,9 @@
     {{AUTOOFF}}
   </div>
 
-  {{CCQR}}
   <a href="act:menu" class="card valrow"><span class="vk">电源</span><span class="vv muted">关机 / 重启</span></a>
 
-  <div class="sheet-hint"><span class="grab"></span>上滑收起</div>
+  <div class="sheet-hint{{HINTCLS}}"><span class="grab"></span><span class="shx">上滑收起</span></div>
   {{TOAST}}
 </body>
 </html>

@@ -140,6 +140,9 @@ litehtml 不是浏览器，**限制比较多**，踩坑前先看这里：
 | `{{PCI}}` | 小区 PCI | `273` |
 | `{{CELLID}}` `{{CELLBTN}}` | NR Cell ID(默认打码) / 显示按钮文字 | `8641413121` / `显示` |
 | `{{SSID}}` `{{KEY}}` `{{KEYBTN}}` `{{ENC}}` | WiFi 名 / 密码(默认打码) / 显示按钮 / 加密 | |
+| `{{SSIDW}}` `{{KEYW}}` `{{KEYREV}}` | 同上的名称和密码，按宽 176px、13px 字换好行，给 `table.kvw` 用 / 整个「显示密码」按钮（开放和 OWE 没有密码，为空） | |
+| `{{HOMECLIENTS}}` | 首页设备数（整段）：`2 台`；Wi-Fi 关着又没有设备时为 `已关闭`。U60 上可以点（`act:homewifi`） | |
+| `{{FOOTCLS}}` | 首页设备数那一行放满时为 ` tight`（排紧一点） | ` tight` / 空 |
 | `{{CLIENTS}}` `{{CLIENTLIST}}` | 设备数 / 已连接设备列表(整段) | `2` |
 | `{{DHCP_IP}}` `{{DHCP_POOL}}` `{{DHCP_LEASE}}` | 网关 / 地址池 / 租期 | `192.168.0.1` |
 | `{{MODEL}}` `{{FW}}` `{{SWVER}}` `{{IMEI}}` `{{IMEIBTN}}` | 型号 / 固件 / 版本号 / IMEI(打码) / 显示按钮 | |
@@ -156,7 +159,11 @@ litehtml 不是浏览器，**限制比较多**，踩坑前先看这里：
 | `{{AUTOOFF}}` | 自动息屏预设按钮组(整段，当前项高亮) | |
 | `{{CURSA}}` `{{CURNSA}}` `{{CURLTE}}` | 各制式当前锁定频段摘要 | `已锁 n41 n78` |
 | `{{USBPWRCLASS}}/{{USBPWRSTATE}}` `{{USBNETCLASS}}/{{USBNETSTATE}}` `{{BATPCTCLASS}}/{{BATPCTSTATE}}` `{{SBSPEEDCLASS}}/{{SBSPEEDSTATE}}` `{{TEXTADAPTCLASS}}/{{TEXTADAPTSTATE}}` `{{WIFICLASS}}/{{WIFISTATE}}` `{{WIFI24CLASS}}/{{WIFI24STATE}}` `{{WIFI5CLASS}}/{{WIFI5STATE}}` `{{PSMCLASS}}/{{PSMSTATE}}` `{{DPSCLASS}}/{{DPSSTATE}}` `{{NFCCLASS}}/{{NFCSTATE}}` `{{THEMESTATE}}`（主题名，如 `海洋`） `{{SPUNITCLASS}}/{{SPUNITSTATE}}` `{{LOCKCLASS}}/{{LOCKSTATE}}` | 各开关的类(`on`/`off`) 与状态文字 | `on` / `已开启` |
-| `{{LOCKTITLE}}` | 锁屏键盘标题（设置时「设置锁屏密码」/ 解锁时「请输入锁屏密码」） | |
+| `{{THEMESEG}}` `{{SPUNITSEG}}` | 四套主题 / 网速单位的分段控件（整段） | |
+| `{{CCTHEME}}` | 控制中心第四格（整段）：U60 为 Wi-Fi 二维码，TopFlow 和原厂固件为主题 | |
+| `{{CCWIFILBL}}` | 控制中心 Wi-Fi 一格的文字，等第二下时为「再点一次」 | `Wi-Fi` |
+| `{{HINTCLS}}` | 控制中心有 SIM 卡片时为 ` slim`：底部只留横条，整页正好一屏 | ` slim` / 空 |
+| `{{LOCKTITLE}}` | 锁屏键盘标题（设置时「设置锁屏密码」，U60 再问一遍「再输一次」，两遍不同「两次不一致，重新设置」/ 解锁时「请输入锁屏密码」） | |
 | `{{PAGE}}` `{{NPAGES}}` | 当前页 / 总页数 | `3` / `5` |
 
 TopFlow（MU5252）专用令牌，在其他机型上为空或 `—`：
@@ -184,8 +191,10 @@ TopFlow（MU5252）专用令牌，在其他机型上为空或 `—`：
 | 动作 | 效果 |
 |------|------|
 | `act:theme` | 按顺序切换四套主题（海洋 → 极光 → 日落 → 紫罗兰），并弹出主题名 |
+| `act:theme:0` … `act:theme:3` | 直接选这一套主题 |
+| `act:homewifi` | 首页「N 台」：打开 Wi-Fi 二维码；Wi-Fi 关着时打开 Wi-Fi 页（仅 U60） |
 | `act:revealkey` `act:revealcell` `act:revealimei` | 明文/打码 显示 WiFi 密码 / Cell ID / IMEI |
-| `act:spunit` | 网速单位 Mbps(比特率) / MB/s(字节率) |
+| `act:spunit` `act:spunit:1` `act:spunit:0` | 网速单位 Mbps(比特率) / MB/s(字节率)：切换，或直接选 Mbps / MB/s |
 | `act:usbpower` | 切换 USB-C 供电方向：给 U60 充电 / U60 反向供电 |
 | `act:usbnet` | 切换 USB 网络共享：开启时先走官方 `9057` RNDIS:ECM（无 ADB），若无 carrier 自动降到纯 ECM `90B1`；关闭时回到无网卡的 `1225 mass_storage` |
 | `act:batpct` | 切换状态栏电池框内百分比显示 |
@@ -219,6 +228,9 @@ TopFlow（MU5252）专用令牌，在其他机型上为空或 `—`：
 | `act:agg` | TopFlow：聚合开关。开启点一下即可；关闭会断开聚合链路，第一下只提示“再点一次”，4 秒内再点才执行 |
 | `act:fan:<模式>` `act:fanon` | TopFlow：风扇模式 `automatic` / `custom` / `always_on`；`fanon` 在常开和曲线之间切换 |
 | `act:liq:<模式>` `act:liqon` | TopFlow：液冷模式 `automatic` / `low` / `high`；`liqon` 在高档和自动之间切换 |
+
+U60 上会断网的几下要「再点一次」：有设备连着时关掉 Wi-Fi（或最后一个频段）、把热点改成开放、切到另一张 SIM 卡。第一下控件变黄（类
+`ask` / `seg-ask`），4 秒内点第二下才执行，点别的控件、离开页面或锁屏就取消（`arm_ask()`）。TopFlow 仍是一点就执行。
 
 `act:usbpower` 和 `act:usbnet` 在 TopFlow 上不做任何事（它不支持反向供电和 USB 网络共享）。
 

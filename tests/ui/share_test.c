@@ -165,7 +165,7 @@ static void test_page(void)
     char *s = strdup(c[0].json); memcpy(strstr(s, "\"enabled\":true"), "\"enabled\":null", 14);
     page_for(s, "U60Pro"); free(s);
     check(!g_qr_text[0] && strstr(page_html(active_page_path()), "Wi-Fi 已关闭"), "Wi-Fi off: no code, said so");
-    page_for(W("U60Pro", "", "psk2", ""), "U60Pro");
+    page_for(W("NoKey", "", "psk2", ""), "NoKey");
     check(!g_qr_text[0] && strstr(page_html(active_page_path()), "还没有设置密码"), "a password is missing");
     { char lj[700], lk[200]; memset(lk, 'k', 140); lk[140] = 0; snprintf(lj, sizeof lj, W("U60Pro", "%s", "sae", ""), lk); page_for(lj, "U60Pro");
       check(!g_qr_text[0] && strstr(page_html(active_page_path()), "密码太长"), "a cut-off password makes no code"); }
@@ -186,11 +186,14 @@ static void test_page(void)
     int x, y, w = 0, h = 0;
     subpage_open("wifi.html"); draw();
     check(html_view_rect("a[href=\"act:wifiqr\"]", &x, &y, &w, &h) , "its button on the Wi-Fi page");
+    check(html_view_rect("a[href=\"act:revealkey\"]", &(int){0}, &(int){0}, &(int){0}, &(int){0}), "with a password: its button");
     { const char *a = html_view_click((float)(x + w / 2), (float)(y - 6)); check(a && !strcmp(a, "act:wifiqr"), "and it answers"); }
     save("wifi-page", "");
     wifi_qr_open(); check(g_qr_from_wifi == 1, "back goes to the Wi-Fi page");
     subpage_open("control.html"); draw();
-    check(html_view_rect("a[href=\"act:wifiqr\"]", &x, &y, &w, &h), "in the control center"); save("control", ""); if (y + h > 480) printf("     control center: scrolls (%d)\n", y + h);
+    check(html_view_rect("a[href=\"act:wifiqr\"]", &x, &y, &w, &h), "in the control center"); save("control", ""); 
+    check(w < 100 && y < 200 && html_view_rect("#cc-qr", &(int){0}, &(int){0}, &(int){0}, &(int){0}), "one of its four round buttons");
+    { const char *p = page_html(active_page_path()); const char *a = strstr(p, "act:wifiqr"); check(a && !strstr(a + 1, "act:wifiqr") && !strstr(p, "手机扫码连接") && !strstr(p, "act:theme"), "the only entry, in the theme's place"); }
     wifi_qr_open(); check(!g_qr_from_wifi, "from there it goes home");
     draw(); check(g_qr_text[0] && !strcmp(g_subpage, "wifiqr.html"), "shown");
     enter_lock(0); draw();
@@ -200,6 +203,65 @@ static void test_page(void)
     wifi_qr_open(); backlight_set(0); wifi_qr_tick();
     check(!g_subpage[0], "a dark screen closes it"); backlight_set(200);
     flag("ownwifi2", NULL);
+}
+
+/* OWE: encrypted without a password; the service still tells the password set before */
+static void test_owe(void)
+{
+    const char *h;
+    check(page_for(W("Free", "old-key-123", "owe", ",\"owe\":true"), "Free"), "OWE");
+    h = page_html(active_page_path());
+    check(!strcmp(g_qr_text, "WIFI:T:nopass;S:Free;;") && clean(), "its code: no password");
+    check(strstr(h, "免密码，已加密 · 相机扫码连接") && !strstr(h, "未加密") && !strstr(h, "old-key"), "said to be encrypted"); save("owe", g_qr_text);
+    subpage_open("wifi.html"); draw(); h = page_html(active_page_path());
+    check(strstr(h, "OWE（加密，无密码）") && strstr(h, "无密码") && !strstr(h, "act:revealkey"), "the Wi-Fi page: no password to show");
+    check(strstr(h, "act:wifienc:owe' class='segc seg-on'") && strstr(h, "seg5"), "a fifth cell, lit");
+    g_show_key = 1; draw(); check(!strstr(page_html(active_page_path()), "old-key"), "nor the old one"); g_show_key = 0; save("owe-page", "");
+    check(page_for(W("Quiet", "old-key-123", "owe", ",\"hidden\":true"), "Quiet") && !strcmp(g_qr_text, "WIFI:T:nopass;S:Quiet;H:true;;") &&
+          strstr(page_html(active_page_path()), "隐藏网络 · 免密码，已加密"), "hidden");
+    /* one name, bands that differ: what every phone can join */
+    #define TWO(a, b) "{\"enabled\":true,\"up\":true,\"ssid\":\"%s\",\"key\":\"password\",\"encryption\":\"" a "\",\"radios\":[" \
+        "{\"band\":\"5g\",\"up\":true,\"encryption\":\"" a "\"},{\"band\":\"6g\",\"up\":true,\"encryption\":\"" b "\"}]}"
+    char j[500];
+    snprintf(j, sizeof j, TWO("none", "owe"), "Mix1");
+    check(page_for(j, "Mix1") && !strcmp(g_qr_text, "WIFI:T:nopass;S:Mix1;;") && strstr(page_html(active_page_path()), "未加密"), "open and OWE: open");
+    snprintf(j, sizeof j, TWO("owe", "sae"), "Mix2");
+    check(page_for(j, "Mix2") && !strcmp(g_qr_text, "WIFI:T:WPA;S:Mix2;P:password;;"), "OWE and WPA3: the password");
+    /* a security this page does not know keeps its code */
+    check(page_for(W("Other", "example-pass", "psk2+ccmp", ""), "Other") && !strcmp(g_qr_text, "WIFI:T:WPA;S:Other;P:example-pass;;"), "an unknown security: the code as before");
+    subpage_open("wifi.html"); draw(); h = page_html(active_page_path());
+    check(!strstr(h, "act:wifienc:owe") && !strstr(h, "wfseg'><a href='act:wifienc:none' class='segc seg-on'") && strstr(h, "psk2+ccmp"), "no cell lit, its name shown");
+    subpage_close(); flag("wifijson", NULL);
+}
+/* names and passwords as long as they get stay in their boxes */
+static void test_long(void)
+{
+    char j[700]; int x, y, w, h, bx, by, bw, bh;
+    static const char *const nm[] = { "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW", "MyHome-WiFi-6E-LivingRoom-5G-WWW", "中文名称中文名称中文" };
+    for (int i = 0; i < 3; i++) {
+        snprintf(j, sizeof j, W("%s", "%s", "sae-mixed", ""), nm[i], "Ab3dEfGh1jKlMn0pQrStUvWxYz-0123456789_ABCDEFGHIJKLMNOPQRSTUVWX+");
+        check(page_for(j, nm[i]) && g_page_h <= 480, "a long name: the code on one screen");
+        check(html_view_rect(".qrname", &x, &y, &w, &h) && html_view_rect(".qrcap", &bx, &by, &bw, &bh) && x >= bx && x + w <= bx + bw && h <= 40, "the name in its card");
+        g_show_key = 1; subpage_open("wifi.html"); draw(); g_show_key = 0;
+        int n = html_view_rect_nth(".kvw .val", -1, &x, &y, &w, &h), in = n >= 3;
+        for (int k = 0; k < n; k++) { html_view_rect_nth(".kvw .val", k, &x, &y, &w, &h); in = in && x >= 40 && x + w <= 306; }
+        check(in, "on the Wi-Fi page too");
+    }
+    /* two such names, whatever has to be said under them */
+    static const char *const sec[] = { "none", "owe", "sae-mixed" };
+    char A[] = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW";      /* another each time: page_for waits for the name */
+    static const char B[] = "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM";
+    for (int i = 0; i < 3; i++) {
+        A[31] = "MOQ"[i];
+        snprintf(j, sizeof j, "{\"enabled\":true,\"up\":true,\"ssid\":\"%s\",\"key\":\"password\",\"encryption\":\"%s\",\"radios\":["
+                 "{\"name\":\"radio0\",\"disabled\":false,\"up\":true,\"band\":\"2g\",\"ssid\":\"%s\",\"stations\":0},"
+                 "{\"name\":\"radio1\",\"disabled\":false,\"up\":true,\"band\":\"5g\",\"ssid\":\"%s\",\"stations\":0}]}", A, sec[i], A, B);
+        check(page_for(j, A) && html_view_rect(".qrcap .seg", &x, &y, &w, &h), "two long names");
+        if (g_page_h > 486) printf("     %s: %d\n", sec[i], g_page_h);
+        check(g_page_h <= 486 && html_view_rect(".qrcap", &bx, &by, &bw, &bh) && by + bh <= 480 && y + h <= by + bh, "the card ends on the screen");
+        check(!i == (strstr(page_html(active_page_path()), "未加密") != NULL), "the warning only where open");
+    }
+    flag("wifijson", NULL); subpage_close();
 }
 
 static time_t day(int y, int m, int d) { struct tm t = { .tm_year = y - 1900, .tm_mon = m - 1, .tm_mday = d, .tm_hour = 10, .tm_isdst = -1 }; return mktime(&t); }
@@ -255,13 +317,14 @@ static void test_update(int sys)
     }
 }
 /* the guest network: in the page while it is on the air, from u60pro.clients, which is not asked all the time */
-static void guest_if(const char *idx)
+static void guest_ifn(int n, const char *idx)   /* guest0: 5 or 6 GHz, guest1: 2.4 GHz */
 {
     char p[400];
     mkdir(getenv("DEVUI_NET_DIR"), 0755);
-    snprintf(p, sizeof p, "%s/guest0", getenv("DEVUI_NET_DIR")); mkdir(p, 0755);
+    snprintf(p, sizeof p, "%s/guest%d", getenv("DEVUI_NET_DIR"), n); mkdir(p, 0755);
     strcat(p, "/ifindex"); put(p, idx);
 }
+static void guest_if(const char *idx) { guest_ifn(0, idx); }
 static int asked(void)
 {
     char l[1024]; int n = 0;
@@ -292,6 +355,7 @@ static void test_guest(void)
     check(guest_wait(0, "") && asked() == n0, "no guest interface: no entry, its service not asked");
     guest_if("41"); w = guest_wait(1, "Visitors");
     check(w && !strcmp(w->key, "visitor123") && !w->hidden, "on the air: the last entry");
+    { devui_data_t d; check(data_refresh(&d) && d.guest_clients == 1 && d.clients_wifi == 0, "its device counted apart"); }
     subpage_close(); wifi_qr_open(); draw();
     check(strstr(page_html(active_page_path()), "act:wifiqr:1' class='segc'>访客") != NULL, "its button");
     g_qr_sel = 1; draw(); save("guest", g_qr_text);
@@ -301,9 +365,17 @@ static void test_guest(void)
     flag("guest", GUEST("Friends", "true")); guest_if("42");
     check(guest_wait(1, "Friends") && asked() == n0 + 1, "made anew: asked once more");
     flag("guest", GUEST("Friends", "false")); guest_if("43");
-    check(guest_wait(0, ""), "not running: no entry");
+    check(guest_wait(0, "") != NULL, "not running: no entry");
     flag("guest", GUEST("Friends", "true")); guest_if("44"); check(guest_wait(1, "Friends") != NULL, "back");
-    guest_if(NULL); check(guest_wait(0, "") != NULL, "off: gone");
+    flag("guest", NULL); guest_if("46"); check(guest_wait(0, "") != NULL, "made anew, no answer: no code of the old one");
+    { devui_data_t d; check(data_refresh(&d) && d.guest_clients == 1, "its device still counted"); }
+    flag("guest", GUEST("Friends", "true")); n0 = asked(); usleep(5000000);
+    check(asked() == n0, "not asked again at once"); usleep(4000000);
+    check(guest_wait(1, "Friends") != NULL, "but well before a minute");
+    guest_ifn(1, "47"); check(guest_wait(1, "Friends") != NULL, "on 2.4 GHz as well"); guest_if(NULL); usleep(2500000);
+    { devui_data_t d; check(guest_wait(1, "Friends") && data_refresh(&d) && d.guest_clients == 1, "on 2.4 GHz alone: there, its device counted"); }
+    guest_ifn(1, NULL); check(guest_wait(0, "") != NULL, "off: gone");
+    { devui_data_t d; check(data_refresh(&d) && d.guest_clients == 0, "nobody on it"); }
     draw(); check(strstr(g_qr_text, "S:Home;") && !strstr(page_html(active_page_path()), "访客"), "the page shows the hotspot again");
     flag("guest", NULL); guest_if("45"); n0 = asked(); usleep(4000000);
     check(guest_wait(0, "") && asked() <= n0 + 1, "no such service: no entry, hardly asked");
@@ -384,7 +456,7 @@ int main(void)
 #ifdef DEVUI_PLAIN_OPENWRT
     D = d;
     if (getenv("MOCK_TOPFLOW")) { test_topflow(); test_waking(); test_guest(); } else {
-    test_text(); test_page(); test_plan(); test_update(sys); test_waking(); test_guest(); test_one_call();
+    test_text(); test_page(); test_owe(); test_long(); test_plan(); test_update(sys); test_waking(); test_guest(); test_one_call();
     }
 #else
     check(!strstr(page_html(g_pages[sys]), "otanote\""), "the vendor firmware: no such note");

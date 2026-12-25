@@ -551,7 +551,33 @@ int main(void)
     CHECK_STR(d.wifi_ssid, "U60Pro-5G");
     CHECK_STR(d.wifi_key, "dual-key");
     CHECK_STR(d.wifi_enc, "sae-mixed");
-    CHECK(d.clients_wifi == 3);
+    CHECK(d.clients_wifi == 3 && d.guest_clients == 0);
+    /* the guest network's devices apart; kept while the Wi-Fi is not asked again */
+    {
+        char p[600];
+        FILE *fp;
+        mkdir("net-guest", 0755);
+        mkdir("net-guest/guest0", 0755);
+        fp = fopen("net-guest/guest0/ifindex", "w");
+        if (fp) { fputs("77\n", fp); fclose(fp); }
+        snprintf(p, sizeof p, "%s.guest", getenv("MOCK_STATE"));
+        fp = fopen(p, "w");
+        if (fp) { fputs("{\"running\":true,\"ssid\":\"Visitors\",\"key\":\"visitor123\",\"clients\":2}", fp); fclose(fp); }
+        setenv("DEVUI_NET_DIR", "net-guest", 1);
+        for (int i = 0; i < 6; i++) {
+            usleep(700000);
+            (void)data_backend_poll(0);
+            CHECK(data_refresh_live(&d) == 1);
+            if (i >= 2) CHECK(d.guest_clients == 2 && d.clients_wifi == 3);
+        }
+        CHECK(d.wifi_share_n == 3 && !strcmp(d.wifi_share[2].ssid, "Visitors"));
+        unlink("net-guest/guest0/ifindex");
+        unlink(p);
+        usleep(1500000);
+        (void)data_backend_poll(0);
+        CHECK(data_refresh_live(&d) == 1 && d.guest_clients == 0 && d.wifi_share_n == 2);
+        unsetenv("DEVUI_NET_DIR");
+    }
     CHECK(d.nfc_present == 0);    /* this service has no NFC switch: no row, and the action does nothing */
     CHECK(datad_control("nfc.set", "{\"enabled\":true}", NULL, 0, 800) == 0);
     CHECK(datad_control("wifi.state", NULL, reply, sizeof reply, 800) == 1);

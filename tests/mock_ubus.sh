@@ -69,6 +69,8 @@ EOF
 	echo '{"ok":true}'
 	;;
 "u60pro.hw status")
+	# $MOCK_STATE.hwjson: the whole answer
+	if [ -n "$MOCK_STATE" ] && [ -s "$MOCK_STATE.hwjson" ]; then cat "$MOCK_STATE.hwjson"; exit 0; fi
 	if [ -n "$MOCK_STATE" ] && [ -e "$MOCK_STATE.pbblocked" ]; then
 		cat <<'EOF'
 {"model":"MU5250","battery":{"available":true,"present":true,"capacity":62,"status":"Charging","health":"Good","temp_c":31.2,"voltage_mv":3912,"current_ma":412,"power_mw":1612},"charger":{"available":true,"online":true,"type":"USB_PD","voltage_mv":8900,"current_ma":1850,"power_mw":16465},"charge":{"mode":"normal","stop":80,"start":70,"policy_available":true,"policy":0,"paused":false,"holding":false},"powerbank":{"available":true,"enabled":false,"present":false,"busy":false,"blocked":true,"reason":"对方在供电且不支持 PD","error":null},"screen":{"available":true,"on":true,"brightness":70,"timeout":60},"thermal":{"soc_c":41.2,"zones":[{"type":"cpuss-0","temp_c":41.2}]}}

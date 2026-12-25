@@ -167,6 +167,36 @@ static void guard_case(drm_disp_t *d, const char *lock_path, const char *name, i
     clear_all();
 }
 
+static int pin(const char *digits, uint32_t t)      /* 1 when the last one started it over */
+{
+    char k[2] = ""; int r = 0;
+    for (; *digits; digits++, t += 400) { k[0] = *digits; r = pin_key(k, t); }
+    return r;
+}
+/* setting a PIN takes it twice; unlocking is as it was */
+static void pin_cases(drm_disp_t *d, const char *lock_path)
+{
+    snprintf(g_lockpin_file, sizeof g_lockpin_file, "/dev/null");
+    clear_all(); enter_lock(1);
+    check(strstr(page_html(lock_path), "设置锁屏密码") != NULL, "a new PIN is asked for");
+    check(pin("2580", 1000) == 1 && g_lock_state == 2 && !g_pin[0] && !g_pin_entry[0], "typed once: not taken yet");
+    invalidate_render_html_cache(); check(strstr(page_html(lock_path), "再输一次") != NULL, "asked once more");
+    check(pin_key("0", 1000 + 3 * 400 + 100) == 0 && !g_pin_entry[0], "the last digit bouncing is not the first of the next time");
+    pin("25", 4000); pin_key("del", 5000); check(!strcmp(g_pin_entry, "2") && g_pin_first[0], "delete takes one digit back");
+    pin_key("del", 5100);
+    check(pin("2581", 6000) == 1 && g_lock_state == 2 && !g_pin[0] && !g_pin_first[0], "not the same: from the start");
+    invalidate_render_html_cache(); check(strstr(page_html(lock_path), "两次不一致，重新设置") != NULL, "and said");
+    invalidate_render_html_cache(); render(d, lock_path); check(pad_takes_taps(d, lock_path), "with the pad in place");
+    pin("1", 9000); check(!g_pin_miss, "until the next digit"); pin_key("del", 9100);
+    pin("1234", 10000); check(pin("1234", 13000) == 1 && g_lock_state == 0 && !strcmp(g_pin, "1234") && !g_pin_first[0] && !g_pin_entry[0], "twice the same: set, nothing left behind");
+    g_lock_state = 3; pin("1111", 20000);
+    check(g_lock_state == 3 && g_lock_err, "unlocking: a wrong one");
+    pin("1234", 23000); check(g_lock_state == 0, "unlocking: once is enough");
+    clear_all(); enter_lock(1); pin("4321", 30000); enter_lock(1);
+    check(!g_pin_first[0] && !g_pin_entry[0], "left half way: forgotten");
+    clear_all();
+}
+
 int main(void)
 {
     drm_disp_t disp = { .fd = -1, .fb = g_test_fb, .width = 320, .height = 480,
@@ -227,6 +257,21 @@ int main(void)
     clear_all();
     enter_lock(1);
     check(g_lock_state == 2, "enter_lock(1) still opens the PIN setup pad");
+    if (dev_is_tf()) {
+        snprintf(g_lockpin_file, sizeof g_lockpin_file, "/dev/null");
+        check(pin("2580", 1000) == 1 && !g_lock_state && !strcmp(g_pin, "2580"), "TOPFLOW: a new PIN once, as before");
+        clear_all();
+    } else pin_cases(&disp, lock_path);
+#ifdef DEVUI_PLAIN_OPENWRT
+    clear_all(); enter_lock(0); home_wifi_tap();
+    check(g_lock_state == 1 && !g_subpage[0], "locked: the devices on the home page lead nowhere");
+    clear_all();
+    {   /* the unlock button: clear of the cards above it */
+        int x, y, w, h;
+        render(&disp, g_pages[0]);
+        check(html_view_rect_nth(".home-fact", 0, &x, &y, &w, &h) > 0 && y + h <= 440, "the unlock button is clear of the cards");
+    }
+#endif
     clear_all();
 
     data_backend_close();

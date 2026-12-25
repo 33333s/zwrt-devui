@@ -10,6 +10,7 @@
 #   speedtest_ui_test   the speed test page: binary path, its tile, option rows on one line, >= 4 px apart, armed and locked
 #   settings_test       factory reset (hold, let go, confirm; every way out), network modes, the keyboards, answers of the backend
 #   share_test          the Wi-Fi QR code (text, matrix, white field, lock, dark screen, guest network), the data plan and a failed update
+#   guard_test          再点一次: Wi-Fi off, open hotspot, the other SIM card: the first tap sends nothing, the second one command; TOPFLOW at once
 #   old_backend_test    services older than the screen program: nothing asked they do not have, entries hidden, refusals told
 #   polish_test         near misses of small controls, the random password button in reach, one spelling of Wi-Fi
 # Built with the preview's FreeType and litehtml (tests/ui/build_preview.sh builds them once).
@@ -19,7 +20,7 @@ set -e
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PORT="${DEVUI_PREVIEW_PORT:-29463}"
 CACHE="${DEVUI_PREVIEW_CACHE:-$HOME/.cache/devui-preview}"
-TESTS="${*:-lock_overlay_test sheet_bar_test sig_settings_test carrier_rows_test sms_modal_test gesture_test speedtest_ui_test settings_test share_test old_backend_test polish_test}"
+TESTS="${*:-lock_overlay_test sheet_bar_test sig_settings_test carrier_rows_test sms_modal_test gesture_test speedtest_ui_test settings_test share_test guard_test old_backend_test polish_test}"
 for f in /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc \
          /usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf; do
     [ -n "${DEVUI_FONT:-}" ] || { [ -f "$f" ] && export DEVUI_FONT="$f"; }
@@ -71,6 +72,7 @@ run() {   # run <dir> <test>
     [ "$2" = sig_settings_test ] && e+=(SIG_TEST_UI="$O/ui-sig")
     [ "$2" = settings_test ] && { rm -f "$O"/st-"$1"*; e+=(MOCK_LOG="$O/st-$1.log" MOCK_STATE="$O/st-$1"); }
     [ "$2" = share_test ] && { rm -rf "$O"/sh-"$1"*; e+=(MOCK_LOG="$O/sh-$1.log" MOCK_STATE="$O/sh-$1" DEVUI_LAST_UPDATE="$O/sh-$1.lu" DEVUI_UBUS_WIFI_MS=300 DEVUI_NET_DIR="$O/sh-$1.net"); }
+    [ "$2" = guard_test ] && { rm -rf "$O"/gd-"$1"*; e+=(MOCK_LOG="$O/gd-$1.log" MOCK_STATE="$O/gd-$1" DEVUI_UBUS_WIFI_MS=300 DEVUI_NET_DIR="$O/gd-$1.net"); }
     [ "$2" = old_backend_test ] && { rm -f "$O"/ob-"$1"*; e+=(MOCK_LOG="$O/ob-$1.log" MOCK_STATE="$O/ob-$1" DEVUI_LAST_UPDATE="$O/ob-$1.lu" DEVUI_UBUS_WIFI_MS=300 DEVUI_NET_DIR="$O/ob-net"); mkdir -p "$O/ob-net/guest0"; echo 9 > "$O/ob-net/guest0/ifindex"; }
     [ "$2" = polish_test ] && { rm -f "$O"/po-"$1"*; e+=(MOCK_LOG="$O/po-$1.log" MOCK_STATE="$O/po-$1"); }
     env "${e[@]}" "$O/$1/$2" 2>/dev/null || { rc=1; echo "!! $2 ($1) failed"; }
@@ -81,7 +83,7 @@ for t in $TESTS; do run ubus "$t"; done
 echo "== ubus backend (TOPFLOW)"
 echo MU5252 > "$O/model"
 for t in $TESTS; do
-    case "$t" in share_test|polish_test|carrier_rows_test) MOCK_TOPFLOW=1 DEVUI_MODEL_FILE="$O/model" run ubus "$t";; esac
+    case "$t" in share_test|guard_test|lock_overlay_test|polish_test|carrier_rows_test) MOCK_TOPFLOW=1 DEVUI_MODEL_FILE="$O/model" run ubus "$t";; esac
 done
 
 echo "== datad backend"

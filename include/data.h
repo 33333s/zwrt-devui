@@ -97,6 +97,7 @@ typedef struct {
 
     /* clients */
     int  clients_total, clients_wifi, clients_lan;
+    int  guest_clients;   /* devices on the guest network, not in clients_wifi (0: none, or not known) */
     struct { char name[40], ip[24], mac[20]; } client[16];
     int  client_n;
 

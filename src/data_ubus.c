@@ -488,16 +488,16 @@ struct sampler {
     struct { char dev[20]; long long rx, tx; uint32_t t; } mrate[DEVUI_MODEM_MAX];
     int mrate_valid;
     /* Wi-Fi as last asked (see sample_wifi) */
-    int wifi_have, wifi_enabled, wifi_stations, wifi_nfc, wifi_nfc_present;
+    int wifi_have, wifi_enabled, wifi_stations, wifi_guests, wifi_nfc, wifi_nfc_present;
     uint32_t wifi_t;
     char wifi_ssid[sizeof ((devui_data_t *)0)->wifi_ssid], wifi_key[sizeof ((devui_data_t *)0)->wifi_key],
          wifi_enc[sizeof ((devui_data_t *)0)->wifi_enc];
     struct wifi_share wifi_share[5];
     int wifi_share_n, wifi_on;
     /* the guest network as last asked (share_guest) */
-    long long guest_idx;
+    long long guest_idx[2];
     uint32_t guest_t, guest_wait;
-    int guest_on;
+    int guest_on, guest_clients;
     char guest_ssid[64], guest_key[132];
     /* cpu */
     unsigned long long cpu_total, cpu_idle;
@@ -1135,17 +1135,22 @@ static int own_band_index(const char *band)
     return band[0] == '2' ? 0 : band[0] == '5' ? 1 : band[0] == '6' ? 2 : -1;
 }
 
-/* A network for the QR page.  A name that is there already is the same network on another band: it stays one entry,
- * joinable without a password only when every band is open (a phone given none cannot join the others).
+/* which security the one entry of a name takes when its bands differ: a password, then open, then OWE (a phone given no
+ * password cannot join the bands that have one; one that does not know OWE joins the open one) */
+static int share_rank(const char *enc) { return !strcmp(enc, "owe") ? 0 : !strcmp(enc, "none") ? 1 : 2; }
+
+/* A network for the QR page.  A name that is there already is the same network on another band: it stays one entry.  An
+ * open or OWE one has no password here: the service still tells the one set before.
  * The guest network comes last (share_guest). */
 static void share_add(devui_data_t *d, const char *band, const char *ssid, const char *key, const char *enc, int hidden)
 {
     struct wifi_share *w;
     if (!ssid[0]) return;
+    if (share_rank(enc) < 2) key = "";
     for (int i = 0; i < d->wifi_share_n; i++) {
         w = &d->wifi_share[i];
         if (strcmp(w->ssid, ssid)) continue;
-        if (!strcmp(w->enc, "none") && strcmp(enc, "none")) {
+        if (share_rank(enc) > share_rank(w->enc)) {
             snprintf(w->enc, sizeof w->enc, "%s", enc);
             snprintf(w->key, sizeof w->key, "%s", key);
         }
@@ -1162,32 +1167,43 @@ static void share_add(devui_data_t *d, const char *band, const char *ssid, const
 }
 
 /* The guest network (u60pro.clients, sdx75-clients) while it is on the air.  The service samples faster for whoever asks
- * it often, as for an open web page, so it is asked only where its interface is there: when that is new (a changed name
- * or password makes it anew) and every GUEST_MS after, sooner while it says it is not up yet. */
+ * it often, as for an open web page, so it is asked only where an access point of it is there (guest0 on 5 or 6 GHz, guest1
+ * on 2.4 GHz: either or both): when one is new or gone (a changed name or password makes them anew) and every GUEST_MS
+ * after, sooner while it says it is not up yet.  No answer: asked again as soon, and what it said last holds - the
+ * devices are still on it; its name and password only while its access points are the same. */
 #define GUEST_MS      60000
 #define GUEST_WAIT_MS 10000
 static void share_guest(struct sampler *s, devui_data_t *d)
 {
     const char *base = getenv("DEVUI_NET_DIR");
     char path[160];
-    long long idx;
+    long long idx[2];
     uint32_t now = mono_ms();
+    int changed;
 
-    snprintf(path, sizeof path, "%s/guest0/ifindex", base && base[0] ? base : "/sys/class/net");
-    if (!read_ll(path, &idx)) { s->guest_idx = 0; s->guest_on = 0; return; }
-    if (idx != s->guest_idx || now - s->guest_t >= s->guest_wait) {
-        s->guest_idx = idx;
+    for (int i = 0; i < 2; i++) {
+        snprintf(path, sizeof path, "%s/guest%d/ifindex", base && base[0] ? base : "/sys/class/net", i);
+        if (!read_ll(path, &idx[i])) idx[i] = 0;
+    }
+    changed = memcmp(idx, s->guest_idx, sizeof idx) != 0;
+    memcpy(s->guest_idx, idx, sizeof idx);
+    if (!idx[0] && !idx[1]) { s->guest_on = s->guest_clients = 0; return; }
+    if (changed || now - s->guest_t >= s->guest_wait) {
         s->guest_t = now;
-        s->guest_on = 0;
-        s->guest_wait = GUEST_MS;
+        s->guest_wait = GUEST_WAIT_MS;
+        if (changed) s->guest_on = 0;
         if (ubus_call("u60pro.clients", "guest_get", NULL, s->buf, sizeof s->buf)) {
             s->guest_ssid[0] = s->guest_key[0] = 0;
             jstr(jfind(s->buf, "ssid"), s->guest_ssid, sizeof s->guest_ssid);
             jstr(jfind(s->buf, "key"), s->guest_key, sizeof s->guest_key);
-            s->guest_on = jbool(jfind(s->buf, "running"), 0) && s->guest_key[0];
-            if (!s->guest_on) s->guest_wait = GUEST_WAIT_MS;
+            s->guest_on = jbool(jfind(s->buf, "running"), 0);
+            s->guest_clients = s->guest_on ? (int)jlong(jfind(s->buf, "clients"), 0) : 0;
+            if (s->guest_clients < 0) s->guest_clients = 0;
+            s->guest_on = s->guest_on && s->guest_key[0];
+            if (s->guest_on) s->guest_wait = GUEST_MS;
         }
     }
+    d->guest_clients = s->guest_clients;
     if (s->guest_on) share_add(d, "访客", s->guest_ssid, s->guest_key, "sae-mixed", 0);
 }
 
@@ -1250,6 +1266,7 @@ static int sample_wifi(struct sampler *s, devui_data_t *d)
     if (!s->wifi_have || (int32_t)(now - s->wifi_t) >= g_wifi_ms || (int32_t)(g_wifi_fast_until - now) > 0) {
         s->wifi_stations = sample_wifi_now(s, d);
         s->wifi_enabled = d->wifi_enabled;
+        s->wifi_guests = d->guest_clients;
         s->wifi_nfc_present = d->nfc_present;
         s->wifi_nfc = d->nfc_switch;
         s->wifi_on = d->wifi_on;
@@ -1262,6 +1279,7 @@ static int sample_wifi(struct sampler *s, devui_data_t *d)
         s->wifi_have = 1;
     } else {
         d->wifi_enabled = s->wifi_enabled;
+        d->guest_clients = s->wifi_guests;
         d->nfc_present = s->wifi_nfc_present;
         d->nfc_switch = s->wifi_nfc;
         d->wifi_on = s->wifi_on;

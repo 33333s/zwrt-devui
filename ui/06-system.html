@@ -47,8 +47,8 @@
     {{USBPWRROW}}
     {{USBNETROW}}
     <div class="row">
-      <span class="lab">速率单位<span class="st">{{SPUNITSTATE}}</span></span>
-      <span class="ctrl"><a href="act:spunit" class="sw {{SPUNITCLASS}}"><span class="kn"></span></a></span>
+      <span class="lab">速率单位</span>
+      <span class="ctrl uctl">{{SPUNITSEG}}</span>
     </div>
     <div class="row">
       <span class="lab">状态栏电量百分比<span class="st">{{BATPCTSTATE}}</span></span>
@@ -64,7 +64,10 @@
     </div>
   </div>
 
-  <a href="act:theme" class="card valrow"><span class="vk">界面主题</span><span class="vv acc">{{THEMESTATE}}</span></a>
+  <div class="card">
+    <div class="title">界面主题</div>
+    {{THEMESEG}}
+  </div>
   <a href="act:sub:glass.html" class="card valrow"><span class="vk">玻璃效果</span><span class="vv muted">{{GLASS}}% · {{GLASSTINT}}</span></a>
 
   <div class="card">
