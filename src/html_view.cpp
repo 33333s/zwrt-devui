@@ -1374,6 +1374,9 @@ static int fb_luma(int x, int y, int w, int h)
     return n ? (int)(sum / n) : 0;
 }
 
+/* the same for the host's drawings (season.h) */
+extern "C" int html_view_luma(int x, int y, int w, int h) { return fb_luma(x, y, w, h); }
+
 /* The old rule: adjust (r, g, b) for a ground of luma bl. */
 static void adapt_rgb(int bl, int &r, int &g, int &b)
 {
@@ -2450,6 +2453,7 @@ static bool boxes_walk(const element *el, hv_box *o, int max, int &n)
         q = { (int16_t)R(p.x - l), (int16_t)(R(p.y - t) - sy), (int16_t)(R(p.x + p.width + r) - R(p.x - l)),
               (int16_t)(R(p.y + p.height + b) - R(p.y - t)), (uint8_t)(toast ? HV_TOAST : card ? HV_CARD : HV_CONTROL),
               (uint8_t)std::min(255.f, bd.radius.top_right_x.val()), 2166136261u };
+        if (has("gauge")) q.rad = (uint8_t)(std::min({ (int)q.w, (int)q.h, 510 }) / 2);      /* the dial in it is round */
         if (card) {
             const char *href = el->get_attr("href");
             string name;

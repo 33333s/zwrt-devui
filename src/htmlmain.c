@@ -1263,7 +1263,7 @@ static void aux_collect(aux_sample_t *a, uint32_t now)
     int o = 0;
 
     memset(a, 0, sizeof *a);
-    season_sync();                  /* the holiday decoration's setting (UCI), first: a tap is written at once */
+    season_sync();                  /* the holiday decorations' setting (UCI), first: a tap is written at once */
     a->state_ok = datad_control("wifi.state", NULL, a->state, sizeof a->state, 800) != 0;
     if (!cfg_at || now - cfg_at >= AUX_CFG_MS) {
         a->cfg_ok = datad_control("wifi.status", NULL, a->cfg, sizeof a->cfg, 800) != 0;
@@ -7553,7 +7553,7 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "BRIGHTBAR", dev_is_tf() && g_auto_bright ? "auto" : "" };
     t[i++] = (struct kv){ "AUTOOFF", s_autooff };
     t[i++] = (struct kv){ "REFRESHSEG", s_refreshseg };
-    t[i++] = (struct kv){ "SEASONSEG", season_seg_html() };
+    t[i++] = (struct kv){ "SEASONCARD", season_card_html() };
     t[i++] = (struct kv){ "STSRCSEG", speedtest_src_html() };
     t[i++] = (struct kv){ "STDIRSEG", speedtest_dir_html() };
     t[i++] = (struct kv){ "STDURSEG", speedtest_dur_html() };
@@ -11370,7 +11370,7 @@ int main(void)
                             }
                             need_render = 1;
                         }
-                        else if (!strncmp(a, "season:", 7)) {   /* holiday decoration: auto, on, off */
+                        else if (!strncmp(a, "season:", 7)) {   /* holiday decorations: on, off */
                             season_set(atoi(a + 7));
                             aux_kick();
                             need_render = 1;

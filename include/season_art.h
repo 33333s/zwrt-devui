@@ -12,7 +12,8 @@
 
 typedef struct { float x, y; } spt;
 typedef struct { short w, h; uint8_t (*px)[4]; } spic;          /* r g b, coverage; px NULL: not made */
-typedef struct { int w, h; float (*p)[4]; } scan;               /* premultiplied while it is worked out */
+typedef struct { int w, h; float (*p)[4]; float *in; int mask; } scan;     /* premultiplied while it is worked out */
+enum { MASK_NONE, MASK_ADD, MASK_IN };    /* in: ADD: what is painted is noted there; IN: painted only there and 1 px round it */
 
 #define ART_PI 3.14159265f
 
@@ -27,6 +28,17 @@ static void art_over(scan *c, int x, int y, unsigned c0, unsigned c1, spt g0, sp
 {
     float gx = g1.x - g0.x, gy = g1.y - g0.y;
     float t = (((float)x + .5f - g0.x) * gx + ((float)y + .5f - g0.y) * gy) / (gx * gx + gy * gy);
+    if (c->mask == MASK_ADD && c->in[y * c->w + x] < a) c->in[y * c->w + x] = a;
+    if (c->mask == MASK_IN) {
+        float m = 0.f;
+        for (int yy = y ? y - 1 : 0; yy <= y + 1 && yy < c->h; yy++)
+            for (int xx = x ? x - 1 : 0; xx <= x + 1 && xx < c->w; xx++) {
+                float v = c->in[yy * c->w + xx] * (xx == x && yy == y ? 1.f : xx == x || yy == y ? .8f : .35f);
+                if (v > m) m = v;
+            }
+        a *= m;
+        if (a < .004f) return;
+    }
     float *p = c->p[y * c->w + x], k = 1.f - a;
     t = t < 0.f ? 0.f : t > 1.f ? 1.f : t;
     for (int i = 0; i < 3; i++) p[i] = season_mix(c0, c1, 16 - 8 * i, t) * a + p[i] * k;
@@ -88,7 +100,7 @@ static void art_disc(scan *c, spt o, float r, unsigned c0, unsigned c1, spt g0, 
 
 static int art_begin(scan *c, int w, int h)
 {
-    c->w = w; c->h = h;
+    c->w = w; c->h = h; c->in = NULL; c->mask = MASK_NONE;
     c->p = calloc((size_t)w * (size_t)h, sizeof *c->p);
     return c->p != NULL;
 }
@@ -208,7 +220,9 @@ static void hat_make(spic *out)
 /* A pine sprig: a bent twig from a over b to t, its needles leaning forward, shorter to the tip, some of them frosted. */
 static void art_sprig(scan *c, spt a, spt b, spt t, float len, uint32_t seed)
 {
-    static const unsigned g[4][2] = { { 0x1B6A4C, 0x2F9068 }, { 0x14523D, 0x277C59 }, { 0x2A8560, 0x58B78C }, { 0x0F4433, 0x1F6B4D } };
+    static const unsigned g[2][4][2] = {                          /* away from the light, and to it */
+        { { 0x1B6A4C, 0x2F9068 }, { 0x165A43, 0x2A8560 }, { 0x2A8560, 0x58B78C }, { 0x134F3B, 0x25795A } },
+        { { 0x238560, 0x43AD80 }, { 0x1D7555, 0x379A70 }, { 0x359C72, 0x74CDA5 }, { 0x1B6A4E, 0x32936B } } };
     float l = hypotf(b.x - a.x, b.y - a.y) + hypotf(t.x - b.x, t.y - b.y);
     int n = (int)(l / 1.55f);
     spt last = a;
@@ -224,12 +238,12 @@ static void art_sprig(scan *c, spt a, spt b, spt t, float len, uint32_t seed)
         float dx = 2 * s * (b.x - a.x) + 2 * k * (t.x - b.x), dy = 2 * s * (b.y - a.y) + 2 * k * (t.y - b.y);
         float dir = atan2f(dy, dx);
         for (int side = -1; side <= 1; side += 2) {
-            const unsigned *col = g[art_rnd(&seed) % 4];
             float lean = (62.f - 34.f * k + art_rndf(&seed, -9.f, 9.f)) * ART_PI / 180.f;
             e = len * (1.f - .42f * k) * art_rndf(&seed, .82f, 1.08f) * (i < 3 ? .7f : 1.f);
             spt o = { q.x + cosf(dir + (float)side * lean) * e, q.y + sinf(dir + (float)side * lean) * e };
+            const unsigned *col = g[(o.x - q.x) * .5f + (o.y - q.y) * .8f < 0.f][art_rnd(&seed) % 4];
             art_stroke(c, q, o, 1.35f, .55f, col[0], col[1], 1.f);
-            if (art_rnd(&seed) % 5 == 0) {                        /* rime on the outer half */
+            if (art_rnd(&seed) % (k > .6f ? 3 : 5) == 0) {                        /* rime on the outer half */
                 spt h = { q.x + (o.x - q.x) * .5f, q.y + (o.y - q.y) * .5f };
                 art_stroke(c, h, o, .9f, .6f, 0xBFE3DC, 0xF4FBFF, .85f);
             }
@@ -277,6 +291,8 @@ static void art_fir(scan *c, float x, float y, float h, uint32_t seed, int lamps
     static const float tier[4][3] = { { .55f, .93f, .40f }, { .35f, .74f, .325f }, { .17f, .54f, .245f }, { 0, .335f, .16f } };  /* top, foot, half width */
     const float top = y - h, em = h / 40.f;
     spt p[40];
+    c->in = calloc((size_t)c->w * (size_t)c->h, sizeof *c->in);      /* its green: the snow keeps to it */
+    if (!c->in) return;
     art_poly(c, (spt[]){ { x - 1.6f * em, y - h * .1f }, { x + 1.6f * em, y - h * .1f }, { x + 1.9f * em, y }, { x - 1.9f * em, y } }, 4,
              0x7A5238, 0x3F2A1E, (spt){ x - 2.f, y }, (spt){ x + 2.f, y }, 1.f);
     for (int k = 0; k < 4; k++) {
@@ -303,7 +319,9 @@ static void art_fir(scan *c, float x, float y, float h, uint32_t seed, int lamps
             for (int i = 0; i < n; i++) q[i] = (spt){ p[i].x + .5f * em, p[i].y + 2.f * em };
             art_poly(c, q, n, 0x06281E, 0x06281E, p[0], (spt){ x, y1 }, .42f);
         }
+        c->mask = MASK_ADD;
         art_poly(c, p, n, 0x43A67A, 0x0F4A37, (spt){ x - w * .9f, y0 + (y1 - y0) * .3f }, (spt){ x + w * .8f, y1 }, 1.f);
+        c->mask = MASK_IN;
         /* snow: a cap down the lit slope, then a rim lying on the tips */
         n = 0;
         p[n++] = (spt){ x + .2f * em, y0 - .3f * em };
@@ -321,7 +339,10 @@ static void art_fir(scan *c, float x, float y, float h, uint32_t seed, int lamps
             spt a = { m.x + (lx[i] - m.x) * .82f, m.y + (ly[i] - m.y) * .62f };
             art_stroke(c, m, a, 1.f * em, 1.5f * em, 0xF6FAFF, 0xCFDFEE, .88f);
         }
+        c->mask = MASK_NONE;
     }
+    free(c->in);
+    c->in = NULL;
     static const float lamp[7][2] = { { .02f, .27f }, { .10f, .47f }, { -.07f, .50f }, { .03f, .64f }, { .17f, .68f }, { -.12f, .84f }, { .10f, .86f } };
     for (int i = 0; i < 7 && i < lamps; i++) {
         spt o = { x + lamp[i][0] * h, top + lamp[i][1] * h };
@@ -332,7 +353,7 @@ static void art_fir(scan *c, float x, float y, float h, uint32_t seed, int lamps
 }
 
 /* Snow lying on the ground: a soft hill h[i] px high at evenly spaced places from x0 to x1, over the foot of the picture. */
-static void art_snow(scan *c, float x0, float x1, const float *h, int n, float al)
+static void art_snow(scan *c, float x0, float x1, const float *h, int n, unsigned c0, unsigned c1)
 {
     spt p[80];
     int k = 0;
@@ -348,18 +369,18 @@ static void art_snow(scan *c, float x0, float x1, const float *h, int n, float a
         f = f * f * (3.f - 2.f * f);
         p[k++] = (spt){ x0 + (x1 - x0) * (float)i / 64.f, (float)c->h - (h[j] + (h[j + 1] - h[j]) * f) };
     }
-    art_poly(c, p, k, 0xFFFFFF, 0xA9C1D9, (spt){ 0, (float)c->h - top }, (spt){ 0, (float)c->h }, al);
+    art_poly(c, p, k, c0, c1, (spt){ 0, (float)c->h - top }, (spt){ 0, (float)c->h }, 1.f);
 }
 
 /* ---- a snowflake: coverage only, the colour is chosen where it falls ----
- * r px from the middle to a tip, turned by deg; the small ones are plain stars. */
+ * r px from the middle to a tip (4.6 or more: a smaller one is but an asterisk), turned by deg. */
 #define FLAKE_MAX 25
 typedef struct { short r10, deg; uint8_t n, a[FLAKE_MAX][FLAKE_MAX]; } sflake;      /* n: the side of the picture, odd */
 static void flake_make(sflake *f, float r, float deg)
 {
     scan c;
     int n = 2 * (int)ceilf(r + 1.2f) + 1;
-    const float w = r < 3.4f ? 1.05f : r < 5.5f ? 1.1f : 1.25f;
+    const float w = r < 5.5f ? 1.1f : 1.25f;
     if (n > FLAKE_MAX) n = FLAKE_MAX;
     f->n = 0; f->r10 = (short)(r * 10.f + .5f); f->deg = (short)deg;
     if (!art_begin(&c, n, n)) return;
@@ -368,18 +389,17 @@ static void flake_make(sflake *f, float r, float deg)
     for (int i = 0; i < 6; i++) {
         float a = deg + 60.f * (float)i;
         art_stroke(&c, o, AT(r, a), w, w * .85f, 0xFFFFFF, 0xFFFFFF, 1.f);
-        if (r >= 4.f)                                              /* side branches */
-            for (int s = -1; s <= 1; s += 2) {
-                spt b = AT(r * .52f, a), e = AT(r * .30f, a + 60.f * (float)s);
-                art_stroke(&c, b, (spt){ b.x + (e.x - o.x) * 1.05f, b.y + (e.y - o.y) * 1.05f }, w * .85f, w * .7f, 0xFFFFFF, 0xFFFFFF, 1.f);
-                if (r < 6.5f) continue;
-                b = AT(r * .78f, a);
-                e = AT(r * .19f, a + 60.f * (float)s);
-                art_stroke(&c, b, (spt){ b.x + (e.x - o.x), b.y + (e.y - o.y) }, w * .75f, w * .65f, 0xFFFFFF, 0xFFFFFF, 1.f);
-            }
+        for (int s = -1; s <= 1; s += 2) {      /* side branches */
+            spt b = AT(r * .52f, a), e = AT(r * .30f, a + 60.f * (float)s);
+            art_stroke(&c, b, (spt){ b.x + (e.x - o.x) * 1.05f, b.y + (e.y - o.y) * 1.05f }, w * .85f, w * .7f, 0xFFFFFF, 0xFFFFFF, 1.f);
+            if (r < 6.5f) continue;
+            b = AT(r * .78f, a);
+            e = AT(r * .19f, a + 60.f * (float)s);
+            art_stroke(&c, b, (spt){ b.x + (e.x - o.x), b.y + (e.y - o.y) }, w * .75f, w * .65f, 0xFFFFFF, 0xFFFFFF, 1.f);
+        }
     }
 #undef AT
-    art_disc(&c, o, r < 3.4f ? .8f : r * .17f, 0xFFFFFF, 0xFFFFFF, o, (spt){ o.x, o.y + 1.f }, 1.f);
+    art_disc(&c, o, r * .17f, 0xFFFFFF, 0xFFFFFF, o, (spt){ o.x, o.y + 1.f }, 1.f);
     for (int i = 0; i < n * n; i++) f->a[i / n][i % n] = (uint8_t)(c.p[i][3] * 255.f + .5f);
     free(c.p);
     f->n = (uint8_t)n;

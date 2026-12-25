@@ -193,7 +193,7 @@ TopFlow（MU5252）专用令牌，在其他机型上为空或 `—`：
 | `act:theme` | 按顺序切换四套主题（海洋 → 极光 → 日落 → 紫罗兰），并弹出主题名 |
 | `act:theme:0` … `act:theme:3` | 直接选这一套主题 |
 | `act:homewifi` | 首页「N 台」：打开 Wi-Fi 二维码；Wi-Fi 关着时打开 Wi-Fi 页（仅 U60） |
-| `act:season:N` | 节日装饰：0 自动（节日当天前后）、1 开、2 关；写入 UCI `sdx75theme.season.mode`，与网页共用。分段控件整段是 `{{SEASONSEG}}`。装饰（圣诞帽、冬青、冷杉、卡片右上角的雪花）由程序在页面画完后加上，模板里不用写；会避开文字、图标和开关，自己加的页面不会有 |
+| `act:season:N` | 节日装饰：0 开、1 关；写入 UCI `sdx75theme.season.mode`（`on`/`off`，没有设过或别的值都当开），与网页共用。跟日期无关：带装饰的版本一直显示，`include/season.h` 的 `SEASON_THEME` 设成 `SEASON_NONE` 的版本没有。设置卡片整块是 `{{SEASONCARD}}`，没有装饰的版本为空。装饰（圣诞帽、冬青、冷杉、卡片右上角的雪花）由程序在页面画完后加上，模板里不用写；会避开文字、图标和开关，自己加的页面不会有 |
 | `act:revealkey` `act:revealcell` `act:revealimei` | 明文/打码 显示 WiFi 密码 / Cell ID / IMEI |
 | `act:spunit` `act:spunit:1` `act:spunit:0` | 网速单位 Mbps(比特率) / MB/s(字节率)：切换，或直接选 Mbps / MB/s |
 | `act:usbpower` | 切换 USB-C 供电方向：给 U60 充电 / U60 反向供电 |

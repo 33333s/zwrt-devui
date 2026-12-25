@@ -1,5 +1,5 @@
 /*
- * season_test.c - holiday decorations (include/season.h): the days, the setting shared with the web page, and the
+ * season_test.c - holiday decorations (include/season.h): shown whatever the date, the setting shared with the web page, and the
  * pixels: off is the same frame; on, nothing changes on a text, a control, the battery ring or the status bar, the
  * snowflakes of a card stay where they are and go with it, and the pages without decorations never change.
  * SPDX-License-Identifier: MIT
@@ -23,7 +23,6 @@ static time_t day(int y, int m, int d, int hh, int mm)
     struct tm t = { .tm_year = y - 1900, .tm_mon = m - 1, .tm_mday = d, .tm_hour = hh, .tm_min = mm, .tm_isdst = -1 };
     return mktime(&t);
 }
-static int art(int mode, int y, int m, int d) { time_t v = day(y, m, d, 12, 0); struct tm t; localtime_r(&v, &t); return season_art_on(mode, &t); }
 static void put(const char *path, const char *text) { FILE *f = fopen(path, "w"); if (f) { fputs(text, f); fclose(f); } }
 static int logged(const char *path, const char *what)
 {
@@ -58,7 +57,7 @@ static int ornament(drm_disp_t *D, const char *path, const char *what, int least
         n++;
         if (py < 28) onbar++;
         for (int k = 0; k < nb; k++)
-            if (g_bx[k].kind != HV_CARD && px >= g_bx[k].x && px < g_bx[k].x + g_bx[k].w && py >= g_bx[k].y && py < g_bx[k].y + g_bx[k].h) { onbox++; break; }
+            if (g_bx[k].kind != HV_CARD && box_dist(&g_bx[k], px, py) <= 0.f) { onbox++; break; }
         if (home) {
             float dx = (float)px + .5f - cx, dy = (float)py + .5f - cy, r = sqrtf(dx * dx + dy * dy), deg = atan2f(dx, -dy) * 57.29578f;
             if (r < 128.f || (r < 133.4f && (deg > -24.f || deg < -50.f))) onring++;   /* the battery arc everywhere but under the hat's brim */
@@ -79,12 +78,13 @@ static int ornament(drm_disp_t *D, const char *path, const char *what, int least
 }
 
 /* a page of this test's own, as a main page: a card with text at its right */
+static const char *g_own_left = "";
 static void own_page(const char *right, int toast)
 {
     static char h[1400];
     snprintf(h, sizeof h, "<html><head><link rel='stylesheet' href='style.css'></head><body class='dark th-ocean'><div style='height:60px'></div>"
-             "<div class='card'><div class='title'>One<span class='r'>%s</span></div><div style='height:60px'></div></div>"
-             "<a href='act:x' class='card valrow'><span class='vk'>Two</span><span class='vv'>on</span></a>%s</body></html>", right,
+             "<div class='card'><div class='title'>One<span>%s</span><span class='r'>%s</span></div><div style='height:60px'></div></div>"
+             "<a href='act:x' class='card valrow'><span class='vk'>Two</span><span class='vv'>on</span></a>%s</body></html>", g_own_left, right,
              toast ? "<div class='toast' style='top:56px'>text<br>text<br>text</div>" : "");
     season_next("/ui/02-functions.html", 0, 0);
     html_view_render_html(h);
@@ -99,6 +99,74 @@ static int same_places(const struct cardsnow *a, const struct cardsnow *b)
 }
 static int flakes_in(const struct cardsnow *a) { int n = 0; for (int k = 0; k < CARD_FLAKES; k++) n += a->f[k].size >= 0; return n; }
 
+/* the rules of a drift, on the page just painted: how many cards; bad: how many flakes break one */
+static int drift_rules(int *bad, int *none, int *lone)
+{
+    int nb = html_view_boxes(g_bx, 900), cards = 0, at = 0;
+    for (int i = 0; i < nb; i++) {
+        if (g_bx[i].kind != HV_CARD) continue;
+        cards++;
+        const struct cardsnow *s = snow_of(at++);                 /* (painted once since the day began: in the page's order) */
+        const struct hv_box *c = &g_bx[i];
+        if (!s || !flakes_in(s)) { ++*none; continue; }
+        float l = 99, t = 99, e = -99, b = -99;
+        *lone += flakes_in(s) == 1;
+        *bad += s->f[0].size != (strstr(g_pages[g_cur], "00-home") && !g_subpage[0] ? 3 : 2);     /* the large one is there */
+        for (int k = 0; k < CARD_FLAKES; k++) {
+            const struct cflake *f = &s->f[k];
+            if (f->size < 0) continue;
+            const float r = k_flake_r[f->size], fx = c->x + c->w + f->dx + .5f, fy = c->y + f->dy + .5f;
+            if (f->dx - r < l) l = f->dx - r;
+            if (f->dy - r < t) t = f->dy - r;
+            if (f->dx + r > e) e = f->dx + r;
+            if (f->dy + r > b) b = f->dy + r;
+            *bad += k && f->size > 1;
+            *bad += c->y >= 28 && fy - r < 29.f;                 /* nor under the status bar */
+            for (int j = 0; j < k; j++) *bad += s->f[j].size == f->size;
+            if (k) { float d = hypotf((float)(f->dx - s->f[0].dx), (float)(f->dy - s->f[0].dy)); *bad += d < 12.f || d > 22.f; }
+            for (int j = 0; j < nb; j++) {
+                const struct hv_box *q = &g_bx[j];
+                if (q->kind == HV_CARD || q->kind == HV_TOAST || (q->x <= 0 && q->w >= 320 && q->h <= 28)) continue;
+                float d = q->rad ? box_dist(q, c->x + c->w + f->dx, c->y + f->dy) : hypotf(fmaxf(0, fmaxf(q->x - fx, fx - q->x - q->w)), fmaxf(0, fmaxf(q->y - fy, fy - q->y - q->h)));
+                *bad += d < r + 5.f || (q->kind == HV_TEXT && fy >= q->y && fy <= q->y + q->h && d < r + 14.f);
+            }
+        }
+        *bad += e - l > 36.f || b - t > 24.f;
+    }
+    return cards;
+}
+
+static void week_tests(drm_disp_t *D)
+{
+    static const char *const subs[] = { "control.html", "sms.html", "wifi.html", "lock.html", "glass.html", "mu5252.html" };
+    const time_t was = g_fake;
+    int bad = 0, none = 0, lone = 0, cards = 0;
+    char msg[160];
+    check(k_flake_r[0] >= 4.6f, "no flake as small as an asterisk");
+    season_set(SEASON_ON);
+    for (int d = 0; d < 28; d++) {
+        g_fake = day(2026, 12, 20, 12, 0) + d * 86400;
+        for (int i = 0; i < g_npages; i++) {
+            g_cur = i; g_csnow_day = 0; draw(D, g_pages[i], g_on);
+            cards += drift_rules(&bad, &none, &lone);
+        }
+        for (size_t i = 0; i < sizeof subs / sizeof subs[0]; i++) {
+            if (!subpage_open(subs[i])) continue;
+            g_csnow_day = 0; draw(D, active_page_path(), g_on);
+            cards += drift_rules(&bad, &none, &lone);
+            subpage_close();
+        }
+    }
+    g_fake = was; g_cur = 0; g_csnow_day = 0;
+    snprintf(msg, sizeof msg, "four weeks, every page: %d cards, %d with one flake, %d with none, %d rules broken", cards, lone, none, bad);
+    check(cards > 500 && !bad && none * 50 < cards, msg);
+    printf("     %s\n", msg);
+
+    /* the colour of those in the air: by what is behind them, and steady */
+    check(!air_light(0, 100) && !air_light(0, 160) && air_light(0, 200) && air_light(0, 160) && !air_light(0, 140), "flakes in the air: blue on light ground, no turning over between");
+    air_light(0, 0);
+}
+
 static void snow_tests(drm_disp_t *D)
 {
     struct cardsnow a, b;
@@ -108,42 +176,50 @@ static void snow_tests(drm_disp_t *D)
     /* strewn by the card and the day, not by when it is drawn */
     season_set(SEASON_ON); g_csnow_day = 0;
     own_page("12", 0); a = *snow_of(0); b = *snow_of(1);
-    check(g_csnows == 2 && flakes_in(&a) >= 2 && flakes_in(&b) >= 2, "two cards, their flakes");
+    check(g_csnows == 2 && flakes_in(&a) >= 1 && flakes_in(&b) >= 1, "two cards, their flakes");
     check(memcmp(a.f, b.f, sizeof a.f) != 0, "each its own way");
     for (int i = 0; i < 20; i++) own_page("12", 0);
     check(!memcmp(&a, snow_of(0), sizeof a) && !memcmp(&b, snow_of(1), sizeof b), "painted 20 times more: none has moved");
     g_csnow_day = 0; own_page("12", 0);
     check(!memcmp(&a, snow_of(0), sizeof a), "the program started anew that day: the same");
     g_fake += 86400; own_page("12", 0);
-    check(!season_stamp() || memcmp(a.f, snow_of(0)->f, sizeof a.f) != 0, "the next day: another way");
+    check(memcmp(a.f, snow_of(0)->f, sizeof a.f) != 0, "the next day: another way");
     g_fake -= 86400;
 
-    /* a text that grows: only what it touches moves, once, and it does not come back */
-    int moved = 0;
-    own_page("1", 0); a = *snow_of(0);
-    for (int l = 1; l < 26; l++) {
-        for (int i = 0; i < l; i++) num[i] = (char)('0' + i % 10);
-        num[l] = 0;
-        own_page(num, 0); b = *snow_of(0);
-        moved += flakes_in(&a) - same_places(&a, &b);
-        int nb = html_view_boxes(g_bx, 900), hit = 0;
-        const struct hv_box *c = NULL;
-        for (int i = 0; i < nb && !c; i++) if (g_bx[i].kind == HV_CARD) c = &g_bx[i];
-        for (int k = 0; k < CARD_FLAKES; k++) {
-            if (b.f[k].size < 0) continue;
-            int e = (int)ceilf(k_flake_r[b.f[k].size]), fx = c->x + c->w + b.f[k].dx, fy = c->y + b.f[k].dy;
-            for (int i = 0; i < nb; i++)
-                if (g_bx[i].kind != HV_CARD) hit += fx - e < g_bx[i].x + g_bx[i].w && fx + e >= g_bx[i].x && fy - e < g_bx[i].y + g_bx[i].h && fy + e >= g_bx[i].y;
+    /* a text that grows, from the right end or towards it: only what it touches moves, once, and it does not come back */
+    for (int left = 0; left < 2; left++) {
+        int moved = 0;
+        g_csnow_day = 0;
+        own_page(left ? "" : "1", 0); a = *snow_of(0);
+        for (int l = 1; l < (left ? 33 : 26); l++) {
+            for (int i = 0; i < l; i++) num[i] = (char)('0' + i % 10);
+            num[l] = 0;
+            g_own_left = left ? num : "";
+            own_page(left ? "" : num, 0); b = *snow_of(0);
+            moved += flakes_in(&a) - same_places(&a, &b);
+            int nb = html_view_boxes(g_bx, 900), hit = 0;
+            const struct hv_box *c = NULL;
+            for (int i = 0; i < nb && !c; i++) if (g_bx[i].kind == HV_CARD) c = &g_bx[i];
+            for (int k = 0; k < CARD_FLAKES; k++)
+                for (int i = 0; i < nb && b.f[k].size >= 0; i++)
+                    if (g_bx[i].kind == HV_TEXT) hit += box_dist(&g_bx[i], c->x + c->w + b.f[k].dx, c->y + b.f[k].dy) < k_flake_r[b.f[k].size] + 5.f;
+            snprintf(msg, sizeof msg, "a text of %d figures %s: no flake within 5 px of it (%d)", l, left ? "reaching over" : "at the right", hit);
+            check(!hit, msg);
+            own_page(left ? "" : num, 0);
+            check(!memcmp(&b, snow_of(0), sizeof b), "and they rest there");
+            if (same_places(&a, &b) < flakes_in(&a)) {              /* touched: out again for a while, and it stays */
+                g_own_left = "";
+                own_page(left ? "" : "1", 0);
+                check(!memcmp(&b, snow_of(0), sizeof b), "the text short for once: nothing jumps back");
+            }
+            a = b;
         }
-        snprintf(msg, sizeof msg, "a text of %d figures at the right: no flake on it (%d)", l, hit);
-        check(!hit, msg);
-        own_page(num, 0);
-        check(!memcmp(&b, snow_of(0), sizeof b), "and they rest there");
-        a = b;
+        g_own_left = "";
+        own_page(left ? "" : "1", 0);
+        check(!memcmp(&a, snow_of(0), sizeof a), "the text short again: nothing jumps back");
+        check(!left || moved > 0, "the text did come to touch one");
+        printf("     a text growing %s moved %d flakes in all, %d are left\n", left ? "from the left" : "at the right", moved, flakes_in(&a));
     }
-    own_page("1", 0);
-    check(!memcmp(&a, snow_of(0), sizeof a), "the text short again: nothing jumps back");
-    printf("     a text growing to 25 figures moved %d flakes in all, %d are left\n", moved, flakes_in(&a));
 
     /* a toast lies over them */
     season_set(SEASON_OFF); own_page("1", 1); memcpy(g_ref, D->fb, sizeof g_ref);
@@ -158,29 +234,28 @@ static void snow_tests(drm_disp_t *D)
         g_csnow_day = 0; draw(D, g_pages[i], g_on);
         for (int k = 0; k < g_csnows; k++, cards++) { int f = flakes_in(&g_csnow[k]); if (f < few) few = f; if (f > many) many = f; }
     }
-    snprintf(msg, sizeof msg, "2 to 4 flakes a card on the main pages (%d to %d on %d cards)", few, many, cards);
-    check(few >= 2 && many <= 4, msg);
+    snprintf(msg, sizeof msg, "1 to 3 flakes a card on the main pages (%d to %d on %d cards)", few, many, cards);
+    check(few >= 1 && many <= 3, msg);
     printf("     %s\n", msg);
 
-    /* scrolling: they go with their cards, in the page kept for scrolling too (auto on the 27th is without, on the 25th
-     * with: the system page is the same but for them) */
-    const time_t with = g_fake, without = g_fake + 2 * 86400;
-    season_set(SEASON_AUTO);
+    /* scrolling: they go with their cards, in the page kept for scrolling too (the
+     * setting's own segment as while it is dragged: the system page is the same but for them) */
+    g_segdrag = SEG_SEASON;
     for (int i = 0; i < g_npages; i++) {
         static uint8_t mask[320 * SCROLLMAX];
         static uint16_t tall[320 * SCROLLMAX];
-        g_cur = i; g_scroll = 0; draw(D, g_pages[i], g_on);
+        season_set(SEASON_ON); g_cur = i; g_scroll = 0; draw(D, g_pages[i], g_on);
         if (g_page_h < 500) continue;
         if (g_page_h > SCROLLMAX) { check(0, "a page taller than this test takes"); continue; }
         const int ph = g_page_h;
         int bad = 0, seen = 0, steps = 0;
-        g_fake = without; g_scrollbuf_ok = 0; scrollbuf_prepare(g_pages[i], ph); memcpy(tall, g_scrollbuf, (size_t)(320 * ph) * 2);
-        g_fake = with;    g_scrollbuf_ok = 0; scrollbuf_prepare(g_pages[i], ph);
+        season_set(SEASON_OFF); g_scrollbuf_ok = 0; scrollbuf_prepare(g_pages[i], ph); memcpy(tall, g_scrollbuf, (size_t)(320 * ph) * 2);
+        season_set(SEASON_ON);  g_scrollbuf_ok = 0; scrollbuf_prepare(g_pages[i], ph);
         for (int k = 0; k < 320 * ph; k++) mask[k] = tall[k] != g_scrollbuf[k];
         for (int s = 0; s <= ph - 480; s += 23, steps++) {
             g_scroll = s;
-            g_fake = without; draw(D, g_pages[i], g_ref);
-            g_fake = with;    draw(D, g_pages[i], g_on);
+            season_set(SEASON_OFF); draw(D, g_pages[i], g_ref);
+            season_set(SEASON_ON);  draw(D, g_pages[i], g_on);
             for (int k = 28 * 320; k < N; k++) {
                 int m = mask[k + s * 320];
                 seen += m;
@@ -193,6 +268,7 @@ static void snow_tests(drm_disp_t *D)
         printf("     %s\n", msg);
         g_scroll = 0;
     }
+    g_segdrag = 0;
     season_set(SEASON_ON);
     g_cur = 0;
 }
@@ -232,14 +308,6 @@ int main(void)
     char conf[300], log[300], uci[300], msg[96];
     int x, y, w, h;
 
-    /* the days */
-    check(!art(SEASON_AUTO, 2026, 12, 19) && art(SEASON_AUTO, 2026, 12, 20) && art(SEASON_AUTO, 2026, 12, 26) &&
-          !art(SEASON_AUTO, 2026, 12, 27), "auto: 20 to 26 December, both included");
-    check(art(SEASON_AUTO, 2031, 12, 25) && !art(SEASON_AUTO, 2026, 1, 1) && !art(SEASON_AUTO, 2026, 11, 25), "every year, that month only");
-    check(!art(SEASON_AUTO, 2023, 12, 25) && !art(SEASON_AUTO, 1970, 1, 1) && art(SEASON_AUTO, 2024, 12, 25), "auto: not before the clock is set");
-    check(art(SEASON_ON, 2026, 7, 1) && art(SEASON_ON, 1970, 1, 1), "on: always");
-    check(!art(SEASON_OFF, 2026, 12, 25) && !art(-1, 2026, 12, 25), "off, or not read yet: never");
-
     /* the setting: DEVUI_SEASON_CONF is the config file's stand-in, MOCK_UCI what tests/mock_uci.sh answers from */
     if (!dir) dir = "/tmp";
     snprintf(conf, sizeof conf, "%s/sdx75theme", dir); snprintf(log, sizeof log, "%s/log", dir); snprintf(uci, sizeof uci, "%s/uci", dir);
@@ -248,7 +316,7 @@ int main(void)
     g_fake = day(2026, 12, 25, 12, 0);
     check(season_mode() == -1 && !season_changed(), "nothing before the first read");
     season_sync();
-    check(season_mode() == SEASON_AUTO && season_changed() && !season_changed(), "no config file: auto, told once");
+    check(season_mode() == SEASON_ON && season_changed() && !season_changed(), "no config file: on, told once");
     season_sync(); check(!season_changed(), "nothing new");
     put(uci, "sdx75theme.season.mode=off\n"); put(conf, "config season 'season'\n\toption mode 'off'\n");
     season_sync(); check(season_mode() == SEASON_OFF && season_changed(), "changed on the web page: taken over");
@@ -257,7 +325,14 @@ int main(void)
     put(conf, "config season 'season'\n\toption mode 'on'\n");
     season_sync(); check(season_mode() == SEASON_ON && season_changed(), "on");
     put(uci, "sdx75theme.season.mode=sometimes\n"); put(conf, "config season 'season'\n\toption mode 'sometimes'\n");
-    season_sync(); check(season_mode() == SEASON_AUTO, "an unknown value: auto");
+    season_sync(); check(season_mode() == SEASON_ON, "an unknown value: on");
+    put(uci, "sdx75theme.season.mode=off\n"); put(conf, "config season 'season'\n\toption mode 'off'\n\n");
+    season_sync(); check(season_mode() == SEASON_OFF, "off stays off");
+    put(uci, "sdx75theme.season.mode=auto\n"); put(conf, "config season 'season'\n\toption mode 'auto'\n");
+    season_sync(); check(season_mode() == SEASON_ON, "auto, from an earlier version: on");
+    put(uci, "sdx75theme.season.mode=off\n"); put(conf, "config season 'season'\n\toption mode 'off'\n\n\n"); season_sync();
+    put(uci, "sdx75theme.season.mode=\n"); put(conf, "config season 'season'\n");
+    season_sync(); check(season_mode() == SEASON_ON, "empty: on");
     season_set(SEASON_OFF); check(season_mode() == SEASON_OFF, "a tap shows at once");
     season_set(7); season_set(-1); check(season_mode() == SEASON_OFF, "no such mode: ignored");
     put(conf, "config season 'season'\n\toption mode 'on'\n\n");
@@ -311,23 +386,23 @@ int main(void)
         g_theme = 0;
         g_lock_state = 1; { int k = ornament(&D, g_pages[0], "the locked preview", 6000); g_lock_state = 0;
           check(k > ornament(&D, g_pages[0], "home again", 6000), "the locked preview has a little more"); }
-        /* auto by the day, through the page */
-        season_set(SEASON_OFF); draw(&D, g_pages[0], g_ref);
-        season_set(SEASON_AUTO); draw(&D, g_pages[0], g_on);
-        check(differ(g_ref, g_on) > 1000, "auto on 25 December: drawn");
-        g_fake = day(2026, 12, 27, 12, 0);
-        season_set(SEASON_OFF); draw(&D, g_pages[0], g_ref);
-        season_set(SEASON_AUTO); draw(&D, g_pages[0], g_on);
-        check(!differ(g_ref, g_on), "auto on the 27th: the same frame as off");
+        /* the date does not matter, nor a clock that is not set */
+        static const int when[][3] = { { 1970, 1, 1 }, { 2000, 2, 29 }, { 2026, 7, 1 }, { 2026, 12, 27 }, { 2027, 3, 1 }, { 2037, 12, 31 } };
+        for (size_t i = 0; i < sizeof when / sizeof when[0]; i++) {
+            g_fake = i ? day(when[i][0], when[i][1], when[i][2], 12, 0) : 20;
+            snprintf(msg, sizeof msg, "home on %d-%02d-%02d", when[i][0], when[i][1], when[i][2]);
+            ornament(&D, g_pages[0], msg, 6000);
+        }
         g_fake = day(2026, 12, 25, 12, 0);
         for (int i = 1; i < g_npages; i++) {
-            if (strstr(g_pages[i], "system")) continue;     /* its own segments differ */
+            g_segdrag = strstr(g_pages[i], "system") ? SEG_SEASON : 0;     /* its own segments would differ */
             g_cur = i; snprintf(msg, sizeof msg, "%.70s", strrchr(g_pages[i], '/'));
             ornament(&D, g_pages[i], msg, 250);
         }
+        g_segdrag = 0;
         g_cur = 0;
         plain_pages(&D);
-        if (!pass) snow_tests(&D);
+        if (!pass) { snow_tests(&D); week_tests(&D); }
         /* a page swipe draws the page the same way */
         season_set(SEASON_ON); draw(&D, g_pages[0], g_on);
         render_page_to_pair_buf(g_bufA, g_pages[0], page_html(g_pages[0]), 0);
@@ -349,23 +424,23 @@ int main(void)
             check(strstr(page_html(g_pages[i]), on) != NULL, "the segment lit is the setting");
         }
         g_scroll = 0; invalidate_render_html_cache(); render(&D, g_pages[i]);
-        check(html_view_rect("#seasonseg", &x, &y, &w, &h) && w >= 270 && h >= 36, "three segments");
+        check(html_view_rect("#seasonseg", &x, &y, &w, &h) && w >= 270 && h >= 36, "two segments");
         g_scroll = y - 240; if (g_scroll > g_page_h - 480) g_scroll = g_page_h - 480;
         render(&D, g_pages[i]);
         html_view_rect("#seasonseg", &x, &y, &w, &h);
         for (int m = 0; m < NSEASON_MODES; m++) {
             char want[24]; snprintf(want, sizeof want, "act:season:%d", m);
-            check(!strcmp(tap_action(x + w * (2 * m + 1) / 6, y + h / 2), want), "each answers its tap");
+            check(!strcmp(tap_action(x + w * (2 * m + 1) / 4, y + h / 2), want), "each answers its tap");
         }
         {   /* it takes a drag like the rows of auto-off and refresh */
             int which = 0, n = 0, bx, by, bw, bh;
             check(seg_arm_at(x + 3, y + h / 2, &which, &n, &bx, &by, &bw, &bh) && which == SEG_SEASON && n == NSEASON_MODES &&
-                  bx == x && bw == w, "a finger on it arms it, three cells");
+                  bx == x && bw == w, "a finger on it arms it, two cells");
             check(!seg_arm_at(x + 3, y - 12, &which, &n, &bx, &by, &bw, &bh), "not above it");
             g_segdrag = SEG_SEASON;
-            check(!strstr(season_seg_html(), "seg-on"), "no cell lit under the box while it is dragged");
+            check(!strstr(season_card_html(), "seg-on"), "no cell lit under the box while it is dragged");
             g_segdrag = 0;
-            check(strstr(season_seg_html(), "seg-on") != NULL, "and lit again after");
+            check(strstr(season_card_html(), "seg-on") != NULL, "and lit again after");
         }
         g_scroll = 0;
     }
