@@ -588,6 +588,7 @@ a.kp.kpx { font-size: 15px; font-weight: 400; }   /* 取消 key */
 .st-nd { padding: 8px 12px 9px; }
 .st-nlist { padding: 2px 12px; }
 .st-nl { display: block; padding: 7px 0 8px; text-decoration: none; }
+.st-nl .st-nt { height: auto; }
 .st-nl + .st-nl { border-top: 1px solid rgba(255,255,255,0.07); }
 .st-nk { float: right; height: 36px; line-height: 35px; font-size: 13px; font-weight: 700; }
 .th-ocean .st-nk { color: #38d0ff; } .th-aurora .st-nk { color: #4ade80; } .th-sunset .st-nk { color: #ff9f43; } .th-violet .st-nk { color: #a78bfa; }

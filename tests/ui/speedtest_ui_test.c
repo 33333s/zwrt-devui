@@ -134,6 +134,7 @@ static void st_idle(void)
     g_st_multi = 1;
     g_st_pick[0] = 0;
     g_st_picked = 0;
+    g_st_starting = 0;
     g_toast[0] = 0;
 }
 
@@ -374,6 +375,28 @@ static void log_checks(drm_disp_t *d, const char *sp)
     check(!strcmp(speedtest_phase_pill(&cls), "下行测速") && !strcmp(cls, "dl"), "... the pill 下行测速 in the colour of the download");
     RUN(L_START L_NODE L_DL L_UL);
     check(speedtest_stage() == SG_UL && speedtest_display_mbps(&up) == 0.0 && up && g_st_dl_peak == 920.0, "log: the upload starts from 0, the download stays");
+    /* the network goes in the middle of a run: the program leaves out a speed of 0 (Progress.Mbps, omitempty) */
+    {
+#define L_9 L_DL "{\"phase\":\"download\",\"t\":3,\"mbps\":800,\"peak\":920}\n"
+#define L_0(t) "{\"phase\":\"download\",\"t\":" t ",\"peak\":920}\n"
+        double avg, r0;
+        int n;
+        RUN(L_START L_NODE L_9);
+        g_st_ring_at = 0; r0 = speedtest_ring(); avg = st_hist_avg(g_st_dl_hist, g_st_dl_n); n = g_st_dl_n;
+        RUN(L_START L_NODE L_9 L_0("4"));
+        g_st_ring_at = 0;
+        check(r0 > .5 && speedtest_display_mbps(&up) == 0.0 && speedtest_ring() == 0.f && speedtest_stage() == SG_DL, "log: a line without mbps: the speed and the ring go to 0");
+        check(g_st_dl_n == n + 1 && g_st_dl_hist[n] == 0 && st_hist_avg(g_st_dl_hist, g_st_dl_n) < avg, "... the curve ends at 0, the average falls");
+        check(g_st_dl_peak == 920.0 && g_st_cur_peak == 920.0, "... the peak stays");
+        avg = st_hist_avg(g_st_dl_hist, g_st_dl_n);
+        put(SPEEDTEST_LOG, L_START L_NODE L_9 L_0("4") "{\"phase\":\"download\",\"t\":5}\n");
+        check(speedtest_poll(1) && st_hist_avg(g_st_dl_hist, g_st_dl_n) < avg, "... a second one is drawn too: the average falls on");
+        check(g_st_dl_peak == 920.0, "... and a line without a peak keeps it");
+        RUN(L_START L_NODE L_9 "{\"phase\":\"upload\",\"t\":1}\n");
+        check(speedtest_stage() == SG_UL && g_st_ul_peak == 0.0 && g_st_dl_peak == 920.0 && speedtest_display_mbps(&up) == 0.0 && up, "log: an upload that starts at 0 has neither the download's speed nor its peak");
+        RUN(L_START L_NODE L_9 L_0("4") "{\"phase\":\"download\",\"t\":5,\"mbps\":700,\"peak\":920}\n");
+        check(speedtest_display_mbps(&up) == 700.0, "log: the network back: the speed too");
+    }
     unlink(SPEEDTEST_HIST);
     put(SPEEDTEST_META, "{\"src\":\"auto\",\"dir\":\"both\",\"dur\":15,\"multi\":4}");
     put(SPEEDTEST_LOG, L_START L_NODE L_DL L_UL L_RES);
@@ -397,6 +420,14 @@ static void log_checks(drm_disp_t *d, const char *sp)
     speedtest_poll(1);
     draw(d, sp, 0);
     check(g_st_state == ST_STATE_FAIL && !strcmp(g_st_err, "连不上测速服务器") && rect(".st-ns.bad", &x, &y, &w, &h), "log: no network: 连不上测速服务器, on the page in red");
+    {   /* the program's own errors, in a few words */
+        static const char *const e[][2] = { { "Cloudflare 下载失败(URL 失效/不可达?)", "节点下载失败" }, { "x 上传失败(0字节)", "节点上传失败" },
+            { "所有就近节点测速失败(见上)", "就近的节点都测不通" }, { "Speedtest.net 源获取失败: config-sdk HTTP 500", "没有取到节点" },
+            { "就近节点: HTTP 502", "没有取到节点" }, { "无可用测速源", "没有可用的节点" }, { "就近节点: Get \"http://x\": EOF", "连不上测速服务器" }, { "", "测速失败" } };
+        int bad = 0;
+        for (size_t i = 0; i < sizeof e / sizeof e[0]; i++) bad += strcmp(speedtest_err_text(e[i][0]), e[i][1]) != 0;
+        check(!bad, "errors of the program in a few words, nothing in brackets");
+    }
     for (size_t i = 1; i < sizeof at / sizeof at[0]; i++) ok = ok && speedtest_level(at[i]) >= speedtest_level(at[i - 1]);
     snprintf(what, sizeof what, "the ring's level rises from 0 to 1: 10 %.2f, 100 %.2f, 1000 %.2f", speedtest_level(10), speedtest_level(100), speedtest_level(1000));
     check(ok && speedtest_level(0) == 0.f && speedtest_level(9999) == 1.f && speedtest_level(100) > .3f && speedtest_level(1000) < .85f, what);
@@ -460,8 +491,17 @@ static void nodes_checks(drm_disp_t *d, const char *sp)
     check(g_st_nnodes == ST_NODES_MAX && !n && !strcmp(g_st_nodes[0].src, "cnspeed"), "nodes: 80 at most, 全球网测 first, none with a quote or ;");
     draw(d, np, 0);
     n = html_view_rect_nth(".st-nl", -1, &x, &x, &x, &x);
-    snprintf(what, sizeof what, "nodes: %d rows, the page %d px (the scroll buffer has %d), long names cut to one line", n, g_page_h, SCROLLMAX);
-    check(n == ST_NODES_SHOWN && g_page_h <= SCROLLMAX && !texts_bad() && html_view_rect_nth(".st-nl", 1, &x, &y, &w, &h) && h >= 44 && h < 60, what);
+    snprintf(what, sizeof what, "nodes: %d rows, the page %d px (the scroll buffer has %d), long names on two lines", n, g_page_h, SCROLLMAX);
+    check(n >= 20 && n <= ST_NODES_SHOWN && g_page_h <= SCROLLMAX && !texts_bad() && html_view_rect_nth(".st-nl", n - 1, &x, &y, &w, &h) && h >= 64 && h < 80 &&
+          html_view_rect_nth(".st-nl", 0, &x, &y, &w, &h) && h >= 44 && h < 60, what);
+    {
+        char a[700], b[700];
+        check(speedtest_name_html(a, sizeof a, "Hong Kong Broadband Network Limited Data Center Tseung Kwan O 12", 14, 232) == 2 &&
+              speedtest_name_html(b, sizeof b, "Hong Kong Broadband Network Limited Data Center Tseung Kwan O 13", 14, 232) == 2 &&
+              strcmp(a, b) && strstr(a, " 12") && !strncmp(a, "Hong Kong Broadband Network<br>…", strlen("Hong Kong Broadband Network<br>…")), "nodes: two long names that differ at their end can be told apart, broken after a word");
+        check(speedtest_name_html(a, sizeof a, "香港宽频网络有限公司将军澳数据中心第一机房测速节点<b>", 14, 232) == 2 && strstr(a, "&lt;b&gt;") && speedtest_name_html(a, sizeof a, "上海电信", 14, 232) == 1 && !strcmp(a, "上海电信"),
+              "nodes: a long Chinese name on two lines, a short one on one");
+    }
     seg_check("nodes", "#stsrcseg", SEG_ST_SRC);
     gap_check("nodes", ".st-options", ".st-nd");
     gap_check("nodes", ".st-nd", ".st-nlist");
@@ -473,7 +513,7 @@ static void nodes_checks(drm_disp_t *d, const char *sp)
     check(html_view_rect_nth(".st-nl", -1, &x, &x, &x, &x) < ST_NODES_SHOWN, "... only its nodes are shown");
     check(!strncmp(tap_on(".st-nl", 1), "act:stnode:", 11), "... a tap on one chooses it");
     check(speedtest_page_act(tap_on(".st-nl", 1) + 4, 1) && !strcmp(g_subpage, "speedtest.html") && g_scroll == 120, "a node chosen: back on the speed test, where it was scrolled to");
-    check(!strcmp(g_st_src, "cdn") && speedtest_node_ok(g_st_pick) && strlen(g_st_pick) <= 64 && !strncmp(g_st_pick, "Hong Kong", 9), "... its source, the start of its long name");
+    check(!strcmp(g_st_src, "cdn") && speedtest_node_ok(g_st_pick) && !strncmp(g_st_pick, "Hong Kong", 9) && strlen(g_st_pick) > 70 && isdigit((unsigned char)g_st_pick[strlen(g_st_pick) - 1]), "... its source, its long name to the end");
     draw(d, sp, 0);
     check(!texts_bad(), "... on the page, on one line");
     {   /* the run gets it, and the web page is told */
@@ -492,7 +532,34 @@ static void nodes_checks(drm_disp_t *d, const char *sp)
         unlink(SPEEDTEST_LOG);
         st_idle();
     }
+    {   /* just started, its process not there yet (here: never): no failure, no 开始测速 for two seconds */
+        put(SPEEDTEST_BIN_PRIMARY, "#!/bin/sh\nexit 0\n");
+        speedtest_start();
+        speedtest_poll(1);
+        check(g_st_state == ST_STATE_RUNNING, "just started, nothing in the log: running");
+        put(SPEEDTEST_LOG, L_START);
+        speedtest_poll(1);
+        check(g_st_state == ST_STATE_RUNNING && !g_st_err[0], "... with its first lines: running, no 测速失败");
+        put(SPEEDTEST_LOG, L_START "{\"phase\":\"error\",\"msg\":\"无候选节点\"}\nDONE\n");
+        speedtest_poll(1);
+        check(g_st_state == ST_STATE_FAIL, "... an error is said at once");
+        put(SPEEDTEST_LOG, L_START);
+        g_st_start_at = millis() - ST_START_MS;
+        speedtest_poll(1);
+        check(g_st_state == ST_STATE_FAIL && !g_st_starting, "... two seconds on without a process: ended");
+        unlink(SPEEDTEST_LOG);
+        speedtest_start(); speedtest_stop(); speedtest_poll(1);
+        check(g_st_state == ST_STATE_IDLE, "stopped at once: idle");
+        st_idle();
+    }
     snprintf(g_st_pick, sizeof g_st_pick, "x");
+    g_st_multi = 4;
+    snprintf(g_st_src, sizeof g_st_src, "ookla");
+    check(!strstr(speedtest_node_row_html(), "多源聚合"), "a node of Ookla or CDN is tested alone: no 多源聚合 beside it");
+    snprintf(g_st_src, sizeof g_st_src, "cnspeed");
+    check(strstr(speedtest_node_row_html(), "多源聚合") != NULL, "... 全球网测 takes several of that name");
+    g_st_multi = 1;
+    speedtest_seg_apply(SEG_ST_SRC, 2, 1);
     speedtest_seg_apply(SEG_ST_SRC, 1, 1);
     check(!g_st_pick[0], "another source forgets the node");
     check(!speedtest_node_ok("a'b") && !speedtest_node_ok("$(x)") && !speedtest_node_ok("a`b") && !speedtest_node_ok("-x") && !speedtest_node_ok("") && speedtest_node_ok("AT T (Ookla)"),

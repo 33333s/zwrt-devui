@@ -355,12 +355,16 @@ static uint32_t g_st_poll_at;
 static char g_st_phase[24], g_st_msg[160], g_st_err[160];
 static char g_st_node[96], g_st_source[32], g_st_carrier[32], g_st_city[32], g_st_ulmsg[96];
 static double g_st_cur_mbps, g_st_cur_peak;
+static unsigned g_st_samples;      /* samples read from the log: one more is drawn even where the speed is the same */
+static int  g_st_starting;         /* started here and not seen yet, at g_st_start_at: not a run that ended */
+static uint32_t g_st_start_at;
+#define ST_START_MS 2000
 static double g_st_dl_avg, g_st_dl_peak, g_st_ul_avg, g_st_ul_peak, g_st_ping, g_st_jitter;
 static int  g_st_have_ping;        /* the ping is known (before the result: from the line that names the node) */
 static char g_st_run_node[96];     /* the node of the run in progress */
 static int  g_st_conns_dl, g_st_conns_ul;
 static int  g_st_log_done;         /* the log ends with DONE: nothing more comes */
-static char g_st_pick[72];         /* the node to test with (--node), "" = the best one; not kept over a restart */
+static char g_st_pick[112];        /* the node to test with (--node), "" = the best one; not kept over a restart */
 static int  g_st_picked;           /* source or node chosen after the last result: the row shows the choice again */
 #define ST_HIST 48
 static int g_st_dl_hist[ST_HIST], g_st_ul_hist[ST_HIST], g_st_dl_n, g_st_ul_n;
@@ -1673,11 +1677,12 @@ static void speedtest_apply_saved_prefs(void)
 }
 
 /* a node name that may go on the command line (in single quotes) and into JSON as it is: no quotes, no shell characters,
- * 64 bytes at most, as the web service takes it */
+ * and all of it: long names differ at their end */
+#define ST_PICK_MAX 108
 static int speedtest_node_ok(const char *n)
 {
     size_t l = strlen(n);
-    if (!l || l > 64 || n[0] == '-') return 0;
+    if (!l || l > ST_PICK_MAX || n[0] == '-') return 0;
     for (; *n; n++) if ((unsigned char)*n < 32 || *n == 127 || strchr("`$\\;\"'<>|&", *n)) return 0;
     return 1;
 }
@@ -1787,6 +1792,7 @@ static void speedtest_clear_data(void)
     g_st_city[0] = 0;
     g_st_ulmsg[0] = 0;
     g_st_cur_mbps = g_st_cur_peak = 0;
+    g_st_samples = 0;
     g_st_dl_avg = g_st_dl_peak = 0;
     g_st_ul_avg = g_st_ul_peak = 0;
     g_st_ping = g_st_jitter = 0;
@@ -1867,7 +1873,8 @@ static const char *speedtest_phase_label(const char *phase)
     return "测速中";
 }
 
-/* an error of the program for the page: what the network library says (dial tcp ..., no such host) is said in Chinese */
+/* an error of the program for the page, in a few words: what the network library says (dial tcp ..., no such host) is said
+ * in Chinese, what is in brackets after "下载失败" is left out */
 static const char *speedtest_err_text(const char *msg)
 {
     static const char *const net[] = { "dial tcp", "dial udp", "lookup ", "no such host", "unreachable", "timeout", "Timeout",
@@ -1875,6 +1882,10 @@ static const char *speedtest_err_text(const char *msg)
     for (size_t i = 0; i < sizeof net / sizeof net[0]; i++)
         if (strstr(msg, net[i])) return "连不上测速服务器";
     if (strstr(msg, "所有就近节点")) return "就近的节点都测不通";
+    if (strstr(msg, "下载失败")) return "节点下载失败";
+    if (strstr(msg, "上传失败")) return "节点上传失败";
+    if (strstr(msg, "获取失败") || !strncmp(msg, "全量表", strlen("全量表")) || !strncmp(msg, "就近节点", strlen("就近节点"))) return "没有取到节点";
+    if (strstr(msg, "无候选节点") || strstr(msg, "无可用测速源")) return "没有可用的节点";
     return msg[0] ? msg : "测速失败";
 }
 
@@ -1899,10 +1910,14 @@ static void speedtest_parse_line(const char *line)
     if (line && !strcmp(line, "DONE")) g_st_log_done = 1;
     if (!line || !line[0] || !strcmp(line, "DONE")) return;
     if (!speedtest_json_str(line, "phase", phase, sizeof phase)) return;
+    if (strcmp(g_st_phase, phase)) g_st_cur_peak = 0;
     snprintf(g_st_phase, sizeof g_st_phase, "%s", phase);
     if (!strcmp(phase, "download") || !strcmp(phase, "upload")) {
+        double pk = 0;
+        g_st_cur_mbps = 0;                          /* the program leaves a speed of 0 out of the line (omitempty) */
         (void)speedtest_json_num(line, "mbps", &g_st_cur_mbps);
-        (void)speedtest_json_num(line, "peak", &g_st_cur_peak);
+        if (speedtest_json_num(line, "peak", &pk) && pk > g_st_cur_peak) g_st_cur_peak = pk;
+        g_st_samples++;
         if (!strcmp(phase, "download")) {
             g_st_dl_peak = g_st_cur_peak;
             speedtest_hist_push(g_st_dl_hist, &g_st_dl_n, g_st_cur_mbps);
@@ -2143,6 +2158,7 @@ static int speedtest_poll(uint32_t now_ms)
     int prev_state = g_st_state, prev_installed = g_st_installed, prev_have_result = g_st_have_result;
     double prev_cur = g_st_cur_mbps, prev_peak = g_st_cur_peak, prev_dl = g_st_dl_avg, prev_ul = g_st_ul_avg;
     double prev_ping = g_st_ping, prev_jitter = g_st_jitter;
+    unsigned prev_samples = g_st_samples;
     char prev_phase[24], prev_msg[160], prev_err[160], prev_node[96], prev_source[32], prev_ulmsg[96];
     snprintf(prev_phase, sizeof prev_phase, "%s", g_st_phase);
     snprintf(prev_msg, sizeof prev_msg, "%s", g_st_msg);
@@ -2154,10 +2170,13 @@ static int speedtest_poll(uint32_t now_ms)
     g_st_installed = speedtest_binary_ready();
     if (g_st_installed < 0) g_st_installed = 0;
     {
+        int fresh = g_st_starting && (uint32_t)(millis() - g_st_start_at) < ST_START_MS;
+        if (fresh) g_st_scan_due = 1;              /* its process may not be there yet: looked for on every poll till then */
         int running = speedtest_running();
         int loop_running = speedtest_loop_running();
         char *log = read_file(SPEEDTEST_LOG);
         if (loop_running) running = 1;
+        if (running || !fresh) g_st_starting = 0;
         if (log && log[0]) {
             char *save = NULL;
             speedtest_clear_data();
@@ -2171,13 +2190,15 @@ static int speedtest_poll(uint32_t now_ms)
                     g_st_state = ST_STATE_RUNNING;
             } else if (g_st_have_result) {
                 g_st_state = ST_STATE_DONE;
+            } else if (g_st_starting && !g_st_err[0] && !g_st_log_done) {
+                g_st_state = ST_STATE_RUNNING;
             } else if (g_st_err[0] || g_st_phase[0] || g_st_msg[0]) {
                 if (!g_st_err[0]) snprintf(g_st_err, sizeof g_st_err, "测速结束但没有结果");
                 g_st_state = ST_STATE_FAIL;
             } else {
                 g_st_state = g_st_installed ? ST_STATE_IDLE : ST_STATE_MISSING;
             }
-        } else if (!running) {
+        } else if (!running && !g_st_starting) {
             if (!g_st_installed) g_st_state = ST_STATE_MISSING;
             else if (g_st_state == ST_STATE_RUNNING) g_st_state = ST_STATE_IDLE;
             else if (g_st_state == ST_STATE_MISSING) g_st_state = ST_STATE_IDLE;
@@ -2191,7 +2212,7 @@ static int speedtest_poll(uint32_t now_ms)
     }
     g_st_poll_at = now_ms;
     if (speedtest_hist_sync() | speedtest_nodes_poll(now_ms)) return 1;
-    return prev_state != g_st_state || prev_installed != g_st_installed || prev_have_result != g_st_have_result ||
+    return prev_state != g_st_state || prev_samples != g_st_samples || prev_installed != g_st_installed || prev_have_result != g_st_have_result ||
            strcmp(prev_phase, g_st_phase) || strcmp(prev_msg, g_st_msg) || strcmp(prev_err, g_st_err) ||
            strcmp(prev_node, g_st_node) || strcmp(prev_source, g_st_source) || strcmp(prev_ulmsg, g_st_ulmsg) ||
            fabs(prev_cur - g_st_cur_mbps) > 0.04 || fabs(prev_peak - g_st_cur_peak) > 0.04 ||
@@ -2201,7 +2222,7 @@ static int speedtest_poll(uint32_t now_ms)
 
 static void speedtest_start(void)
 {
-    char cmd[1024], extra[160] = "";
+    char cmd[1024], extra[220] = "";
     const char *bin;
     speedtest_apply_saved_prefs();
     bin = speedtest_bin_path();
@@ -2242,8 +2263,11 @@ static void speedtest_start(void)
                  bin, g_st_src, g_st_dur, extra);
     }
     g_st_scan_due = 1;                         /* look for the new process on the next poll */
+    g_st_starting = 1;
+    g_st_start_at = millis();
     if (system(cmd) != 0) {
         speedtest_hist_clear();
+        g_st_starting = 0;
         snprintf(g_st_err, sizeof g_st_err, "启动失败");
         g_st_state = ST_STATE_FAIL;
     }
@@ -2251,6 +2275,7 @@ static void speedtest_start(void)
 
 static void speedtest_stop(void)
 {
+    g_st_starting = 0;
     unlink(SPEEDTEST_LOOP_FLAG);
     system("if [ -s " SPEEDTEST_LOOP_PID " ]; then kill -9 $(cat " SPEEDTEST_LOOP_PID ") 2>/dev/null || true; fi; "
            "for p in $(pidof better-speedtest 2>/dev/null); do kill -9 $p; done");
@@ -2925,6 +2950,12 @@ static void speedtest_place(char *dst, size_t cap, const char *msg)
     }
 }
 
+/* the four best sources at once?  A node chosen of Ookla or CDN is tested alone whatever the option says (testCDN). */
+static int speedtest_multi_used(void)
+{
+    return g_st_multi > 1 && !(g_st_pick[0] && strcmp(g_st_src, "cnspeed"));
+}
+
 /* One line for the source and the node: what the next run uses (a tap chooses), what this one uses, where the last one
  * went, or why it failed. */
 static const char *speedtest_node_row_html(void)
@@ -2952,7 +2983,7 @@ static const char *speedtest_node_row_html(void)
     snprintf(buf, sizeof buf,
              "<%s class='st-card st-node'><span class='st-ng'>%s</span><span class='st-nt'>%s%s</span><span class='st-ns%s'>%s</span></%s>",
              g_st_state == ST_STATE_MISSING ? "div" : "a href='act:stnodes'", run || g_st_state == ST_STATE_MISSING ? "" : "&gt;", speedtest_src_label(src),
-             g_st_multi > 1 ? " · 多源聚合" : "", cls, line, g_st_state == ST_STATE_MISSING ? "div" : "a");
+             speedtest_multi_used() ? " · 多源聚合" : "", cls, line, g_st_state == ST_STATE_MISSING ? "div" : "a");
     return buf;
 }
 
@@ -3025,13 +3056,37 @@ static const char *speedtest_about_html(void)
            "<span class='st-url'>" SPEEDTEST_REPO "</span></a>";
 }
 
+/* a node's name on one line, or on two: broken after a word, and where it is longer still its end is on the second, for
+ * long names differ there.  1 for one line, 2 for two. */
+static int speedtest_name_html(char *dst, size_t cap, const char *name, int px, int w)
+{
+    char head[96];
+    size_t n = 0, word = 0, l;
+    if (html_view_text_width_px(name, px) <= w) { html_wrap(dst, cap, name, px, w, w, 1, WRAP_FLAT); return 1; }
+    for (size_t i = 0; name[i] && i + 5 < sizeof head; i = n) {
+        for (n = i + 1; (name[n] & 0xC0) == 0x80; n++) { }
+        snprintf(head, sizeof head, "%.*s", (int)n, name);
+        if (html_view_text_width_px(head, px) > w) { n = i; break; }
+        if (name[n] == ' ') word = n;
+    }
+    if (word > n / 2) n = word;                      /* (Chinese, or one endless word: at the edge) */
+    snprintf(head, sizeof head, "%.*s", (int)n, name);
+    html_wrap(dst, cap, head, px, w, w, 1, WRAP_FLAT);
+    l = strlen(dst);
+    if (l + 8 < cap) l += (size_t)snprintf(dst + l, cap - l, "<br>");
+    while (name[n] == ' ') n++;
+    html_wrap(dst + l, cap - l, name + n, px, w, w, 1, WRAP_TAIL | WRAP_FLAT);
+    return 2;
+}
+
 /* nodes-speedtest.html: the best node, or one of the list; the source above it says which are shown */
 #define ST_NODES_SHOWN 32
+#define ST_NODES_PX    (ST_NODES_SHOWN * 52)      /* their height, 52 or 71 px each: the page fits the scroll buffer */
 static const char *speedtest_nodes_html(const char *path)
 {
     static char buf[ST_NODES_SHOWN * 1100 + 1200];
     const char *src = speedtest_norm_src(g_st_src);
-    int any = !strcmp(src, "auto"), shown = 0, more = 0;
+    int any = !strcmp(src, "auto"), shown = 0, more = 0, px = 0;
     size_t o;
     if (!path || !strstr(path, "nodes-speedtest.html")) return "";
     o = (size_t)snprintf(buf, sizeof buf, "<a href='act:stnode:auto' class='st-card st-nd'><span class='st-nk'>%s</span>"
@@ -3042,12 +3097,12 @@ static const char *speedtest_nodes_html(const char *path)
         const struct st_node *n = &g_st_nodes[i];
         char name[700], raw[120], sub[400];
         if (!any && strcmp(n->src, src)) continue;
-        if (shown >= ST_NODES_SHOWN) { more++; continue; }
-        html_wrap(name, sizeof name, n->name, 14, 232, 232, 1, WRAP_FLAT);
+        px += speedtest_name_html(name, sizeof name, n->name, 14, 232) == 2 ? 71 : 52;
+        if (px > ST_NODES_PX) { more++; continue; }
         snprintf(raw, sizeof raw, "%s%s%s", speedtest_src_label(n->src), n->where[0] ? " · " : "", n->where);
         html_wrap(sub, sizeof sub, raw, 12, 232, 232, 1, WRAP_FLAT);
         o += (size_t)snprintf(buf + o, sizeof buf - o, "%s<a href='act:stnode:%d' class='st-nl'><span class='st-nk'>%s</span><span class='st-nt'>%s</span><span class='st-ns'>%s</span></a>",
-                              shown ? "" : "<div class='st-card st-nlist'>", i, !strcmp(g_st_pick, n->name) ? "已选" : "", name, sub);
+                              shown ? "" : "<div class='st-card st-nlist'>", i, !strncmp(g_st_pick, n->name, ST_PICK_MAX - 3) ? "已选" : "", name, sub);
         shown++;
     }
     if (shown) o += (size_t)snprintf(buf + o, sizeof buf - o, "</div>");
@@ -3076,7 +3131,7 @@ static int speedtest_page_act(const char *a, uint32_t now)
         if (!strcmp(a + 7, "auto")) g_st_pick[0] = 0;
         else if (a[7] >= '0' && a[7] <= '9' && i < g_st_nnodes) {
             size_t l = strlen(g_st_nodes[i].name);           /* the program looks for a part of the name: its start will do */
-            if (l > 64) for (l = 64; l && (g_st_nodes[i].name[l] & 0xC0) == 0x80; l--) { }
+            if (l > ST_PICK_MAX) for (l = ST_PICK_MAX; l && (g_st_nodes[i].name[l] & 0xC0) == 0x80; l--) { }
             snprintf(g_st_pick, sizeof g_st_pick, "%.*s", (int)l, g_st_nodes[i].name);
             snprintf(g_st_src, sizeof g_st_src, "%s", g_st_nodes[i].src);   /* only this source knows it */
             save_settings();

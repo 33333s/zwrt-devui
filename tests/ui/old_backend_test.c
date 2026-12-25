@@ -149,6 +149,7 @@ int main(void)
     static const char *const eras[] = { "seq29", "bare", "none" };
     for (int i = 0; i < 3; i++) {
         int st = 0;
+        if (!i && getenv("MOCK_TOPFLOW")) { printf("old_backend_test seq29: the U60's services, not run for TOPFLOW\n"); continue; }
         pid_t c = fork();
         if (!c) _exit(era(eras[i]) ? 1 : 0);
         waitpid(c, &st, 0);
