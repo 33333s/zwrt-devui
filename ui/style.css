@@ -603,6 +603,9 @@ a.kp.kpx { font-size: 15px; font-weight: 400; }   /* 取消 key */
 .seg.stseg2 .segc.seg-on.loop { background: #fbbf24; color: #160c02; }
 .seg.stseg2.dis .segc { color: #56677a; }
 .seg.stseg2.dis .segc.seg-on, .seg.stseg2.dis .segc.seg-on.loop { background: rgba(255,255,255,0.14); color: #93a4b8; }
+/* over a wallpaper the grey above goes under in the glass, or turns white glyph by glyph (adapt_rgb) */
+.wp .seg.stseg2.dis .segc { color: #a9b4c0; }
+.wp .seg.stseg2.dis .segc.seg-on, .wp .seg.stseg2.dis .segc.seg-on.loop { color: #e6ecf2; }
 .stloop-warn { margin: 8px 0 0; padding: 8px 9px; border-radius: 12px; font-size: 12px; line-height: 1.35; text-align: center;
                background: rgba(251,191,36,0.12); color: #fde3a1; border: 1px solid rgba(251,191,36,0.35); }
 .st-actionbar { margin: 8px 10px 0; }
