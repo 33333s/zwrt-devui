@@ -809,7 +809,9 @@ static void apply_glass(void)
 
 static long long wallpaper_stamp(void)
 {
-    return (file_mtime_ns(g_wp_file) * 31 + file_mtime_ns(g_wp_live_file)) * 31 + file_mtime_ns(g_wp_conf_file);
+    /* unsigned: nanoseconds times 961 do not fit, and only a change matters */
+    unsigned long long a = (unsigned long long)file_mtime_ns(g_wp_file), b = (unsigned long long)file_mtime_ns(g_wp_live_file);
+    return (long long)((a * 31 + b) * 31 + (unsigned long long)file_mtime_ns(g_wp_conf_file));
 }
 
 static void live_stop(void);
@@ -1251,6 +1253,8 @@ static void macs_add(char *list, size_t cap, const char *mac)
     if (len + n < cap) memcpy(list + len, lc, n + 1);
 }
 
+#include "season.h"
+
 static void aux_collect(aux_sample_t *a, uint32_t now)
 {
     static uint32_t uci_at, cfg_at;
@@ -1259,6 +1263,7 @@ static void aux_collect(aux_sample_t *a, uint32_t now)
     int o = 0;
 
     memset(a, 0, sizeof *a);
+    season_sync();                  /* the holiday decoration's setting (UCI), first: a tap is written at once */
     a->state_ok = datad_control("wifi.state", NULL, a->state, sizeof a->state, 800) != 0;
     if (!cfg_at || now - cfg_at >= AUX_CFG_MS) {
         a->cfg_ok = datad_control("wifi.status", NULL, a->cfg, sizeof a->cfg, 800) != 0;
@@ -1441,6 +1446,15 @@ static void aux_set_awake(int awake)
     pthread_mutex_lock(&g_aux_mu);
     if (awake && !g_aux_awake) g_aux_kick = 1;
     g_aux_awake = awake;
+    pthread_cond_signal(&g_aux_cv);
+    pthread_mutex_unlock(&g_aux_mu);
+}
+
+/* Sample now: something waits to be written (season.h). */
+static void aux_kick(void)
+{
+    pthread_mutex_lock(&g_aux_mu);
+    g_aux_kick = 1;
     pthread_cond_signal(&g_aux_cv);
     pthread_mutex_unlock(&g_aux_mu);
 }
@@ -3502,6 +3516,7 @@ static void draw_dials(void)
         html_view_arc(cx, cy, rad, 6.f, 0.f, 360.f, RGB3(C_TXT), 20);
         if (g_dial.bat > 0)
             html_view_arc(cx, cy, rad, 6.f, 0.f, 360.f * (float)g_dial.bat / 100.f, RGB3(col), 255);
+        season_ring((int)cx, (int)cy);      /* holiday decoration, if it is on */
     }
     if (html_view_rect("#home-bars", &x, &y, &w, &h)) {
         for (int i = 0; i < 4; i++) {
@@ -7538,6 +7553,7 @@ static int build_kv(struct kv *t, const char *path)
     t[i++] = (struct kv){ "BRIGHTBAR", dev_is_tf() && g_auto_bright ? "auto" : "" };
     t[i++] = (struct kv){ "AUTOOFF", s_autooff };
     t[i++] = (struct kv){ "REFRESHSEG", s_refreshseg };
+    t[i++] = (struct kv){ "SEASONSEG", season_seg_html() };
     t[i++] = (struct kv){ "STSRCSEG", speedtest_src_html() };
     t[i++] = (struct kv){ "STDIRSEG", speedtest_dir_html() };
     t[i++] = (struct kv){ "STDURSEG", speedtest_dur_html() };
@@ -8862,6 +8878,8 @@ static void render(drm_disp_t *disp, const char *path)
         css_mtime ^= file_mtime_ns(css_path);
     }
     int cacheable = html_len > 0 && html_len < sizeof(g_render_html_cache);
+    static int season_was;              /* the page kept was painted with other holiday decorations, or with none */
+    if (season_was != season_stamp()) { season_was = season_stamp(); invalidate_render_html_cache(); }
     int reuse = cacheable && !has_charts &&
                  g_render_html_cache_scroll == scroll &&
                  g_render_html_cache_modal == g_modal &&
@@ -8878,6 +8896,7 @@ static void render(drm_disp_t *disp, const char *path)
         memcpy(disp->fb, g_render_base, fb_px * sizeof(uint16_t));
         html_view_bg_copy(disp->fb, g_render_base);
     } else {
+        season_next(path, g_lock_state == 1, g_st_home_open);
         g_page_h = html_view_render_html(html);
         draw_carriers();
         if (cacheable) {
@@ -9005,6 +9024,7 @@ static void compose_frame(drm_disp_t *d, int o)
 static int render_page_to_pair_buf(uint16_t *buf, const char *path, const char *html, int scroll)
 {
     if (!html) return 0;
+    season_next(path, g_lock_state == 1, g_st_home_open);
     int h = html_view_render_to_scroll(buf, html, scroll);
     html_view_target_begin(buf, scroll);
     draw_carriers();
@@ -9133,6 +9153,7 @@ static int scrollbuf_prepare(const char *path, int bufh)
     if (g_scrollbuf_ok && g_scrollbuf_bufh == bufh && !strcmp(g_scrollbuf_path, path)) return g_scrollbuf_rh;
     const char *hp = page_html(path);
     if (!hp) return g_page_h;
+    season_next(path, g_lock_state == 1, g_st_home_open);
     g_scrollbuf_rh = html_view_render_tall(g_scrollbuf, hp, bufh);
     snprintf(g_scrollbuf_path, sizeof g_scrollbuf_path, "%s", path);
     g_scrollbuf_bufh = bufh;
@@ -9379,12 +9400,12 @@ static void handle_modal_tap(drm_disp_t *disp, int x, int y, uint32_t now,
 /* Draw the sliding segmented-control highlight box at the finger, over cached fb.
  * n = number of cells. */
 /* The segmented control under a landing finger, which is then only armed (r53): which (1 net mode, 2 auto-off, 3 refresh,
- * SEG_ST_SRC.. the speed test's source, direction, duration, sources), its cell count and its box; the hit band reaches 4 px
+ * SEG_ST_SRC.. the speed test's source, direction, duration, sources; SEG_SEASON), its cell count and its box; the hit band reaches 4 px
  * above and below it.  The speed test's are not armed while a run is on (their taps say 测速进行中).  1 when one is hit. */
 static int seg_arm_at(int x, int y, int *which, int *n, int *bx, int *by, int *bw, int *bh)
 {
     static const struct { const char *sel; int which; } segs[] = {
-        { "#netseg", 1 }, { "#autoseg", 2 }, { "#refreshseg", 3 },
+        { "#netseg", 1 }, { "#autoseg", 2 }, { "#refreshseg", 3 }, { "#seasonseg", SEG_SEASON },
         { "#stsrcseg", SEG_ST_SRC }, { "#stdirseg", SEG_ST_DIR }, { "#stdurseg", SEG_ST_DUR }, { "#stmultiseg", SEG_ST_MULTI },
     };
     for (size_t i = 0; i < sizeof segs / sizeof segs[0]; i++) {
@@ -9398,6 +9419,7 @@ static int seg_arm_at(int x, int y, int *which, int *n, int *bx, int *by, int *b
         if (*which == 1) *n = netmode_count();
         else if (*which == 2) *n = 6;
         else if (*which == 3) *n = 5;
+        else if (*which == SEG_SEASON) *n = NSEASON_MODES;
         else (void)speedtest_seg_opts(*which, n);
         return 1;
     }
@@ -10139,7 +10161,7 @@ int main(void)
     int lock_holding = 0;                    /* finger down on the locked preview */
     uint32_t lock_down_ms = 0;
     int segging = 0, seg_x = 0, seg_y = 0, seg_w = 0, seg_h = 0;   /* segmented control drag */
-    int seg_which = 0, seg_n = 4;   /* 1 = net mode, 2 = auto-off, 3 = refresh, SEG_ST_SRC.. the speed test options */
+    int seg_which = 0, seg_n = 4;   /* 1 = net mode, 2 = auto-off, 3 = refresh, SEG_SEASON, SEG_ST_SRC.. the speed test options */
     int armed = 0;   /* pressed on a control (1..3 slider, 4 segmented), not yet taken */
     const int W = disp.width, H = disp.height;
     devui_ext_t ext;
@@ -11021,6 +11043,8 @@ int main(void)
                     } else if (seg_which >= SEG_ST_SRC) {
                         (void)speedtest_seg_apply(seg_which, c, now);   /* refused with a toast while a run is on */
                         last_act = now;
+                    } else if (seg_which == SEG_SEASON) {
+                        season_set(c); aux_kick(); last_act = now;
                     } else if (seg_which == 3) {
                         g_refresh_ms = normalize_refresh_ms(g_refresh_rates[c].ms);
                         (void)datad_set_refresh_ms(g_refresh_ms);
@@ -11344,6 +11368,11 @@ int main(void)
                                 save_settings();
                                 apply_glass();
                             }
+                            need_render = 1;
+                        }
+                        else if (!strncmp(a, "season:", 7)) {   /* holiday decoration: auto, on, off */
+                            season_set(atoi(a + 7));
+                            aux_kick();
                             need_render = 1;
                         }
                         else if (!strcmp(a, "revealkey")) { g_show_key = !g_show_key; need_render = 1; }
@@ -11833,6 +11862,7 @@ action_done:
         /* reconcile page-2 WiFi switch states from uci/iw on a slow throttle */
         if (g_aux_started) {
             aux_apply();
+            if (season_changed()) need_render = 1;
             if (backlight_is_on() != g_aux_awake) aux_set_awake(backlight_is_on());
         }
         if (!g_charge_boot && data_backend_generation() != datad_generation) {

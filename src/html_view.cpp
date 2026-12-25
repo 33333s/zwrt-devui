@@ -1920,6 +1920,10 @@ extern "C" void html_view_set_rotate(int rotate)
     g_rotate = rotate;
 }
 
+/* The host's drawing on a page just painted (season.h), as part of it: it is cached, scrolled and swiped with the page. */
+static void (*g_after_page)(int page_h);
+extern "C" void html_view_set_after_page(void (*fn)(int)) { g_after_page = fn; }
+
 /* Parse + lay out + paint an HTML string into the framebuffer. Returns height. */
 extern "C" int html_view_render_html(const char *html)
 {
@@ -1945,7 +1949,9 @@ extern "C" int html_view_render_html(const char *html)
     position clip(0, 0, (pixel_t)g_w, (pixel_t)g_h);
     g_doc->draw((uint_ptr)0, 0, -g_scroll_y, &clip);   /* shift up by scroll */
     element::ptr root = g_doc->root();                 /* full content height */
-    return root ? (int)root->get_placement().height : g_h;
+    int hh = root ? (int)root->get_placement().height : g_h;
+    if (g_after_page) g_after_page(hh);
+    return hh;
 }
 
 /* Render an overlay on top of the current framebuffer (no clear): the body must
@@ -2016,6 +2022,7 @@ extern "C" int html_view_render_to_size(uint16_t *buf, int w, int h, const char 
 
 extern "C" void html_view_set_uidir(const char *d) { g_ui_dir = d; }
 extern "C" void html_view_set_scroll(int y) { g_scroll_y = y < 0 ? 0 : y; }
+extern "C" int  html_view_scroll(void) { return g_scroll_y; }
 extern "C" void html_view_set_clip_top(int y) { g_clip_top = y < 0 ? 0 : y; }
 
 /* Render the full page (no rotation, no clip to 480) into a tall W*bufh logical
@@ -2383,4 +2390,83 @@ extern "C" void html_view_polyline(int x, int y, int w, int h,
         if (i > 0) chart_line(px, py, cx, cy, x, y, w, h, r, g, b, thick);
         px = cx; py = cy;
     }
+}
+
+/* ---- what is where on the page, for the host's drawing (season.h) ----
+ * Every text, control and glass card, on the screen (scrolled), in document order.  A card's key names it whatever
+ * moves above it: its link, or its title's text.  Returns the count; -1 when there are more than max. */
+struct hv_box { int16_t x, y, w, h; uint8_t kind, rad; uint32_t key; };
+enum { HV_TEXT, HV_CONTROL, HV_CARD, HV_TOAST };
+
+static uint32_t key_add(uint32_t k, const char *s) { for (; *s; s++) k = (k ^ (uint8_t)*s) * 16777619u; return k; }
+
+static const element *title_text(const element *el, bool in)
+{
+    for (const auto &c : el->children()) {
+        const char *cls = c->get_attr("class");
+        if (in && c->is_text() && !c->is_white_space()) return c.get();
+        if (const element *t = title_text(c.get(), in || (cls && (!strcmp(cls, "title") || !strcmp(cls, "ctitle") || !strcmp(cls, "lab"))))) return t;
+    }
+    return nullptr;
+}
+
+static bool boxes_walk(const element *el, hv_box *o, int max, int &n)
+{
+    const int sy = g_doc_overlay ? 0 : g_scroll_y;
+    const position p = el->get_placement();
+    if (el->is_text()) {
+        if (el->is_white_space() || p.width < 1 || p.height < 1) return true;
+        hv_box b = { (int16_t)floorf(p.x), (int16_t)(R(p.y) - sy), (int16_t)ceilf(p.width + 1), (int16_t)R(p.height), HV_TEXT, 0, 0 };
+        hv_box *l = n ? &o[n - 1] : nullptr;
+        if (l && l->kind == HV_TEXT && l->y == b.y && l->h == b.h && b.x >= l->x && b.x <= l->x + l->w + 6) {   /* the same line goes on */
+            l->w = (int16_t)(std::max(l->x + l->w, b.x + b.w) - l->x);
+            return true;
+        }
+        if (n >= max) return false;
+        o[n++] = b;
+        return true;
+    }
+    if (el->css().get_display() == display_none) return true;
+    const char *cls = el->get_attr("class"), *id = el->get_attr("id");
+    auto has = [cls](const char *c) {
+        const size_t l = strlen(c);
+        for (const char *q = cls; q && (q = strstr(q, c)); q += l)
+            if ((q == cls || q[-1] == ' ') && (!q[l] || q[l] == ' ')) return true;
+        return false;
+    };
+    const background &bg = el->css().get_bg();
+    const css_borders &bd = el->css().get_borders();
+    const bool toast = has("toast");
+    const bool card = (has("card") || has("home-fact") || has("func-tile")) && !has("resetbtn2") && !has("updbtn");
+    const bool ring = id && !strcmp(id, "home-ring");
+    const bool frame = bd.left.width.val() > 0 && bd.left.style != border_style_none && bd.left.color.alpha;
+    if (el->parent() && !ring && !has("body") && strcmp(el->get_tagName(), "body") &&
+        (card || toast || id || frame || !bg.is_empty()) && p.width + p.height > 0) {
+        const css_margins &pd = el->css().get_padding();
+        float l = pd.left.val() + bd.left.width.val(), r = pd.right.val() + bd.right.width.val();
+        float t = pd.top.val() + bd.top.width.val(), b = pd.bottom.val() + bd.bottom.width.val();
+        if (n >= max) return false;
+        hv_box &q = o[n++];
+        q = { (int16_t)R(p.x - l), (int16_t)(R(p.y - t) - sy), (int16_t)(R(p.x + p.width + r) - R(p.x - l)),
+              (int16_t)(R(p.y + p.height + b) - R(p.y - t)), (uint8_t)(toast ? HV_TOAST : card ? HV_CARD : HV_CONTROL),
+              (uint8_t)std::min(255.f, bd.radius.top_right_x.val()), 2166136261u };
+        if (card) {
+            const char *href = el->get_attr("href");
+            string name;
+            if (href) name = href;
+            else if (const element *tt = title_text(el, false)) tt->get_text(name);
+            q.key = key_add(key_add(q.key, cls), name.c_str());
+        }
+        if (toast) return true;
+    }
+    for (const auto &c : el->children())
+        if (!boxes_walk(c.get(), o, max, n)) return false;
+    return true;
+}
+
+extern "C" int html_view_boxes(hv_box *o, int max)
+{
+    int n = 0;
+    element::ptr root = g_doc ? g_doc->root() : nullptr;
+    return root && !boxes_walk(root.get(), o, max, n) ? -1 : n;
 }
