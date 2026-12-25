@@ -527,48 +527,73 @@ a.kp.kpx { font-size: 15px; font-weight: 400; }   /* 取消 key */
 .pmbtn.armed .pmlab { font-weight: 700; color: #f2f6fa; }
 .pm-hint { margin-top: 34px; text-align: center; font-size: 13px; color: #93a4b8; }
 
-/* ---- speedtest (subpages/speedtest.html; the home panel shares it) ----
-   The card's content is 278 px wide (320 - 2 x 10 margin - 2 x 10 padding - 2 x 1 border): the option rows are table
-   tracks of equal cells over that width (one row, never wrapped), the result tiles two of 135 px with 8 px between. */
+/* ---- speedtest (subpages/speedtest.html, nodes-speedtest.html, about-speedtest.html; the home panel shares it) ----
+   The first screen holds the ring, the four values, the source and node, and the button; the curves, the options, the
+   last results and the project are under it.  A card's content is 278 px wide (320 - 2 x 10 margin - 2 x 10 padding -
+   2 x 1 border): the option rows are table tracks of equal cells over that width (one row, never wrapped), the values and
+   the curves two halves of 139 px. */
 .st-home-panel { margin: 0; padding: 0 0 10px; }
-.st-card { margin: 8px 10px 0; padding: 10px; border-radius: 16px; overflow: hidden;
+.st-card { display: block; margin: 8px 10px 0; padding: 10px; border-radius: 16px; overflow: hidden; text-decoration: none; color: #f2f6fa;
            background: url(glass); border: 1px solid transparent; }
-.st-gauge { text-align: center; padding-top: 12px; padding-bottom: 12px; }
-.st-gauge-dial { border-radius: 92px; overflow: hidden; }
-.st-pillrow { margin-top: 8px; height: 26px; line-height: 26px; }
-.st-pill { display: inline-block; height: 24px; line-height: 24px; padding: 0 12px; border-radius: 12px; font-size: 13px; font-weight: 700;
-           background: rgba(255,255,255,0.08); color: #c7d2de; border: 1px solid rgba(255,255,255,0.10); }
-.st-pill.run  { background: rgba(125,211,252,0.14); color: #7dd3fc; border-color: rgba(125,211,252,0.35); }
-.st-pill.done { background: rgba(74,222,128,0.14); color: #4ade80; border-color: rgba(74,222,128,0.35); }
-.st-pill.fail { background: rgba(248,113,113,0.14); color: #f87171; border-color: rgba(248,113,113,0.35); }
-.st-pill.sm { float: right; height: 22px; line-height: 22px; padding: 0 9px; font-size: 12px; }
-.st-gauge-sub { margin-top: 6px; height: 19px; line-height: 19px; font-size: 13px; color: #93a4b8; white-space: nowrap; overflow: hidden; }
+.st-gauge { position: relative; padding: 8px 10px; }
+.st-gauge-dial { height: 150px; }
+.st-pillrow { position: absolute; left: 0; right: 0; bottom: 8px; height: 26px; text-align: center; }
+.st-pill { display: inline-block; height: 24px; line-height: 23px; padding: 0 11px; border-radius: 13px; font-size: 13px; font-weight: 700;
+           background: rgba(255,255,255,0.08); color: #c7d2de; border: 1px solid transparent; }
+.st-pill.run  { background: rgba(255,255,255,0.14); color: #f2f6fa; }
+.st-pill.done { background: rgba(74,222,128,0.16); color: #4ade80; }
+.st-pill.fail { background: rgba(248,113,113,0.16); color: #f87171; }
+.th-ocean  .st-pill.dl { background: rgba(56,208,255,0.16); color: #38d0ff; }  .th-ocean  .st-pill.ul { background: rgba(255,122,200,0.16); color: #ff7ac8; }
+.th-aurora .st-pill.dl { background: rgba(74,222,128,0.16); color: #4ade80; }  .th-aurora .st-pill.ul { background: rgba(255,200,87,0.16); color: #ffc857; }
+.th-sunset .st-pill.dl { background: rgba(255,159,67,0.16); color: #ff9f43; }  .th-sunset .st-pill.ul { background: rgba(108,140,255,0.18); color: #6c8cff; }
+.th-violet .st-pill.dl { background: rgba(167,139,250,0.18); color: #a78bfa; } .th-violet .st-pill.ul { background: rgba(45,212,191,0.16); color: #2dd4bf; }
+.st-rt { width: 100%; table-layout: fixed; border-collapse: collapse; }
+.st-rt td { width: 50%; padding: 0; vertical-align: top; }
+.st-rt td.rl { padding-right: 9px; }
+.st-rt td.rr { padding-left: 10px; border-left: 1px solid rgba(255,255,255,0.08); }
+.st-rl { height: 17px; line-height: 17px; font-size: 13px; color: #93a4b8; white-space: nowrap; overflow: hidden; }
+.st-res { padding: 9px 10px 7px; }
+.st-rv { height: 30px; margin-top: 2px; }
+.st-rp { float: right; width: 84px; height: 17px; }
+.st-rt .st-r2 td { padding-top: 4px; }
+.st-rk { height: 20px; line-height: 20px; font-size: 13px; color: #93a4b8; white-space: nowrap; overflow: hidden; }
+.st-rk b { float: right; font-size: 14px; font-weight: 700; color: #f2f6fa; }
+.st-rk b small { font-size: 12px; font-weight: 400; color: #93a4b8; }
+.st-rk .dim { color: #56677a; }
+/* rows of two lines that lead somewhere: the node, the project, the nodes to choose from */
+.st-node { padding: 6px 12px 7px; }
+.st-ng { float: right; height: 34px; line-height: 33px; font-size: 16px; color: #56677a; }
+.st-nt { display: block; height: 19px; line-height: 19px; font-size: 14px; font-weight: 700; color: #f2f6fa; white-space: nowrap; overflow: hidden; }
+.st-ns { display: block; height: 17px; line-height: 17px; font-size: 12px; color: #93a4b8; white-space: nowrap; overflow: hidden; }
+.st-node .st-ns { font-size: 13px; }
+.st-ns.bad { color: #f87171; }
+.st-about { padding: 9px 12px 10px; }
+.st-url { display: block; margin-top: 5px; height: 19px; line-height: 19px; font-size: 13px; white-space: nowrap; }
+.th-ocean .st-url { color: #38d0ff; } .th-aurora .st-url { color: #4ade80; } .th-sunset .st-url { color: #ff9f43; } .th-violet .st-url { color: #a78bfa; }
+.st-qrbox { width: 296px; height: 296px; margin-top: 4px; }
+.st-cap { margin-top: 8px; padding: 7px 8px 8px; }
 .st-lines { padding: 9px 10px 10px; }
-.st-line-head { height: 23px; line-height: 22px; font-size: 14px; font-weight: 700; color: #93a4b8; overflow: hidden; }
-.st-line-head b { float: right; font-size: 15px; font-weight: 800; color: #f2f6fa; }
-.st-line-head b small { font-size: 11px; font-weight: 600; color: #93a4b8; }
-.th-ocean  .st-dl b { color: #38d0ff; } .th-ocean  .st-ul b { color: #ff7ac8; }
-.th-aurora .st-dl b { color: #4ade80; } .th-aurora .st-ul b { color: #ffc857; }
-.th-sunset .st-dl b { color: #ff9f43; } .th-sunset .st-ul b { color: #6c8cff; }
-.th-violet .st-dl b { color: #a78bfa; } .th-violet .st-ul b { color: #2dd4bf; }
-.st-line-chart { height: 44px; margin: 2px 0 8px; border-radius: 10px; overflow: hidden; background: rgba(0,0,0,0.22); }
-.st-lines .st-line-chart + .st-line-head { margin-top: 2px; }
-.st-sum-h { height: 24px; line-height: 24px; font-size: 14px; font-weight: 700; color: #93a4b8; }
-.stk-row { margin-top: 8px; font-size: 0; white-space: nowrap; }
-.stk { display: inline-block; box-sizing: border-box; width: 135px; vertical-align: top; padding: 7px 10px 8px; border-radius: 12px;
-       background: rgba(0,0,0,0.22); border: 1px solid rgba(255,255,255,0.07); white-space: nowrap; overflow: hidden; }
-.stk.l { margin-right: 8px; }
-.stk-l { height: 17px; line-height: 17px; font-size: 12px; font-weight: 700; color: #93a4b8; }
-.stk-v { height: 28px; line-height: 28px; font-size: 22px; font-weight: 800; color: #f2f6fa; overflow: hidden; }
-.stk-v small { font-size: 12px; font-weight: 600; color: #93a4b8; }
-.stk-v.dim { color: #56677a; }
-.stk-s { height: 17px; line-height: 17px; font-size: 12px; color: #93a4b8; overflow: hidden; }
-.stres { margin-top: 8px; }
-.strow { height: 26px; line-height: 25px; font-size: 13px; overflow: hidden; white-space: nowrap; border-bottom: 1px solid rgba(255,255,255,0.07); }
-.strow.last { border-bottom: 0; }
-.strow span { color: #93a4b8; }
-.strow b { float: right; font-size: 13px; font-weight: 700; color: #f2f6fa; }
-.stnote { margin-top: 6px; padding: 7px 9px; border-radius: 10px; font-size: 12px; line-height: 1.35; color: #c7d2de; background: rgba(0,0,0,0.22); }
+.st-line-chart { height: 52px; margin-top: 6px; border-radius: 10px; overflow: hidden; background: rgba(0,0,0,0.22); }
+.st-hh { display: block; height: 24px; line-height: 23px; font-size: 14px; font-weight: 700; color: #f2f6fa; text-decoration: none; }
+.st-hist { padding: 9px 12px 8px; }
+.st-hm { float: right; font-size: 13px; font-weight: 400; color: #93a4b8; }
+.st-hnone { height: 40px; line-height: 40px; font-size: 13px; text-align: center; color: #93a4b8; }
+.st-hr { padding: 7px 0 6px; white-space: nowrap; }
+.st-hr + .st-hr { border-top: 1px solid rgba(255,255,255,0.07); }
+.st-h1 { height: 19px; line-height: 19px; font-size: 13px; color: #f2f6fa; overflow: hidden; }
+.st-h2 { height: 17px; line-height: 17px; font-size: 12px; color: #93a4b8; overflow: hidden; }
+.st-hv { float: right; }
+.st-h1 .st-hv { font-size: 14px; font-weight: 700; }
+.st-h1 .u { margin-left: 8px; }
+.st-nd { padding: 8px 12px 9px; }
+.st-nlist { padding: 2px 12px; }
+.st-nl { display: block; padding: 7px 0 8px; text-decoration: none; }
+.st-nl + .st-nl { border-top: 1px solid rgba(255,255,255,0.07); }
+.st-nk { float: right; height: 36px; line-height: 35px; font-size: 13px; font-weight: 700; }
+.th-ocean .st-nk { color: #38d0ff; } .th-aurora .st-nk { color: #4ade80; } .th-sunset .st-nk { color: #ff9f43; } .th-violet .st-nk { color: #a78bfa; }
+.st-nmsg { padding: 22px 12px; text-align: center; font-size: 14px; color: #93a4b8; }
+.st-nmore { margin: 10px 10px 0; text-align: center; font-size: 13px; color: #93a4b8; }
+.st-nre { padding: 12px; text-align: center; font-size: 15px; font-weight: 700; }
 .st-options .st-caption { margin: 12px 2px 6px; height: 18px; line-height: 18px; font-size: 13px; font-weight: 700; color: #93a4b8; }
 .st-options .st-caption.first { margin-top: 2px; }
 .seg.stseg2 { margin-top: 0; border-radius: 12px; }
@@ -579,8 +604,8 @@ a.kp.kpx { font-size: 15px; font-weight: 400; }   /* 取消 key */
 .seg.stseg2.dis .segc.seg-on, .seg.stseg2.dis .segc.seg-on.loop { background: rgba(255,255,255,0.14); color: #93a4b8; }
 .stloop-warn { margin: 8px 0 0; padding: 8px 9px; border-radius: 12px; font-size: 12px; line-height: 1.35; text-align: center;
                background: rgba(251,191,36,0.12); color: #fde3a1; border: 1px solid rgba(251,191,36,0.35); }
-.st-actionbar { margin: 10px 10px 0; }
-.stbtn { display: block; padding: 13px 0; border-radius: 24px; text-align: center; text-decoration: none; font-size: 19px; font-weight: 900; border: 1px solid transparent; }
+.st-actionbar { margin: 8px 10px 0; }
+.stbtn { display: block; height: 48px; line-height: 47px; border-radius: 25px; text-align: center; text-decoration: none; font-size: 18px; font-weight: 900; border: 1px solid transparent; }
 .stbtn.loop { background: #fbbf24; color: #160c02; border-color: #fbbf24; }
 .stbtn.stop { background: #f87171; color: #1a0606; border-color: #f87171; }
 .stbtn.dis { background: rgba(255,255,255,0.10); color: #93a4b8; border-color: rgba(255,255,255,0.10); }

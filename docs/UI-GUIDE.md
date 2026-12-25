@@ -225,6 +225,8 @@ TopFlow（MU5252）专用令牌，在其他机型上为空或 `—`：
 | `act:func:<html>` | 打开 `ui/functions/` 下的自定义二级页面 |
 | `act:backfunc` | 从二级页面返回顶层页 |
 | `act:neighbors` | 首页展开 / 收起邻小区列表 |
+| `act:stnodes` / `act:stnode:<n>` / `act:streload` | 测速节点页 / 选节点（`auto` = 自动）/ 重新获取 |
+| `act:sthist` / `act:stabout` | 展开或收起测速记录 / 测速开源项目页 |
 | `act:stpage` | 打开测速二级页（只有测速后端存在时更多功能页才显示入口） |
 | `act:agg` | TopFlow：聚合开关。开启点一下即可；关闭会断开聚合链路，第一下只提示“再点一次”，4 秒内再点才执行 |
 | `act:fan:<模式>` `act:fanon` | TopFlow：风扇模式 `automatic` / `custom` / `always_on`；`fanon` 在常开和曲线之间切换 |
@@ -379,6 +381,11 @@ adb push 04-about.html /data/plugins/zwrt-devui/ui/
 
 ## Optional speedtest page
 
-The "更多功能" page shows a `网络测速` tile when better-speedtest is installed and executable: `/usr/bin/better-speedtest` (the OpenWrt package) first, else `/data/plugins/better-speedtest/better-speedtest` (the ZTE plugin). The tile opens `ui/subpages/speedtest.html`: the dial (DevUI-native, the speed and Mbps inside it) with a state pill and one line under it, the start / stop button, the live download / upload curves (native), the result card (download and upload average with the peak, ping, jitter, node, carrier) and the options.
+The "更多功能" page shows a `网络测速` tile when better-speedtest is installed and executable: `/usr/bin/better-speedtest` (the OpenWrt package) first, else `/data/plugins/better-speedtest/better-speedtest` (the ZTE plugin). The tile opens `ui/subpages/speedtest.html`. Its first screen: the ring (270 degrees, `#st-gauge-dial`, drawn natively with the speed in it: the theme's first colour for the download, the second for the upload, a short piece going round before there is a speed) with a state pill in its opening; the result card (download, upload, their peaks, ping, jitter); one row for the source and the node; the start / stop button. Under it: the curves, the options, the last results and the project. All numbers that change with a sample are drawn over placeholders (`#st-v-dl`, `#st-p-dl`, `#st-v-ul`, `#st-p-ul`, `#st-chart-dl`, `#st-chart-ul`), so a sample needs no new layout.
 
-The four option rows - 测速源 (`#stsrcseg`), 方向 (`#stdirseg`), 单向时长 (`#stdurseg`), 并发 (`#stmultiseg`: one source or `--multi 4`) - are table tracks of equal cells over the card's width (one line, never wrapped) and armed segments like `#netseg`: a vertical drag over them scrolls the page with the option untouched, a horizontal drag or a tap picks one. While a run is on they are dimmed and not armed; a tap shows the toast 测速进行中. Duration `0` is loop mode: the button turns into 开始循环测速 and the page shows an orange traffic warning until the user taps stop. A run started here writes `/tmp/better-speedtest.meta.json` (`src`, `dir`, `dur`, `multi`, `node`) so the LuCI page (网络 → 网络测速) shows its parameters. Locked preview mode does not expose speedtest controls; backend detection still runs for after unlock. Host test: `tests/ui/speedtest_ui_test.c`.
+- `act:stnodes` opens `nodes-speedtest.html`: the source and the nodes of `better-speedtest nodes --src all` (`{{STNODES}}`, kept in `/tmp/better-speedtest.nodes.all.json`, the web page's file). A node chosen is passed as `--node` until the source changes or DevUI restarts.
+- The last results (`{{STHIST}}`) are the web page's: `/tmp/better-speedtest.history.json`, 15 at most. Whoever of the two sees a run end writes it down, under the same `_sig`. `act:sthist` shows three or all.
+- `act:stabout` opens `about-speedtest.html`: better-speedtest by Gaimoydev, MIT, `github.com/Gaimoydev/better-speedtest` and its QR code (`#st-qr`). Keep it: it is the project's credit.
+- Back from both pages (`-speedtest.html`) is the speed test, where it was scrolled to.
+
+The four option rows - 测速源 (`#stsrcseg`, on the page of the nodes), 方向 (`#stdirseg`), 单向时长 (`#stdurseg`), 并发 (`#stmultiseg`: one source or `--multi 4`) - are table tracks of equal cells over the card's width (one line, never wrapped) and armed segments like `#netseg`: a vertical drag over them scrolls the page with the option untouched, a horizontal drag or a tap picks one. While a run is on they are dimmed and not armed; a tap shows the toast 测速进行中. Duration `0` is loop mode: the button turns into 开始循环测速 and the page shows an orange traffic warning until the user taps stop. A run started here writes `/tmp/better-speedtest.meta.json` (`src`, `dir`, `dur`, `multi`, `node`) so the LuCI page (网络 → 网络测速) shows its parameters. Locked preview mode does not expose speedtest controls; backend detection still runs for after unlock. Host test: `tests/ui/speedtest_ui_test.c`.
