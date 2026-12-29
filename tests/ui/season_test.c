@@ -183,11 +183,19 @@ static void week_tests(drm_disp_t *D)
         for (int i = 0; i < N; i++) {
             if (D->fb[i] == g_ref[i]) continue;
             const int l = html_view_luma(i % 320, i / 320, 1, 1), out = box_dist(&c, i % 320, i / 320) > 0.f;
+#if SEASON_THEME == SEASON_NEWYEAR
+            if (out) { white += l > 165; blue += l > 85 && l < 160 && (D->fb[i] >> 11 & 31) > (D->fb[i] & 31) + 4; }
+#else
             if (out) { white += l > 200; blue += l > 90 && l < 170 && (D->fb[i] & 31) * 2 > (D->fb[i] >> 5 & 63) + 6; }
+#endif
             else { on_blue += l < 160; on_white += l > 190; }
         }
         snprintf(msg, sizeof msg, "a light pane on a %s ground: off it %d white, %d blue; on it %d blue, %d white", dark ? "dark" : "light", white, blue, on_blue, on_white);
+#if SEASON_THEME == SEASON_NEWYEAR
+        check(on_blue > 60 && !on_white && (dark ? white > 40 : blue > 60), msg);
+#else
         check(on_blue > 60 && !on_white && (dark ? white > 40 && blue * 20 < white : blue > 60), msg);
+#endif
         printf("     %s\n", msg);
     }
     season_set(SEASON_ON); g_csnow_day = 0;
@@ -470,6 +478,114 @@ int main(void)
         }
         g_scroll = 0;
     }
+
+    /* New Year animation: full cycle on home, locked preview, main page & subpage, zero occlusion,
+     * untouched plain pages, and pause when dimmed/asleep or off */
+#if SEASON_THEME == SEASON_NEWYEAR
+    {
+        int anim_diff = 0, bad_box = 0, bad_ring = 0, bad_bar = 0, bad_hat = 0, bad_plain = 0;
+        int x0 = 0, y0 = 0, w0 = 0, h0 = 0, nb;
+        char amsg[200];
+
+        /* 1. Home page full 36-step cycle */
+        g_cur = 0; g_lock_state = 0; g_season_anim_step = 0; g_season_anim_at = 0;
+        season_set(SEASON_OFF); draw(&D, g_pages[0], g_ref);
+        season_set(SEASON_ON);  draw(&D, g_pages[0], g_on);
+        check(season_anim_active(), "anim active on home");
+        check(!season_anim_tick(1000, 0) && !season_anim_tick(2000, 0) && g_season_anim_step == 0, "anim paused when dimmed/asleep");
+        check(!season_anim_tick(3000, 1) && g_season_anim_step == 0, "anim arms on first awake call");
+        check(!season_anim_tick(3050, 1) && g_season_anim_step == 0, "anim waits for SEASON_ANIM_MS");
+        check(season_anim_tick(3000 + SEASON_ANIM_MS, 1) && g_season_anim_step == 1, "anim ticks at SEASON_ANIM_MS");
+        check(!season_anim_tick(4000, 0) && g_season_anim_step == 1, "anim pauses again when sleeping");
+
+        html_view_rect("#home-ring", &x0, &y0, &w0, &h0);
+        nb = html_view_boxes(g_bx, 900);
+        float cx = (float)x0 + w0 / 2.f, cy = (float)y0 + h0 / 2.f;
+        uint16_t prev[N];
+        memcpy(prev, g_on, sizeof prev);
+        for (uint32_t st = 1; st <= SEASON_ANIM_CYCLE; st++) {
+            g_season_anim_step = st;
+            render(&D, g_pages[0]);
+            if (differ(D.fb, prev) > 0) anim_diff++;
+            memcpy(prev, D.fb, sizeof prev);
+            int hat_px = 0;
+            for (int i = 0; i < N; i++) {
+                if (D.fb[i] == g_ref[i]) continue;
+                int px = i % 320, py = i / 320;
+                if (py < 28) bad_bar++;
+                for (int k = 0; k < nb; k++)
+                    if (g_bx[k].kind != HV_CARD && box_dist(&g_bx[k], px, py) <= 0.f) { bad_box++; break; }
+                float dx = (float)px + .5f - cx, dy = (float)py + .5f - cy, r = sqrtf(dx * dx + dy * dy), deg = atan2f(dx, -dy) * 57.29578f;
+                if (r < 128.f || (r < 133.4f && (deg > -24.f || deg < -50.f))) bad_ring++;
+                else if (py < 90 && px < 100) hat_px++;
+            }
+            if (hat_px <= 1000) bad_hat++;
+        }
+        snprintf(amsg, sizeof amsg, "home anim (%d/%u moving frames): 0 box (%d), 0 ring (%d), 0 bar (%d), hat ok (%d)",
+                 anim_diff, (unsigned)SEASON_ANIM_CYCLE, bad_box, bad_ring, bad_bar, bad_hat);
+        check(anim_diff >= 16 && !bad_box && !bad_ring && !bad_bar && !bad_hat, amsg);
+        printf("     %s\n", amsg);
+
+        /* 2. Locked preview animates cleanly without touching unlock pill */
+        g_lock_state = 1; g_season_anim_step = 0;
+        season_set(SEASON_OFF); draw(&D, g_pages[0], g_ref);
+        season_set(SEASON_ON);  draw(&D, g_pages[0], g_on);
+        int lock_bad = 0, lock_diff = 0;
+        for (uint32_t st = 1; st <= 12; st += 3) {
+            g_season_anim_step = st;
+            render(&D, g_pages[0]);
+            if (differ(D.fb, g_on) > 0) lock_diff++;
+            for (int i = 0; i < N; i++) {
+                if (D.fb[i] == g_ref[i]) continue;
+                int px = i % 320, py = i / 320;
+                if (py < 28 || (py >= 440 && py < 472 && px >= 94 && px < 226)) lock_bad++;
+            }
+        }
+        g_lock_state = 0;
+        check(lock_diff >= 2 && !lock_bad, "locked preview animates cleanly without touching unlock pill or status bar");
+
+        /* 3. Plain pages remain 100% untouched even while anim step > 0 */
+        g_season_anim_step = 9;
+        {
+            char pp[300];
+            for (int i = 0; i < 2; i++) {
+                snprintf(pp, sizeof pp, "%s/%s", UI_DIR, i ? "menu.html" : "lockscreen.html");
+                g_lock_state = i ? 0 : 3;
+                season_set(SEASON_OFF); draw(&D, pp, g_ref);
+                season_set(SEASON_ON);  draw(&D, pp, g_on);
+                if (differ(g_ref, g_on) || season_anim_active()) bad_plain++;
+            }
+            g_lock_state = 0;
+            static const char *const psubs[] = { "speedtest.html", "cell.html", "wifiqr.html" };
+            for (size_t i = 0; i < sizeof psubs / sizeof psubs[0]; i++) {
+                if (!subpage_open(psubs[i])) continue;
+                season_set(SEASON_OFF); draw(&D, active_page_path(), g_ref);
+                season_set(SEASON_ON);  draw(&D, active_page_path(), g_on);
+                if (differ(g_ref, g_on) || season_anim_active()) bad_plain++;
+                subpage_close();
+            }
+        }
+        check(!bad_plain, "plain pages remain pixel-identical and inactive during animation");
+
+        /* 4. Per-frame animation CPU cost (swaying lantern + twinkle glints) */
+        {
+            struct timespec ta, tb;
+            g_cur = 0; g_season_anim_step = 0;
+            season_set(SEASON_ON); draw(&D, g_pages[0], g_on);
+            clock_gettime(CLOCK_MONOTONIC, &ta);
+            for (int i = 0; i < 2000; i++) {
+                g_season_anim_step = (uint32_t)(i % SEASON_ANIM_CYCLE) + 1;
+                season_ring(160, 174);
+                season_anim_draw();
+            }
+            clock_gettime(CLOCK_MONOTONIC, &tb);
+            double us = ((tb.tv_sec - ta.tv_sec) * 1e6 + (tb.tv_nsec - ta.tv_nsec) / 1e3) / 2000.0;
+            printf("     anim frame cost (lantern sway + %d sparkles): %.1f us/frame\n", g_sanim_n, us);
+            check(us < 200.0, "per-frame animation CPU cost < 200 us");
+        }
+        g_season_anim_step = 0; g_season_anim_at = 0;
+    }
+#endif
 
     /* what it costs a redraw */
     {

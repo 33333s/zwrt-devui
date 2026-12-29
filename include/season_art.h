@@ -405,4 +405,200 @@ static void flake_make(sflake *f, float r, float deg)
     f->n = (uint8_t)n;
 }
 
+
+/* ---- New Year art (SEASON_NEWYEAR): warm gold & vermilion festive lantern, plum blossoms, fine-line fireworks, skyline ---- */
+static void art_spark4(scan *c, spt o, float r, unsigned c0, unsigned c1, float al)
+{
+    spt p[8];
+    const float w = r * .22f;
+    p[0] = (spt){ o.x, o.y - r }; p[1] = (spt){ o.x + w, o.y - w };
+    p[2] = (spt){ o.x + r, o.y }; p[3] = (spt){ o.x + w, o.y + w };
+    p[4] = (spt){ o.x, o.y + r }; p[5] = (spt){ o.x - w, o.y + w };
+    p[6] = (spt){ o.x - r, o.y }; p[7] = (spt){ o.x - w, o.y - w };
+    art_poly(c, p, 8, c0, c1, (spt){ o.x - r, o.y - r }, (spt){ o.x + r, o.y + r }, al);
+}
+
+static void art_blossom(scan *c, spt o, float r)
+{
+    static const unsigned pc[5][2] = {
+        { 0xFCDFD9, 0xEC9C94 }, { 0xFFF0EC, 0xF2B4AC }, { 0xF8CFC8, 0xE2847C },
+        { 0xEE9F97, 0xCE5852 }, { 0xF8D4CE, 0xE68C84 } };
+    for (int i = 0; i < 5; i++) {
+        float a = (-90.f + 72.f * (float)i) * ART_PI / 180.f;
+        spt q = { o.x + cosf(a) * r * .54f, o.y + sinf(a) * r * .54f };
+        art_disc(c, q, r * .46f, pc[i][0], pc[i][1], (spt){ q.x - r * .3f, q.y - r * .3f }, (spt){ q.x + r * .3f, q.y + r * .3f }, .96f);
+    }
+    art_disc(c, o, r * .28f, 0xFCE08E, 0xC98B28, (spt){ o.x - r * .2f, o.y - r * .2f }, (spt){ o.x + r * .2f, o.y + r * .2f }, 1.f);
+    art_disc(c, (spt){ o.x + r * .07f, o.y - r * .07f }, r * .10f, 0xFFF7DC, 0xFFF7DC, o, o, .95f);
+}
+
+static void art_plum(scan *c, spt a, spt b, spt t, float s, uint32_t seed)
+{
+    spt last = a;
+    for (int i = 1; i <= 12; i++) {
+        float k = (float)i / 12.f, u = 1.f - k;
+        spt q = { u * u * a.x + 2 * u * k * b.x + k * k * t.x, u * u * a.y + 2 * u * k * b.y + k * k * t.y };
+        art_stroke(c, last, q, (2.1f - 1.1f * k) * s, (2.0f - 1.1f * k) * s, 0x7A5E52, 0x523D34, 1.f);
+        last = q;
+    }
+    /* side shoots & buds/blossoms */
+    static const float pos[4] = { .28f, .52f, .76f, .96f };
+    for (int i = 0; i < 4; i++) {
+        float k = pos[i], u = 1.f - k;
+        spt q = { u * u * a.x + 2 * u * k * b.x + k * k * t.x, u * u * a.y + 2 * u * k * b.y + k * k * t.y };
+        float dx = 2 * u * (b.x - a.x) + 2 * k * (t.x - b.x), dy = 2 * u * (b.y - a.y) + 2 * k * (t.y - b.y);
+        float ang = atan2f(dy, dx) + (i % 2 ? .82f : -.78f) + art_rndf(&seed, -.15f, .15f);
+        float len = (5.5f + art_rndf(&seed, 0.f, 3.f)) * s;
+        spt tip = { q.x + cosf(ang) * len, q.y + sinf(ang) * len };
+        if (i < 3) art_stroke(c, q, tip, 1.1f * s, .7f * s, 0x6F564B, 0x564138, .92f);
+        if (i == 1 || i == 2) art_blossom(c, tip, (4.3f - .5f * (float)i) * s);
+        else art_disc(c, i == 3 ? q : tip, 2.2f * s, 0xF2A69E, 0xCC534E, (spt){ tip.x - 2, tip.y - 2 }, (spt){ tip.x + 2, tip.y + 2 }, .95f);
+    }
+}
+
+static void art_firework(scan *c, spt o, float r, int coral)
+{
+    const unsigned r0 = coral ? 0xF7A39A : 0xFCE39C;
+    const unsigned r1 = coral ? 0xC94742 : 0xCD8E2A;
+    const unsigned tip = coral ? 0xFCD6D0 : 0xFFF5D4;
+    const int rays = r >= 13.f ? 12 : 8;
+    art_disc(c, o, r * .24f, r0, r1, o, (spt){ o.x, o.y + r * .3f }, .24f);
+    for (int i = 0; i < rays; i++) {
+        float ang = ((float)i * (360.f / (float)rays) + 12.f) * ART_PI / 180.f;
+        float len = (i % 2 ? .72f : 1.f) * r;
+        spt s0 = { o.x + cosf(ang) * r * .18f, o.y + sinf(ang) * r * .18f };
+        spt s1 = { o.x + cosf(ang) * len, o.y + sinf(ang) * len + (i % 2 ? .4f : .9f) };
+        float w = r >= 14.f ? 1.15f : .95f;
+        art_stroke(c, s0, s1, w * .65f, w, r0, r1, i % 2 ? .72f : .92f);
+        if (!(i % 2) || r >= 15.f) {
+            spt td = { o.x + cosf(ang) * (len + 1.5f), o.y + sinf(ang) * (len + 1.5f) + .8f };
+            art_disc(c, td, i % 2 ? .9f : 1.25f, tip, r0, (spt){ td.x - 1, td.y - 1 }, (spt){ td.x + 1, td.y + 1 }, .95f);
+        }
+    }
+    art_disc(c, o, r * .12f, 0xFFF8E0, r0, o, (spt){ o.x, o.y + 2.f }, .92f);
+}
+
+/* Rotate a lantern point (u, v) around the golden base pivot (-2, 8.5) by sway angle. */
+static spt ny_sway_at(float u, float v, float ca, float sa)
+{
+    if (sa == 0.f) return hat_at(u, v);
+    const float du = u + 2.f, dv = v - 8.5f;
+    return hat_at(-2.f + du * ca - dv * sa, 8.5f + du * sa + dv * ca);
+}
+
+static void art_ny_hat_frame(spic *out, float sway_deg, float glow)
+{
+    /* Festive red-and-gold New Year lantern perched on a curved champagne-gold ribbon bow at the ring's -37 deg shoulder.
+     * Strictly outside the ring (v >= 0.8) so the battery arc stays completely clear while matching the hat's visual presence.
+     * At sway_deg == 0 && glow == 0 the output is pixel-identical to the static frame. */
+    const float half = 20.f * HAT_S / SEASON_RING * 57.29578f;
+    const float rad = sway_deg * ART_PI / 180.f, ca = sway_deg == 0.f ? 1.f : cosf(rad), sa = sway_deg == 0.f ? 0.f : sinf(rad);
+    spt p[80], o;
+    scan c;
+    int n;
+
+    if (!art_begin(&c, HAT_W, HAT_H)) return;
+
+    /* 1. Soft crimson silk ribbon tail fluttering gently to the left */
+    static const float tail_base[][2] = {
+        { -13, 8 }, { -19, 11 }, { -25, 16 }, { -29, 22 },
+        { -25, 19 }, { -21, 16 }, { -16, 15 },
+        { -12, 14 }, { -11, 10 }, { -13, 8 } };
+    float tail[10][2];
+    for (int i = 0; i < 10; i++) {
+        float w = (-13.f - tail_base[i][0]) / 16.f;
+        if (w < 0.f) w = 0.f;
+        tail[i][0] = tail_base[i][0] + sway_deg * .24f * w;
+        tail[i][1] = tail_base[i][1] + sway_deg * .14f * w;
+    }
+    n = hat_path(p, tail, 3);
+    art_poly(&c, p, n, 0xDE5850, 0xA82B2B, hat_at(-28, 22), hat_at(-12, 8), .95f);
+
+    /* 2. Champagne-gold curved base ribbon hugging the outer rim of the ring (v >= 1.2) */
+    n = 0;
+    for (int i = 0; i <= 24; i++) {
+        float t = (float)i / 24.f, e = i == 0 || i == 24 ? 0.f : powf(sinf(t * 3.14159265f), .45f);
+        p[n++] = hat_ring(half * (2.f * t - 1.f), 5.6f + 3.2f * e);
+    }
+    for (int i = 24; i >= 0; i--) {
+        float t = (float)i / 24.f, e = i == 0 || i == 24 ? 0.f : powf(sinf(t * 3.14159265f), .45f);
+        p[n++] = hat_ring(half * (2.f * t - 1.f), 2.4f - 1.1f * e);
+    }
+    art_poly(&c, p, n, 0xF8DF96, 0xC68826, hat_at(-8, 9), hat_at(10, 1), 1.f);
+
+    /* 3. Plump ribbed vermilion lantern body centred at (u=-2, v=22.8), gently swaying around base pivot */
+    n = 0;
+    for (int i = 0; i < 40; i++) {
+        float a = (float)i / 40.f * 6.2831853f;
+        p[n++] = ny_sway_at(-2.f + 15.8f * cosf(a), 22.8f + 13.8f * sinf(a), ca, sa);
+    }
+    art_poly(&c, p, n, 0xF06156, 0xB4292A, ny_sway_at(10, 34, ca, sa), ny_sway_at(-14, 10, ca, sa), 1.f);
+
+    /* Warm inner lantern glow core (breathes gently with glow in [0, 1]) */
+    n = 0;
+    for (int i = 0; i < 32; i++) {
+        float a = (float)i / 32.f * 6.2831853f;
+        p[n++] = ny_sway_at(1.2f + (7.2f + .6f * glow) * cosf(a), 24.2f + (8.6f + .6f * glow) * sinf(a), ca, sa);
+    }
+    art_poly(&c, p, n, 0xFCE8AF, 0xF2B768, ny_sway_at(4, 30, ca, sa), ny_sway_at(-4, 16, ca, sa), .36f + .18f * glow);
+
+    /* Golden meridian ribs across the lantern */
+    for (int r = -1; r <= 1; r++) {
+        spt prev = ny_sway_at(-2.f + (float)r * 5.2f, 9.6f, ca, sa);
+        for (int i = 1; i <= 10; i++) {
+            float k = (float)i / 10.f, ang = (k - .5f) * 3.14159265f;
+            float u = -2.f + (float)r * (5.2f + 4.4f * cosf(ang));
+            float v = 9.6f + k * 26.4f;
+            spt q = ny_sway_at(u, v, ca, sa);
+            art_stroke(&c, prev, q, 1.05f, 1.05f, 0xF4D078, 0xBA7E22, .72f);
+            prev = q;
+        }
+    }
+
+    /* Upper and lower champagne-gold lantern caps */
+    spt cap1[4] = { ny_sway_at(-9.f, 34.5f, ca, sa), ny_sway_at(5.f, 34.5f, ca, sa),
+                    ny_sway_at(6.f, 38.2f, ca, sa), ny_sway_at(-10.f, 38.2f, ca, sa) };
+    art_poly(&c, cap1, 4, 0xFAE29A, 0xBE8122, ny_sway_at(5, 38, ca, sa), ny_sway_at(-10, 34, ca, sa), 1.f);
+    spt cap2[4] = { ny_sway_at(-9.f, 7.6f, ca, sa), ny_sway_at(5.f, 7.6f, ca, sa),
+                    ny_sway_at(6.f, 11.2f, ca, sa), ny_sway_at(-10.f, 11.2f, ca, sa) };
+    art_poly(&c, cap2, 4, 0xF6D98B, 0xB87B1F, ny_sway_at(5, 11, ca, sa), ny_sway_at(-10, 7, ca, sa), 1.f);
+
+    /* Tiny golden ring & 4-point star sparkle crowning the lantern */
+    o = ny_sway_at(-2.f, 41.2f, ca, sa);
+    if (glow > .02f)
+        art_disc(&c, o, 3.0f + 1.4f * glow, 0xFFF5CC, 0xE6A832, o, (spt){ o.x, o.y + 3.f }, .22f * glow);
+    art_spark4(&c, o, 5.2f + .9f * glow, 0xFFF6D4, 0xDF9F32, .96f);
+    /* Crisp tiny pearl highlight on the lantern's lit right cheek */
+    art_stroke(&c, ny_sway_at(6.5f, 29.f, ca, sa), ny_sway_at(8.2f, 20.5f, ca, sa), 1.6f, 1.1f, 0xFCD6CE, 0xF5ACA2, .68f);
+
+    art_end(&c, out, .30f);
+}
+
+static void art_ny_hat(spic *out) { art_ny_hat_frame(out, 0.f, 0.f); }
+
+static void ny_flake_make(sflake *f, float r, float deg)
+{
+    /* Crisp 8-ray New Year firework starburst coverage map (replaces 6-arm snowflake) */
+    scan c;
+    int n = 2 * (int)ceilf(r + 1.2f) + 1;
+    const float w = r < 5.5f ? 1.05f : 1.15f;
+    if (n > FLAKE_MAX) n = FLAKE_MAX;
+    f->n = 0; f->r10 = (short)(r * 10.f + .5f); f->deg = (short)deg;
+    if (!art_begin(&c, n, n)) return;
+    const spt o = { (float)n / 2.f, (float)n / 2.f };
+#define NYAT(R, A) ((spt){ o.x + (R) * cosf((A) * ART_PI / 180.f), o.y + (R) * sinf((A) * ART_PI / 180.f) })
+    for (int i = 0; i < 8; i++) {
+        float a = deg + 45.f * (float)i;
+        float len = (i % 2) ? r * .68f : r * .92f;
+        art_stroke(&c, NYAT(r * .20f, a), NYAT(len, a), w * .72f, w * .95f, 0xFFFFFF, 0xFFFFFF, i % 2 ? .82f : 1.f);
+        if (!(i % 2) && r >= 5.5f)
+            art_disc(&c, NYAT(r * .98f, a), .85f, 0xFFFFFF, 0xFFFFFF, o, o, .92f);
+    }
+    art_disc(&c, o, r * .16f, 0xFFFFFF, 0xFFFFFF, o, (spt){ o.x, o.y + 1.f }, .95f);
+#undef NYAT
+    for (int i = 0; i < n * n; i++) f->a[i / n][i % n] = (uint8_t)(c.p[i][3] * 255.f + .5f);
+    free(c.p);
+    f->n = (uint8_t)n;
+}
+
 #endif

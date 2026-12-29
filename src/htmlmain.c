@@ -9340,6 +9340,7 @@ static void render(drm_disp_t *disp, const char *path)
     }
     draw_charts();      /* native polylines into any #chart-* placeholders */
     draw_dials();       /* gauges, home ring and icons into their placeholders */
+    season_anim_draw(); /* subtle New Year twinkle glints when animating */
     draw_func_icons();  /* function-list icons */
     if (!g_lock_state && (is_speedtest || g_st_home_open)) draw_speedtest_widgets();
     draw_native_statusbar();
@@ -9448,8 +9449,10 @@ static void compose_frame(drm_disp_t *d, int o)
 static int render_page_to_pair_buf(uint16_t *buf, const char *path, const char *html, int scroll)
 {
     if (!html) return 0;
+    season_capture(0);
     season_next(path, g_lock_state == 1, g_st_home_open);
     int h = html_view_render_to_scroll(buf, html, scroll);
+    season_capture(1);
     html_view_target_begin(buf, scroll);
     draw_carriers();
     draw_charts();
@@ -9577,8 +9580,10 @@ static int scrollbuf_prepare(const char *path, int bufh)
     if (g_scrollbuf_ok && g_scrollbuf_bufh == bufh && !strcmp(g_scrollbuf_path, path)) return g_scrollbuf_rh;
     const char *hp = page_html(path);
     if (!hp) return g_page_h;
+    season_capture(0);
     season_next(path, g_lock_state == 1, g_st_home_open);
     g_scrollbuf_rh = html_view_render_tall(g_scrollbuf, hp, bufh);
+    season_capture(1);
     snprintf(g_scrollbuf_path, sizeof g_scrollbuf_path, "%s", path);
     g_scrollbuf_bufh = bufh;
     g_scrollbuf_ok = 1;
@@ -12329,6 +12334,15 @@ action_done:
                 need_render = 1;
         }
 
+        {
+            int season_awake = backlight_is_on() && !g_panel_asleep && backlight_get() > 0 && !g_charge_boot &&
+                               g_render_html_cache_len > 0 && !pressed && !dragging && !scroll_inertia &&
+                               !sliding && !segging && !edge_pull && !back_pull && !g_pull.active &&
+                               !g_live_run && !menu && !modal_visible() && !sms_dialog_visible() &&
+                               !(ext_ok && devui_ext_active(&ext)) && !g_st_home_open &&
+                               g_lock_state <= 1 && now - last_act >= TOUCH_QUIET_MS;
+            if (season_anim_tick(now, season_awake)) need_render = 1;
+        }
         if (need_render && backlight_is_on()) {
             selfcheck_stage("render");
             if (ext_ok && devui_ext_active(&ext) && !g_lock_state)
