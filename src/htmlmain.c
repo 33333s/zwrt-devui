@@ -1641,6 +1641,7 @@ static const char *speedtest_norm_src(const char *src)
     if (!strcmp(src, "cnspeed")) return "cnspeed";
     if (!strcmp(src, "ookla")) return "ookla";
     if (!strcmp(src, "cdn")) return "cdn";
+    if (!strcmp(src, "custom")) return "custom";
     return "auto";
 }
 
@@ -1844,6 +1845,50 @@ static int speedtest_json_str(const char *line, const char *key, char *out, size
     }
     out[o] = 0;
     return 1;
+}
+
+static void speedtest_custom_urls(char *dl, size_t dl_cap, char *ul, size_t ul_cap)
+{
+    static const char *const paths[] = { "/etc/better-speedtest/config.json", "/data/plugins/better-speedtest/config.json" };
+    char buf[8192];
+    FILE *f = NULL;
+    size_t n;
+    const char *p, *end;
+    if (dl && dl_cap) dl[0] = 0;
+    if (ul && ul_cap) ul[0] = 0;
+    for (size_t i = 0; i < sizeof paths / sizeof paths[0] && !f; i++) f = fopen(paths[i], "r");
+    if (!f) return;
+    n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    p = strstr(buf, "\"custom\"");
+    if (!p) return;
+    p = strchr(p, '{');
+    if (!p) return;
+    end = strchr(p, '}');
+    if (end) {
+        size_t len = (size_t)(end - p + 1);
+        char sub[2048];
+        if (len >= sizeof sub) len = sizeof sub - 1;
+        memcpy(sub, p, len);
+        sub[len] = 0;
+        if (dl && dl_cap) (void)speedtest_json_str(sub, "dl", dl, dl_cap);
+        if (ul && ul_cap) (void)speedtest_json_str(sub, "ul", ul, ul_cap);
+    }
+}
+
+static void speedtest_url_host(const char *url, char *out, size_t cap)
+{
+    const char *p = url;
+    size_t i = 0;
+    if (!out || !cap) return;
+    out[0] = 0;
+    if (!p || !*p) return;
+    if (!strncmp(p, "https://", 8)) p += 8;
+    else if (!strncmp(p, "http://", 7)) p += 7;
+    while (*p && *p != '/' && *p != '?' && *p != '#' && i + 1 < cap)
+        out[i++] = *p++;
+    out[i] = 0;
 }
 
 static int speedtest_json_num(const char *line, const char *key, double *out)
@@ -2236,10 +2281,12 @@ static void speedtest_start(void)
     }
     if (!strcmp(g_st_dir, "dl")) snprintf(extra, sizeof extra, " --no-upload");
     else if (!strcmp(g_st_dir, "ul")) snprintf(extra, sizeof extra, " --no-download");
-    if (g_st_multi > 1)
-        snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " --multi %d", g_st_multi);
-    if (speedtest_node_ok(g_st_pick))
-        snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " --node '%s'", g_st_pick);
+    if (strcmp(g_st_src, "custom")) {
+        if (g_st_multi > 1)
+            snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " --multi %d", g_st_multi);
+        if (speedtest_node_ok(g_st_pick))
+            snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " --node '%s'", g_st_pick);
+    }
     speedtest_clear_data();
     speedtest_hist_clear();
     snprintf(g_st_msg, sizeof g_st_msg, "正在启动");
@@ -2680,7 +2727,7 @@ static const char *custom_function_tiles_html(void)
  * armed, a tap says 测速进行中. */
 enum { SEG_ST_SRC = 5, SEG_ST_DIR, SEG_ST_DUR, SEG_ST_MULTI };
 struct st_opt { const char *v, *lab; };
-static const struct st_opt g_st_src_opts[] = { { "auto", "自动" }, { "cnspeed", "全球网测" }, { "ookla", "Ookla" }, { "cdn", "CDN" } };
+static const struct st_opt g_st_src_opts[] = { { "auto", "自动" }, { "cnspeed", "全球网测" }, { "ookla", "Ookla" }, { "cdn", "CDN" }, { "custom", "自定义" } };
 static const struct st_opt g_st_dir_opts[] = { { "both", "上下行" }, { "dl", "仅下行" }, { "ul", "仅上行" } };
 static const struct st_opt g_st_dur_opts[] = { { "10", "10秒" }, { "15", "15秒" }, { "20", "20秒" }, { "0", "循环" } };
 static const struct st_opt g_st_multi_opts[] = { { "1", "单源" }, { "4", "多源聚合" } };
@@ -2694,7 +2741,7 @@ static int speedtest_locked(void)
 static const struct st_opt *speedtest_seg_opts(int which, int *n)
 {
     switch (which) {
-    case SEG_ST_SRC:   *n = 4; return g_st_src_opts;
+    case SEG_ST_SRC:   *n = 5; return g_st_src_opts;
     case SEG_ST_DIR:   *n = 3; return g_st_dir_opts;
     case SEG_ST_DUR:   *n = 4; return g_st_dur_opts;
     case SEG_ST_MULTI: *n = 2; return g_st_multi_opts;
@@ -2953,7 +3000,7 @@ static void speedtest_place(char *dst, size_t cap, const char *msg)
 /* the four best sources at once?  A node chosen of Ookla or CDN is tested alone whatever the option says (testCDN). */
 static int speedtest_multi_used(void)
 {
-    return g_st_multi > 1 && !(g_st_pick[0] && strcmp(g_st_src, "cnspeed"));
+    return strcmp(g_st_src, "custom") && g_st_multi > 1 && !(g_st_pick[0] && strcmp(g_st_src, "cnspeed"));
 }
 
 /* One line for the source and the node: what the next run uses (a tap chooses), what this one uses, where the last one
@@ -2976,6 +3023,22 @@ static const char *speedtest_node_row_html(void)
     } else if (g_st_have_result && !g_st_picked) {
         src = g_st_source[0] ? g_st_source : g_st_src;
         snprintf(raw, sizeof raw, "%s%s%s", g_st_node[0] ? g_st_node : "-", g_st_carrier[0] ? " · " : "", g_st_carrier);
+    } else if (!strcmp(g_st_src, "custom")) {
+        char dl[512], ul[512], dh[128], uh[128];
+        speedtest_custom_urls(dl, sizeof dl, ul, sizeof ul);
+        speedtest_url_host(dl, dh, sizeof dh);
+        speedtest_url_host(ul, uh, sizeof uh);
+        if (!dl[0] && !ul[0]) {
+            snprintf(raw, sizeof raw, "未配置链接，请在网页端填写");
+            cls = " bad";
+        } else if (dl[0] && ul[0]) {
+            if (!strcmp(dh, uh) && dh[0]) snprintf(raw, sizeof raw, "↓↑ %s", dh);
+            else snprintf(raw, sizeof raw, "↓ %s · ↑ %s", dh[0] ? dh : dl, uh[0] ? uh : ul);
+        } else if (dl[0]) {
+            snprintf(raw, sizeof raw, "↓ %s（仅下载）", dh[0] ? dh : dl);
+        } else {
+            snprintf(raw, sizeof raw, "↑ %s（仅上传）", uh[0] ? uh : ul);
+        }
     } else {
         snprintf(raw, sizeof raw, "%s", g_st_pick[0] ? g_st_pick : "自动选择节点");
     }
@@ -2999,15 +3062,28 @@ static const char *speedtest_lines_html(void)
 /* the options: direction, time per direction (the loop warned about), one source or four */
 static const char *speedtest_options_html(void)
 {
-    static char buf[3600];
-    snprintf(buf, sizeof buf,
-             "<div class='st-card st-options'>"
-             "<div class='st-caption first'>方向</div>%s"
-             "<div class='st-caption'>单向时长</div>%s"
-             "%s"
-             "<div class='st-caption'>并发</div>%s"
-             "</div>",
-             speedtest_dir_html(), speedtest_dur_html(), speedtest_loop_hint_html(), speedtest_multi_html());
+    static char buf[4200];
+    int is_custom = !strcmp(speedtest_norm_src(g_st_src), "custom");
+    if (is_custom) {
+        snprintf(buf, sizeof buf,
+                 "<div class='st-card st-options'>"
+                 "<div class='st-caption first'>测速源</div>%s"
+                 "<div class='st-caption'>方向</div>%s"
+                 "<div class='st-caption'>单向时长</div>%s"
+                 "%s"
+                 "</div>",
+                 speedtest_src_html(), speedtest_dir_html(), speedtest_dur_html(), speedtest_loop_hint_html());
+    } else {
+        snprintf(buf, sizeof buf,
+                 "<div class='st-card st-options'>"
+                 "<div class='st-caption first'>测速源</div>%s"
+                 "<div class='st-caption'>方向</div>%s"
+                 "<div class='st-caption'>单向时长</div>%s"
+                 "%s"
+                 "<div class='st-caption'>并发</div>%s"
+                 "</div>",
+                 speedtest_src_html(), speedtest_dir_html(), speedtest_dur_html(), speedtest_loop_hint_html(), speedtest_multi_html());
+    }
     return buf;
 }
 
@@ -3089,6 +3165,26 @@ static const char *speedtest_nodes_html(const char *path)
     int any = !strcmp(src, "auto"), shown = 0, more = 0, px = 0;
     size_t o;
     if (!path || !strstr(path, "nodes-speedtest.html")) return "";
+    if (!strcmp(src, "custom")) {
+        char dl[512], ul[512], dline[700], uline[700];
+        speedtest_custom_urls(dl, sizeof dl, ul, sizeof ul);
+        if (!dl[0] && !ul[0]) {
+            snprintf(buf, sizeof buf,
+                     "<div class='st-card st-nmsg'>尚未配置自定义链接<br>请打开网页端「网络测速」填写下载或上传链接</div>"
+                     "<a href='act:stnode:custom' class='st-card st-nre acc'>返回测速</a>");
+        } else {
+            html_wrap(dline, sizeof dline, dl[0] ? dl : "未配置", 12, 244, 244, 2, WRAP_FLAT);
+            html_wrap(uline, sizeof uline, ul[0] ? ul : "未配置", 12, 244, 244, 2, WRAP_FLAT);
+            snprintf(buf, sizeof buf,
+                     "<div class='st-card st-nlist'>"
+                     "<div class='st-nl'><span class='st-nt'>自定义下载链接</span><span class='st-ns'>%s</span></div>"
+                     "<div class='st-nl'><span class='st-nt'>自定义上传链接</span><span class='st-ns'>%s</span></div>"
+                     "</div>"
+                     "<a href='act:stnode:custom' class='st-card st-nre acc'>使用自定义链接</a>",
+                     dline, uline);
+        }
+        return buf;
+    }
     o = (size_t)snprintf(buf, sizeof buf, "<a href='act:stnode:auto' class='st-card st-nd'><span class='st-nk'>%s</span>"
                          "<span class='st-nt'>自动选择</span><span class='st-ns'>测速时就近择优</span></a>", g_st_pick[0] ? "" : "已选");
     if (g_st_nodes_state == ST_NODES_BUSY)
@@ -3129,6 +3225,7 @@ static int speedtest_page_act(const char *a, uint32_t now)
         int i = atoi(a + 7), sc = g_st_scroll;
         if (speedtest_locked()) return 1;
         if (!strcmp(a + 7, "auto")) g_st_pick[0] = 0;
+        else if (!strcmp(a + 7, "custom")) { g_st_pick[0] = 0; snprintf(g_st_src, sizeof g_st_src, "custom"); save_settings(); }
         else if (a[7] >= '0' && a[7] <= '9' && i < g_st_nnodes) {
             size_t l = strlen(g_st_nodes[i].name);           /* the program looks for a part of the name: its start will do */
             if (l > ST_PICK_MAX) for (l = ST_PICK_MAX; l && (g_st_nodes[i].name[l] & 0xC0) == 0x80; l--) { }

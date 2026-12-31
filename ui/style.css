@@ -599,6 +599,7 @@ a.kp.kpx { font-size: 15px; font-weight: 400; }   /* 取消 key */
 .st-options .st-caption.first { margin-top: 2px; }
 .seg.stseg2 { margin-top: 0; border-radius: 12px; }
 .seg.stseg2 .segc { font-size: 14px; font-weight: 600; padding: 10px 0; }
+.seg5.stseg2 .segc { font-size: 12px; padding: 10px 0; }
 .seg.stseg2 .segc.seg-on { border-radius: 12px; font-weight: 800; }
 .seg.stseg2 .segc.seg-on.loop { background: #fbbf24; color: #160c02; }
 .seg.stseg2.dis .segc { color: #56677a; }
