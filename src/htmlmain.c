@@ -2279,6 +2279,11 @@ static void speedtest_start(void)
         g_st_state = ST_STATE_MISSING;
         return;
     }
+    if (speedtest_loop_mode() && !strcmp(g_st_dir, "both")) {
+        char dl[512] = "", ul[512] = "";
+        if (!strcmp(g_st_src, "custom")) speedtest_custom_urls(dl, sizeof dl, ul, sizeof ul);
+        snprintf(g_st_dir, sizeof g_st_dir, "%s", (!strcmp(g_st_src, "custom") && !dl[0] && ul[0]) ? "ul" : "dl");
+    }
     if (!strcmp(g_st_dir, "dl")) snprintf(extra, sizeof extra, " --no-upload");
     else if (!strcmp(g_st_dir, "ul")) snprintf(extra, sizeof extra, " --no-download");
     if (strcmp(g_st_src, "custom")) {
@@ -2295,12 +2300,7 @@ static void speedtest_start(void)
     if (speedtest_loop_mode()) {
         snprintf(cmd, sizeof cmd,
                  "rm -f " SPEEDTEST_LOG " " SPEEDTEST_LOOP_PID "; : > " SPEEDTEST_LOG "; touch " SPEEDTEST_LOOP_FLAG "; "
-                 "(while [ -f " SPEEDTEST_LOOP_FLAG " ]; do "
-                 ": > " SPEEDTEST_LOG "; "
-                 "echo '{\"phase\":\"start\",\"msg\":\"循环测速中，手动停止前不会自动结束\"}' >> " SPEEDTEST_LOG "; "
-                 "%s test --json --src %s --dur 15%s >> " SPEEDTEST_LOG " 2>&1; "
-                 "sleep 1; "
-                 "done) & echo $! > " SPEEDTEST_LOOP_PID,
+                 "%s test --json --continuous --log-file " SPEEDTEST_LOG " --src %s%s >/dev/null 2>&1 &",
                  bin, g_st_src, extra);
     } else {
         unlink(SPEEDTEST_LOOP_FLAG);
@@ -2729,7 +2729,7 @@ enum { SEG_ST_SRC = 5, SEG_ST_DIR, SEG_ST_DUR, SEG_ST_MULTI };
 struct st_opt { const char *v, *lab; };
 static const struct st_opt g_st_src_opts[] = { { "auto", "自动" }, { "cnspeed", "全球网测" }, { "ookla", "Ookla" }, { "cdn", "CDN" }, { "custom", "自定义" } };
 static const struct st_opt g_st_dir_opts[] = { { "both", "上下行" }, { "dl", "仅下行" }, { "ul", "仅上行" } };
-static const struct st_opt g_st_dur_opts[] = { { "10", "10秒" }, { "15", "15秒" }, { "20", "20秒" }, { "0", "循环" } };
+static const struct st_opt g_st_dur_opts[] = { { "10", "10秒" }, { "15", "15秒" }, { "20", "20秒" }, { "0", "持续" } };
 static const struct st_opt g_st_multi_opts[] = { { "1", "单源" }, { "4", "多源聚合" } };
 static int g_segdrag;   /* (defined with the gestures below) the segmented control being dragged: its cells unhighlighted */
 
@@ -2810,8 +2810,18 @@ static int speedtest_seg_apply(int which, int k, uint32_t now)
         snprintf(g_st_src, sizeof g_st_src, "%s", opts[k].v);
         g_st_picked = 1;
         break;
-    case SEG_ST_DIR:   snprintf(g_st_dir, sizeof g_st_dir, "%s", opts[k].v); break;
-    case SEG_ST_DUR:   g_st_dur = speedtest_norm_dur(atoi(opts[k].v)); break;
+    case SEG_ST_DIR:
+        snprintf(g_st_dir, sizeof g_st_dir, "%s", opts[k].v);
+        if (!strcmp(g_st_dir, "both") && g_st_dur == 0) g_st_dur = 15;
+        break;
+    case SEG_ST_DUR:
+        g_st_dur = speedtest_norm_dur(atoi(opts[k].v));
+        if (g_st_dur == 0 && !strcmp(g_st_dir, "both")) {
+            char dl[512] = "", ul[512] = "";
+            if (!strcmp(g_st_src, "custom")) speedtest_custom_urls(dl, sizeof dl, ul, sizeof ul);
+            snprintf(g_st_dir, sizeof g_st_dir, "%s", (!strcmp(g_st_src, "custom") && !dl[0] && ul[0]) ? "ul" : "dl");
+        }
+        break;
     case SEG_ST_MULTI: g_st_multi = speedtest_norm_multi(atoi(opts[k].v)); break;
     }
     save_settings();
@@ -2846,7 +2856,7 @@ static const char *speedtest_src_label(const char *v)
 static const char *speedtest_loop_hint_html(void)
 {
     if (!speedtest_loop_mode()) return "";
-    return "<div class='stloop-warn'>循环测速不会自动停止，注意流量消耗。</div>";
+    return "<div class='stloop-warn'>持续拉流为单向不间断传输，手动停止前不会中断，注意流量消耗。</div>";
 }
 
 static const char *speedtest_install_html(void)
@@ -2868,7 +2878,7 @@ static const char *speedtest_action_html(void)
 {
     if (g_st_installed <= 0) return "<span class='stbtn dis'>安装后可用</span>";
     if (g_st_state == ST_STATE_RUNNING) return "<a href='act:ststop' class='stbtn stop'>停止测速</a>";
-    if (speedtest_loop_mode()) return "<a href='act:ststart' class='stbtn loop'>开始循环测速</a>";
+    if (speedtest_loop_mode()) return "<a href='act:ststart' class='stbtn loop'>开始持续拉流</a>";
     return "<a href='act:ststart' class='stbtn'>开始测速</a>";
 }
 
@@ -2947,7 +2957,7 @@ static const char *speedtest_phase_pill(const char **cls)
     case SG_DL:   *cls = "dl"; return "下行测速";
     case SG_UL:   *cls = "ul"; return "上行测速";
     case SG_PING: *cls = "run"; return strcmp(g_st_phase, "probe") ? "测延迟" : "探测节点";
-    case SG_PREP: *cls = "run"; return speedtest_loop_mode() ? "循环测速中" : g_st_phase[0] ? speedtest_phase_label(g_st_phase) : "准备测速";
+    case SG_PREP: *cls = "run"; return speedtest_loop_mode() ? "持续拉流中" : g_st_phase[0] ? speedtest_phase_label(g_st_phase) : "准备测速";
     case SG_DONE: *cls = "done"; return g_st_state == ST_STATE_RUNNING ? "循环测速中" : "测速完成";
     }
     return "待机就绪";
